@@ -28,21 +28,23 @@ import logging
 import math
 import re
 from collections.abc import Callable
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import NamedTuple
+from typing import Any, NamedTuple
 
 import numpy as np
 
 from brain import prompt_strings
 from brain.bridge.cli_throttle import ThrottleDeferred
+from brain.bridge.provider import judge_session
 from brain.dev_constants import MONOLOGUE_MERGE_TYPES
 from brain.emotion import engine
 from brain.emotion.vocabulary import canonical_name
 from brain.health.json_io import append_jsonl
 from brain.ingest.emotion_tagger import EmotionTagger, make_emotion_tagger, tag_if_feelingless
 from brain.memory import embeddings as embeddings_mod
+from brain.memory import links
 from brain.memory.embedding_matrix import build_embedding_matrix
 from brain.memory.embeddings import cosine_similarity
 from brain.memory.hebbian import HebbianMatrix
@@ -171,6 +173,9 @@ class ConsolidationResult:
     reappraised: int = 0
     failed: int = 0  # items whose work raised (requeued, quarantined or already saved), #459
     quarantined: int = 0  # of those, the ones set aside in the quarantine file
+    # Ids of the rows this run wrote to memories.db (promote, correction, continuation), in order. A promoted row keeps its
+    # candidate's created_at, so the heartbeat's interest bump reads these rather than a created-since window (#592).
+    committed_ids: list[str] = field(default_factory=list)
 
     def as_log(self) -> dict:
         return {
@@ -223,6 +228,37 @@ def _promote_all_classifier(_cand: Memory, _context: list[Memory]) -> Decision:
     return Decision("new")
 
 
+class _JudgeSessions:
+    """The sessions one gate run judges its items in: one per instruction text (the classifier's, the re-appraiser's).
+
+    Each is opened when the first item that needs it is judged, so a kind with no item in the run opens nothing, and all
+    are closed when the run ends (``run_consolidation`` closes them on every way out). Each item is still judged on its
+    own: ``judge_session`` clears the conversation before every item after the first, so no earlier item is in context
+    (S71, L2 batch question 6). A provider with no live process judges each item with one ``generate`` call."""
+
+    def __init__(self, provider) -> None:
+        self._provider = provider
+        self._sessions: dict[str, Any] = {}
+
+    def generate(self, system: str, prompt: str) -> str:
+        session = self._sessions.get(system)
+        if session is None:
+            session = self._sessions[system] = judge_session(self._provider, system)
+        return session.generate(prompt)
+
+    def close(self) -> None:
+        """Close every session, whether or not an earlier close raised; the first error is raised after the last."""
+        sessions, self._sessions = list(self._sessions.values()), {}
+        first: BaseException | None = None
+        for session in sessions:
+            try:
+                session.close()
+            except BaseException as exc:  # noqa: BLE001  every session gets its close; the first failure is re-raised below
+                first = first or exc
+        if first is not None:
+            raise first
+
+
 def run_consolidation(
     store: MemoryStore,
     *,
@@ -248,6 +284,9 @@ def run_consolidation(
     the raw reply as evidence) instead of promoting it. ``result.failed`` /
     ``result.quarantined`` count them.
 
+    The Haiku classifier and re-appraiser judge in one live Claude session each for the whole run (opened at the first
+    item of that kind, cleared between items, closed when the run ends on any way out); see ``_JudgeSessions``.
+
     reappraiser: Change 3's injectable importance re-appraiser. None (default)
         builds the Haiku-backed default when `provider` is given, else
         degrades to the no-op fallback (importance unchanged) — mirrors the
@@ -263,24 +302,34 @@ def run_consolidation(
         if not acquired:
             logger.debug("consolidation gate: lock contended — skipping this run")
             return ConsolidationResult(skipped=True)
-        if classifier is None:
-            if provider is not None:
-                classifier = _make_haiku_classifier(provider)
-            else:
-                logger.warning(
-                    "consolidation gate: no classifier and no provider — "
-                    "degrading to promote-all (Pass-1 dedup only)"
+        sessions = _JudgeSessions(provider)
+        try:
+            if classifier is None:
+                if provider is not None:
+                    classifier = _make_haiku_classifier(sessions)
+                else:
+                    logger.warning(
+                        "consolidation gate: no classifier and no provider — "
+                        "degrading to promote-all (Pass-1 dedup only)"
+                    )
+                    classifier = _promote_all_classifier
+            if reappraiser is None:
+                reappraiser = (
+                    _make_haiku_reappraiser(sessions, persona_dir)
+                    if provider is not None
+                    else _noop_reappraiser
                 )
-                classifier = _promote_all_classifier
-        if reappraiser is None:
-            reappraiser = (
-                _make_haiku_reappraiser(provider, persona_dir)
-                if provider is not None
-                else _noop_reappraiser
-            )
-        if emotion_tagger is None and provider is not None:
-            emotion_tagger = make_emotion_tagger(provider)
-        result = _run_locked(store, persona_dir, classifier, hebbian, salience_floor, reappraiser, emotion_tagger)
+            if emotion_tagger is None and provider is not None:
+                emotion_tagger = make_emotion_tagger(provider)
+            result = _run_locked(store, persona_dir, classifier, hebbian, salience_floor, reappraiser, emotion_tagger)
+        except BaseException:
+            sessions.close()  # the step is over: no judge process outlives it, on any way out
+            raise
+        try:
+            sessions.close()
+        except Exception:
+            # Every item is settled by now: a session that will not close is a cleanup failure, not a failed run.
+            logger.warning("consolidation gate: closing the judge sessions failed after a finished run", exc_info=True)
     logger.info("consolidation gate run: %s", json.dumps(result.as_log()))
     return result
 
@@ -398,7 +447,14 @@ def _run_locked(
             target = f" target_id={decision.target_id}" if decision is not None and decision.target_id else ""
             if _settle_failed_item(store, pending, persona_dir, claim, entry, cand, "pass2", exc, result, target):
                 break
-    claim.close()
+    # Once for the whole batch, at the end: each save makes the kept vector matrix stale, and with many memories building it is
+    # the expensive part. A process killed before this point leaves the batch saved, without links by meaning.
+    for new_id in result.committed_ids if hebbian is not None else []:
+        try:
+            links.link(store, hebbian, new_id, links.most_alike(store, hebbian, new_id))
+        except Exception:  # noqa: BLE001 — a saved memory without links is a smaller loss than an aborted tick
+            logger.warning("consolidation gate: no links by meaning for id=%s", new_id, exc_info=True)
+    claim.close()  # last: its files can be held by another program (Windows), and that must not cost the links
     return result
 
 
@@ -553,7 +609,8 @@ def _embed_candidate(content: str) -> tuple[np.ndarray, str] | None:
     Looked up via the MODULE (not a bare imported name) so a test's
     monkeypatch on `embeddings_mod.build_embedding_provider` is honored —
     mirrors `MemoryStore.embed_row`'s / `dedupe.is_duplicate`'s identical
-    dynamic lookup.
+    dynamic lookup. In the bridge it never waits for the model's download:
+    while the model is not built it returns None at once (#833).
 
     Fail-soft: returns None on any provider/compute failure rather than
     raising, so one bad embed cannot lose the candidate or abort the drain
@@ -563,9 +620,12 @@ def _embed_candidate(content: str) -> tuple[np.ndarray, str] | None:
     the row NULL on a repeat failure for the idle backfill to pick up).
     """
     try:
-        provider = embeddings_mod.build_embedding_provider()
+        provider = embeddings_mod.get_ready_embedding_provider()
         vec = provider.embed(content).astype("float32")
         return vec, provider.model_id()
+    except embeddings_mod.EmbeddingNotReadyError:
+        logger.debug("consolidation gate: the embedding model is not built yet; lexical context for this candidate")
+        return None
     except Exception:  # noqa: BLE001 — degrade to lexical context + post-promote embed_row
         logger.warning(
             "consolidation gate: pre-judge candidate embed failed; falling back to "
@@ -845,8 +905,8 @@ def _parse_reappraisal(raw: str, current: float) -> Reappraisal:
     return Reappraisal(float(keyed.group(1)) if keyed else current)
 
 
-def _make_haiku_reappraiser(provider, persona_dir: Path | None = None) -> Reappraiser:
-    """Build the Haiku-backed default importance re-appraiser (Change 3).
+def _make_haiku_reappraiser(sessions: _JudgeSessions, persona_dir: Path | None = None) -> Reappraiser:
+    """Build the Haiku-backed default importance re-appraiser (Change 3), judging in the run's re-appraiser session.
 
     Judges importance fresh from the memory's content in the moment it is
     re-appraised, not from how often it has been recalled: a still-relevant
@@ -867,7 +927,7 @@ def _make_haiku_reappraiser(provider, persona_dir: Path | None = None) -> Reappr
     def _reappraise(memory: Memory) -> Reappraisal:
         try:
             offered = listed_display_forms(persona_dir, memory.content)
-            raw = provider.generate(_reappraiser_user_message(memory, offered), system=prompt)
+            raw = sessions.generate(prompt, _reappraiser_user_message(memory, offered))
             return _parse_reappraisal(raw, memory.importance)
         except ThrottleDeferred:
             raise  # "not now" (expired login, shutdown): the item is retried, not consumed unchanged (#473)
@@ -1155,6 +1215,7 @@ def _dispatch(
     if verdict == "correction" and decision.target_id:
         cand.metadata = {**cand.metadata, "correction_of": decision.target_id}
     store.create(cand)
+    result.committed_ids.append(cand.id)
     # F1 #259 F3: embed-on-write at the pending-queue -> committed-memory
     # promotion — the steady-state embedding path (the idle backfill only
     # mops up rows this misses). The vector itself was already computed
@@ -1172,6 +1233,9 @@ def _dispatch(
             store.write_embedding(cand.id, cand_vec, model_id)
         else:
             store.embed_row(cand.id, cand.content)
+    except embeddings_mod.EmbeddingNotReadyError:
+        # The bridge's background thread is still building the model (#833): no vector now, the idle backfill adds it.
+        logger.debug("consolidation._dispatch: embedding model not built yet for promoted id=%s", cand.id)
     except Exception:  # noqa: BLE001 — degrade to backfill, never abort the drain
         logger.warning(
             "consolidation._dispatch: embed persist failed for promoted id=%s — "
@@ -1201,8 +1265,8 @@ def _fold(existing: str, addition: str) -> str:
     return f"{existing.rstrip()}\n{addition.strip()}"
 
 
-def _make_haiku_classifier(provider) -> Classifier:
-    """Build a Haiku-backed Pass-2 classifier from a generation provider.
+def _make_haiku_classifier(sessions: _JudgeSessions) -> Classifier:
+    """Build a Haiku-backed Pass-2 classifier that judges in the run's classifier session.
 
     Decision QUALITY is advisory (C16, live-only) — the gate mechanism is what
     the gating criteria verify. A failed CALL propagates (the candidate is kept for a
@@ -1219,7 +1283,7 @@ def _make_haiku_classifier(provider) -> Classifier:
         user = _classifier_user_message(cand, context)
         # The CALL is outside any try: a call that fails (a deferral, a CLI error, a timeout) means the candidate was not
         # classified, so the exception goes to the gate, which keeps the candidate for a later run (#473).
-        raw = provider.generate(user, system=prompt)
+        raw = sessions.generate(prompt, user)
         reply = raw if isinstance(raw, str) else ""
         if not reply.strip():
             raise UnusableClassifierReply("empty reply", reply)

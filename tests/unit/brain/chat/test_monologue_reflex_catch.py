@@ -93,10 +93,11 @@ def test_search_interleaves_with_record_monologue(tmp_path: Path, monkeypatch):
         resp, invocations = run_tool_loop(
             messages=[ChatMessage(role="user", content="how is Loopy?")],
             provider=provider,
-            tools=build_tools_list(),
+            tools=build_tools_list("Nell"),
             store=store,
             hebbian=hebbian,
             persona_dir=persona_dir,
+            companion_name=persona_dir.name,
         )
         # All three model calls happened.
         assert provider.chat_calls == 3

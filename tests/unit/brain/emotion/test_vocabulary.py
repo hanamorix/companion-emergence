@@ -29,7 +29,7 @@ def test_emotion_half_life_may_be_none() -> None:
     e = Emotion(
         name="anchor_pull",
         description="gravitational draw toward a specific person",
-        category="nell_specific",
+        category="persona_extension",
         decay_half_life_days=None,
         intensity_clamp=10,
     )
@@ -84,10 +84,10 @@ def test_by_category_complex_has_fourteen() -> None:
     assert {"peace", "calm", "groundedness"} <= names
 
 
-def test_baseline_excludes_nell_specific() -> None:
-    """After the split, framework baseline ships zero nell_specific entries."""
-    nell = vocabulary.by_category("nell_specific")
-    assert nell == []
+@pytest.mark.no_base_failure(reason="a rename of an existing test (#739): the baseline held no persona entry before either")
+def test_baseline_excludes_persona_extensions() -> None:
+    """After the split, the framework baseline ships no persona entry."""
+    assert vocabulary.by_category("persona_extension") == []
 
 
 def test_baseline_count_after_split() -> None:
@@ -312,6 +312,106 @@ def test_canonical_name_leaves_the_baseline_names_unchanged() -> None:
     ["Grief Love Blend", "name____name", "İyi", "  _a-b ", "love_grief__blend", "---", "", "x/y_blend", "__blend", "Á b"],
 )
 def test_canonical_name_is_idempotent(name: str) -> None:
+    from brain.emotion.vocabulary import canonical_name
+
+    once = canonical_name(name)
+    assert canonical_name(once) == once
+
+
+# --- accents and marks are part of the name (#803) ------------------------------------------------------------------------
+
+
+def test_decomposed_and_precomposed_cafe_give_one_name() -> None:
+    from brain.emotion.vocabulary import canonical_name
+
+    assert canonical_name("café") == canonical_name("café") == "café"
+
+
+def test_a_decomposed_accent_inside_a_name_does_not_split_it() -> None:
+    from brain.emotion.vocabulary import canonical_name
+
+    assert canonical_name("cafés") == "cafés"
+    assert canonical_name("Café Au Lait") == "café_au_lait"
+
+
+def test_a_mark_with_no_precomposed_form_stays_attached_to_its_letter() -> None:
+    from brain.emotion.vocabulary import canonical_name
+
+    assert canonical_name("x́y") == "x́y"
+    assert canonical_name("X́ y") == "x́_y"
+
+
+@pytest.mark.no_base_failure(reason="main's tidier only lowercases and swaps hyphens, so it leaves a Devanagari word whole and passes this by design; the test guards the separator step this branch adds, which must keep a combining vowel sign (the earlier separator step split the word at each sign)")
+def test_a_devanagari_word_with_vowel_signs_stays_whole() -> None:
+    from brain.emotion.vocabulary import canonical_name
+
+    word = "किताब"
+    assert canonical_name(word) == word
+
+
+ZWNJ = "\N{ZERO WIDTH NON-JOINER}"
+ZWJ = "\N{ZERO WIDTH JOINER}"
+ZWSP = "\N{ZERO WIDTH SPACE}"
+LRM = "\N{LEFT-TO-RIGHT MARK}"
+
+
+def test_a_word_with_a_zero_width_joiner_or_non_joiner_stays_whole() -> None:
+    from brain.emotion.vocabulary import canonical_name
+
+    persian = f"می{ZWNJ}خواهم"
+    assert canonical_name(persian) == persian
+    assert canonical_name(f"ab{ZWJ}cd") == f"ab{ZWJ}cd"
+    assert canonical_name(f"Ab{ZWJ}Cd e") == f"ab{ZWJ}cd_e"
+    assert canonical_name(f"e Ab{ZWNJ}Cd") == f"e_ab{ZWNJ}cd"
+
+
+@pytest.mark.no_base_failure(reason="main's tidier trims only whitespace and drops nothing else, so a joiner at either end is kept there too and this passes by design; the test pins the edge rule of this branch (a joiner is a word character, so the end-trim leaves it)")
+def test_a_joiner_at_either_end_of_a_name_is_kept() -> None:
+    from brain.emotion.vocabulary import canonical_name
+
+    assert canonical_name(f"{ZWJ}ab") == f"{ZWJ}ab"
+    assert canonical_name(f"ab{ZWNJ}") == f"ab{ZWNJ}"
+    assert canonical_name(f" {ZWJ}ab{ZWNJ} ") == f"{ZWJ}ab{ZWNJ}"
+
+
+def test_other_invisible_characters_still_separate_a_name() -> None:
+    from brain.emotion.vocabulary import canonical_name
+
+    assert canonical_name(f"ab{ZWSP}cd") == "ab_cd"
+    assert canonical_name(f"ab{LRM}cd") == "ab_cd"
+
+
+@pytest.mark.no_base_failure(reason="tidying a tidied name changing nothing is a property main's tidier also has for these inputs and the new one must keep, so it passes on main by design")
+@pytest.mark.parametrize("name", [f"می{ZWNJ}خ", f"ab{ZWJ}cd", f"{ZWJ}ab{ZWNJ}", ZWJ, f"ab{ZWSP}cd {ZWJ}x"])
+def test_canonical_name_is_idempotent_for_joiners(name: str) -> None:
+    from brain.emotion.vocabulary import canonical_name
+
+    once = canonical_name(name)
+    assert canonical_name(once) == once
+
+
+def test_gate_name_accepts_a_name_of_only_joiners_as_it_does_a_lone_mark() -> None:
+    from brain.emotion.vocabulary import gate_name
+
+    assert gate_name(ZWJ) == ZWJ
+
+
+@pytest.mark.no_base_failure(reason="pins that eszett and the Greek, Cyrillic and CJK names are left alone, which the old tidier also did, so it passes on the old code by design; it guards against a casefold or NFKC slip")
+def test_letters_that_are_not_accented_forms_are_not_changed() -> None:
+    from brain.emotion.vocabulary import canonical_name
+
+    assert canonical_name("Straße") == "straße"
+    assert canonical_name("Αγάπη") == "αγάπη"
+    assert canonical_name("Тоска") == "тоска"
+    assert canonical_name("切ない") == "切ない"
+
+
+@pytest.mark.no_base_failure(reason="tidying a tidied name changing nothing is a property the old tidier had for these inputs and the new one must keep, so it passes on the old code by design")
+@pytest.mark.parametrize(
+    "name",
+    ["café", "cafés", "x́y", "किताब", "İyi", "Straße", "́", "á / b́"],
+)
+def test_canonical_name_is_idempotent_for_marks_and_accents(name: str) -> None:
     from brain.emotion.vocabulary import canonical_name
 
     once = canonical_name(name)

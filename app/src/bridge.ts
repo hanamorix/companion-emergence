@@ -137,6 +137,9 @@ export interface PersonaState {
     reflex: InteriorEntry | null;
   };
   soul_highlight: SoulHighlight | null;
+  /** The highest-resonance crystallization, when it is not soul_highlight (which is the newest, #637).
+   *  Optional so an older bridge build, which does not send it, shows no strongest line. */
+  soul_strongest?: SoulHighlight | null;
   connection: {
     provider: string | null;
     /** The model the chat job runs right now (the install-wide setting, or its shipped default after a rejection),
@@ -176,10 +179,11 @@ export interface PersonaState {
    *  Optional so older bridge builds without the field degrade gracefully. */
   provider_auth_expired?: boolean;
   /** Models the Claude CLI rejected (unknown, or not available to this account) among the models the jobs are
-   *  CONFIGURED with (not the ones they run now); [] when none. The connection panel shows a line for each (#440);
-   *  the bridge drops a record when the model changes or a clean reply arrives for it.
+   *  configured with or run now; [] when none. The connection panel shows a line for each (#440);
+   *  the bridge drops a record when the model changes or a clean reply arrives for it. `failing_jobs` names the
+   *  jobs whose shipped default is the rejected model, so they cannot run (#539).
    *  Optional so older bridge builds degrade gracefully. */
-  model_rejections?: Array<{ model: string; since: string; last_at: string; count: number }>;
+  model_rejections?: Array<{ model: string; since: string; last_at: string; count: number; failing_jobs?: string[] }>;
   /** The chat model setting in the install's settings file that the app does not support (the bridge runs the
    *  shipped default instead), shown cut and cleaned; null when the setting is supported (or the provider ignores
    *  it). The panel shows a plain line (#446). Optional so older bridge builds degrade gracefully. */
@@ -197,6 +201,12 @@ export interface PersonaState {
    *  Optional so older bridge builds without the field parse — falls through
    *  to undefined and the UI treats it as an empty list. */
   pending_writes?: PendingWrite[];
+  /** The voice edits that were shown and not answered, oldest first (#925). The event that brings one comes once; these keep
+   *  it through a reload. Optional so older bridge builds without the field degrade to none. */
+  voice_edits_waiting?: VoiceEditWaiting[];
+  /** The messages she sent on her own in the last 24 hours that were neither answered nor closed, oldest first (#936). As
+   *  above: they keep the cards through a reload, and older bridge builds without the field degrade to none. */
+  messages_waiting?: MessageWaiting[];
   /** Gated background jobs and/or the heartbeat currently running in the
    *  bridge process (ram-spike-fix INC-11), ordered LONGEST-RUNNING FIRST
    *  by the bridge; [] when none are. Optional so older bridge builds
@@ -214,8 +224,16 @@ export interface PersonaState {
    *  keeps it until a later attempt clears the record, so the window shows it while it is non-null and cannot close it.
    *  Null/absent when there is nothing to say. Optional so older bridge builds degrade to no notice. */
   rebuild_notice?: RebuildNotice | null;
+  /** The memory-search model is being downloaded by the bridge's background thread ("downloading"), or its download failed and
+   *  it is not on this computer ("failed"); `size_gb` is the library's own figure, null when it has none. The brain keeps no
+   *  copy of this: it is read from its state on each poll, so it goes when the download succeeds. Null/absent when there is
+   *  nothing to say. Optional so older bridge builds degrade to no notice (#833). */
+  embedding_download_notice?: EmbeddingDownloadNotice | null;
   /** #456 (Q6): the supervisor's state ("restarted" with its error, or "failed"); absent on older bridges. */
   supervisor?: SupervisorInfo | null;
+  /** The size cap POST /upload enforces right now, in bytes (the user's `files.upload_max_bytes` setting, #560). Optional so
+   *  older bridge builds without the field degrade to no check in the app: the bridge still refuses a larger file. */
+  upload_max_bytes?: number | null;
 }
 
 /** See `PersonaState.tunables_notice`. */
@@ -224,6 +242,12 @@ export interface TunablesNotice {
   line: number | null;
   column: number | null;
   reason: string | null;
+}
+
+/** See `PersonaState.embedding_download_notice`. */
+export interface EmbeddingDownloadNotice {
+  state: "downloading" | "failed";
+  size_gb: number | null;
 }
 
 /** See `PersonaState.rebuild_notice`. */
@@ -243,6 +267,26 @@ export interface BackgroundJob {
   running_for_seconds: number;
 }
 
+/** One of `PersonaState.messages_waiting`: the fields its `initiate_delivered` event had, with the state it is in now. */
+export interface MessageWaiting {
+  audit_id: string;
+  body: string;
+  urgency: "notify" | "quiet";
+  state: string;
+  timestamp: string;
+}
+
+/** One of `PersonaState.voice_edits_waiting`: the fields its `initiate_delivered` event had. */
+export interface VoiceEditWaiting {
+  audit_id: string;
+  body: string;
+  diff: string | null;
+  old_text: string;
+  new_text: string | null;
+  /** Why Accept would be refused now, or null. */
+  cannot_apply: string | null;
+}
+
 export interface PendingWrite {
   id: string;
   op: "create" | "append";
@@ -258,7 +302,6 @@ export interface PendingWrite {
 export interface BodyState {
   energy: number;
   temperature: number;
-  exhaustion: number;
   session_hours: number;
   days_since_contact: number;
   body_emotions: Record<string, number>;
@@ -713,6 +756,8 @@ export interface BridgeOverlay {
 export interface BridgeHealth {
   liveness: string;
   version?: string;
+  /** #594: release version + commit of the running brain, for display only (`version` is the one to compare). */
+  build?: string;
   overlay?: BridgeOverlay | null;
   /** #335: KINDLED_NO_OVERLAY is set on the bridge — any overlay is ignored on purpose. */
   overlay_disabled?: boolean;
@@ -1008,13 +1053,14 @@ export async function fetchAttunement(persona: string): Promise<AttunementPayloa
 /**
  * Accept a voice-edit proposal. Pass ``editedText`` to accept with
  * user-supplied modifications; omit (or pass null) to accept as-is.
- * Throws on non-2xx.
+ * A 409 means the edit can't be applied (the voice file changed since it was
+ * proposed, say): the brain's reason comes back. Throws on any other non-2xx.
  */
 export async function acceptVoiceEdit(
   persona: string,
   auditId: string,
   editedText?: string | null,
-): Promise<unknown> {
+): Promise<{ ok: true } | { ok: false; cannotApply: string }> {
   const r = await bridgeFetch(persona, (creds) =>
     fetch(`${creds.url}/initiate/voice-edit/accept`, {
       method: "POST",
@@ -1025,8 +1071,16 @@ export async function acceptVoiceEdit(
       }),
     }),
   );
+  if (r.status === 409) {
+    const body = (await r.json().catch(() => null)) as { detail?: unknown } | null;
+    const detail = body?.detail;
+    return {
+      ok: false,
+      cannotApply: typeof detail === "string" && detail ? detail : "The brain refused it and didn't say why.",
+    };
+  }
   if (!r.ok) throw new Error(`/initiate/voice-edit/accept ${r.status}`);
-  return await r.json();
+  return { ok: true };
 }
 
 /**

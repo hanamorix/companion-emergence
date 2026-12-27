@@ -41,20 +41,25 @@ enqueue(record, *, persona_dir)
     ``_MAX_QUEUE``. Nothing is started: the queue is drained by its callers
     below (ram-spike-fix INC-9 removed the daemon worker thread).
 queue_length(persona_dir) -> int
-    Items currently saved in the queue (the central cadence function's
-    "pass 2 has work" probe, S53).
+    Items currently saved in the queue (the bridge's "start pass 2's thread?"
+    probe after a reply and at start, and the thread's "work left?" check).
+wait_until_drained(persona_dir, timeout_s) -> bool
+    Block until the saved queue is empty, a stop was requested, or the timeout passed
+    (the heartbeat's energy step waits for pass 2's thread this way, #650 S131).
 drain_all_locked(persona_dir, *, should_pause=None, on_progress=None,
                  time_budget_s=None) -> int
     Take ``pass2_drain.lock`` (non-blocking); drain queued items serially,
     peek -> dispatch -> pop-and-persist, until the queue is empty or
     ``should_pause``/``time_budget_s`` says stop (checked AFTER every item,
     including the first — never before/during one). Returns the count run.
-    Two callers in this codebase: the bridge supervisor's central cadence
-    function (the pass-2 gated job, ram-spike-fix INC-9 — first in the S55
-    order, run at every idle pass while the queue is non-empty, with
-    ``should_pause`` = "chat is not idle") and ``nell chat --no-bridge``'s
-    exit drain (cli.py, S78/S80 — no ``should_pause`` at all, a bounded
-    ``time_budget_s`` instead).
+    Two callers in this codebase: pass 2's own short-lived thread
+    (``drain_in_own_thread``, below; one per reply that queued work, with
+    ``should_pause`` = "a stop was requested or a reply is in flight") and
+    ``nell chat --no-bridge``'s exit drain (cli.py, S78/S80: no
+    ``should_pause`` at all, a bounded ``time_budget_s`` instead).
+drain_in_own_thread(persona_dir) -> None
+    The thread body: wait for no reply in flight, take the background slot
+    (waiting for its release when another job holds it), drain, end.
 drain_pending(persona_dir, max_items=None) -> int
     Synchronous drain (test helper / on-demand): thin wrapper that calls
     ``drain_all_locked`` with a ``should_pause`` that stops after
@@ -73,8 +78,9 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-from brain.health.json_io import read_json, write_json
+from brain.health.json_io import JsonRead, read_json_result, write_json
 from brain.utils.file_lock import file_lock
+from brain.utils.log_throttle import count_throttled
 
 log = logging.getLogger(__name__)
 
@@ -109,15 +115,30 @@ def _queue_path(persona_dir: Path) -> Path:
     return Path(persona_dir) / "pass2_queue.json"
 
 
-def _load_queue_unlocked(persona_dir: Path) -> list[dict[str, Any]]:
+def _read_queue_unlocked(persona_dir: Path) -> JsonRead:
     """Read the queue file. Missing/corrupt -> empty list (fail toward no
     backlog rather than wedging a drainer on a bad file)."""
-    return read_json(_queue_path(persona_dir), default=list, expect=list)
+    return read_json_result(_queue_path(persona_dir), default=list, expect=list)
+
+
+def _load_queue_unlocked(persona_dir: Path) -> list[dict[str, Any]]:
+    return _read_queue_unlocked(persona_dir).data
 
 
 def _save_queue_unlocked(persona_dir: Path, items: list[dict[str, Any]]) -> None:
     """Atomic temp+replace write (never a torn read of a partial file)."""
     write_json(_queue_path(persona_dir), items, indent=None, fsync=False)
+
+
+def _replace_queue_unlocked(persona_dir: Path, read: JsonRead, items: list[dict[str, Any]]) -> None:
+    """Save ``items`` over the file ``read`` came from. If that file could not be read, its items are lost now that it is
+    replaced, and only now (#501): a read alone, or a save that fails, leaves them where they are."""
+    _save_queue_unlocked(persona_dir, items)
+    if read.outcome == "defaulted":
+        count_throttled(
+            log, "pass2_queue:damaged_file", logging.WARNING,
+            "pass2_queue: the saved queue could not be read and was replaced; its items are lost",
+        )
 
 
 def enqueue(record: dict[str, Any], *, persona_dir: Path) -> None:
@@ -132,8 +153,10 @@ def enqueue(record: dict[str, Any], *, persona_dir: Path) -> None:
     """
     persona_dir = Path(persona_dir)
     with _lock, file_lock(_queue_path(persona_dir)):
-        items = _load_queue_unlocked(persona_dir)
-        if len(items) >= _MAX_QUEUE:
+        read = _read_queue_unlocked(persona_dir)
+        items = read.data
+        full = len(items) >= _MAX_QUEUE
+        if full:
             dropped = items.pop(0)
             log.warning(
                 "pass2_queue overflow (cap=%d); dropped oldest (id=%s, kind=%s)",
@@ -142,7 +165,9 @@ def enqueue(record: dict[str, Any], *, persona_dir: Path) -> None:
                 dropped.get("kind"),
             )
         items.append(record)
-        _save_queue_unlocked(persona_dir, items)
+        _replace_queue_unlocked(persona_dir, read, items)
+        if full:  # #501: dropped only once the shorter queue is saved
+            count_throttled(log, "pass2_queue:full", logging.DEBUG, "pass2_queue: dropped an item, the queue is full")
 
 
 def _peek_head_locked(persona_dir: Path) -> dict[str, Any] | None:
@@ -158,9 +183,9 @@ def _pop_by_id_locked(persona_dir: Path, item_id: str) -> None:
     landing between the peek and this pop is preserved because this removal
     keys on id, not position, against whatever the file holds right now."""
     with _lock, file_lock(_queue_path(persona_dir)):
-        items = _load_queue_unlocked(persona_dir)
-        items = [it for it in items if it.get("id") != item_id]
-        _save_queue_unlocked(persona_dir, items)
+        read = _read_queue_unlocked(persona_dir)
+        items = [it for it in read.data if it.get("id") != item_id]
+        _replace_queue_unlocked(persona_dir, read, items)
 
 
 def _queue_len_locked(persona_dir: Path) -> int:
@@ -170,9 +195,39 @@ def _queue_len_locked(persona_dir: Path) -> int:
 
 def queue_length(persona_dir: Path) -> int:
     """Number of items currently saved in the queue (fresh read under the
-    queue-file lock). The central cadence function's "pass 2 has work"
-    probe (ram-spike-fix INC-9, S53)."""
+    queue-file lock). The probe that decides whether pass 2's own thread
+    is started, and that thread's own "work left?" check."""
     return _queue_len_locked(Path(persona_dir))
+
+
+def wait_until_drained(persona_dir: Path, timeout_s: float) -> bool:
+    """Block until the saved queue is empty, a stop was requested, or `timeout_s` seconds have passed. True when the queue is
+    empty, False on a stop or the timeout. Meant for the heartbeat's energy step, on the supervisor thread (never the reply
+    path): it waits for pass 2's own thread to finish the drain a reply started (#650 S131).
+
+    The wait is the existing background-slot release notification (`cli_throttle.wait_for_background_release`): pass 2's thread
+    holds a slot for the whole drain and pops each item before it lets go, so the release after the last item is the wake that
+    matters; the notification also fires for other jobs' releases, so the queue is read again after each wake (one iteration per
+    notification, no polling interval). The release count is read BEFORE the queue length, so a release between the two is seen
+    by the wait and not lost. The queue length is a fresh read under the queue-file lock (`queue_length`), held only briefly by
+    `enqueue` and the drain's pop, so this thread now shares that lock with them. A non-empty queue with no live pass-2 thread
+    (an item refused after an expired login, a turn that failed after queuing work, a thread that ended on an error or on
+    another process's drain lock) is not told apart from one being drained: the wait then runs to the timeout. The full
+    account is in the comment at the call in `supervisor._heartbeat_and_felt_time`."""
+    from brain.bridge import cli_throttle
+
+    persona_dir = Path(persona_dir)
+    deadline = time.monotonic() + timeout_s
+    while True:
+        seen = cli_throttle.background_release_count()
+        if queue_length(persona_dir) == 0:
+            return True
+        if cli_throttle.shutdown_requested():
+            return False
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return False
+        cli_throttle.wait_for_background_release(seen, remaining)
 
 
 def _dispatch(record: dict[str, Any], *, persona_dir: Path) -> None:
@@ -301,6 +356,64 @@ def drain_all_locked(
             if time_budget_s is not None and (time.monotonic() - start) > time_budget_s:
                 break
         return done
+
+
+def drain_in_own_thread(persona_dir: Path) -> None:
+    """The body of pass 2's own short-lived thread (one per reply that queued work; the bridge starts it, see
+    ``server._start_pass2_drain_after_reply``). Runs on that thread, never the supervisor's.
+
+    Waits for no reply in flight (the app's existing wait), takes the background slot (when another job holds it, waits for
+    its release on a notification, no polling), drains the queue with the same step as ever, and ends. Between items it
+    checks only a reply or a stop (``reply_gate_open``), never the heartbeat. A reply that stops the drain with work left
+    makes it wait again; it ends when the queue is empty, a stop was requested, another process holds the drain lock
+    (``drain_all_locked`` returned 0), the reply gate cannot answer (fails closed: no spinning on it), or an item raised
+    a refusal (``ThrottleDeferred``: expired login, stopping): that item stays at the head of the saved queue and waits for
+    the next reply's thread or the next start (there is no retry trigger by design).
+
+    Edge (L2 item 32): an item queued in the instant before an earlier thread lets go of the drain lock gets a ``drained == 0``
+    from its own thread. The earlier thread looks at the queue length again after its drain returns, so it takes that item;
+    what remains is another process's enqueue after that look, picked up by the next reply's thread or the next start.
+
+    As in ``drain_all_locked``, the reply gate is looked at after an item, so a reply that starts after the slot was taken
+    still lets the first item run.
+
+    Failures: any other exception is logged and ends the thread; the queue stays saved (an item is popped only after it ran).
+    """
+    from brain.bridge import background_jobs, cli_throttle
+
+    persona_dir = Path(persona_dir)
+    refused_with_free_slot = False
+    try:
+        while not cli_throttle.shutdown_requested():
+            # Replies admitted before a stop run to completion, so a thread parked here ends when that reply ends.
+            cli_throttle.wait_for_no_reply_in_flight()
+            with cli_throttle.background_slot(lull_required=False) as slot:
+                if slot:
+                    with background_jobs.running("pass2"):
+                        drained = drain_all_locked(
+                            persona_dir, should_pause=lambda: not cli_throttle.reply_gate_open()
+                        )
+                    log.info("pass-2 thread: drained=%d", drained)
+                    if drained == 0 or _queue_len_locked(persona_dir) == 0:
+                        return
+                    refused_with_free_slot = False
+                    continue
+            if cli_throttle.reply_in_flight():
+                continue  # a reply started between the wait and the slot: wait for it
+            if cli_throttle.wait_for_background_slot():
+                refused_with_free_slot = False
+            elif refused_with_free_slot:
+                return  # refused twice in a row with a free slot and no reply: the gate fails closed; do not spin
+            else:
+                refused_with_free_slot = True  # the slot was released just after the refusal: try once more
+    except cli_throttle.ThrottleDeferred as exc:
+        # Accepted edge (principles P4; #650 / draft PR #655, commit note on the bug round step 6 commit): after a
+        # refusal such as an expired login, this thread ends and the refused item waits at the head of the saved queue for
+        # the next reply's thread or the next start. Nothing retries it in between, by design: a retry trigger would be a
+        # new mechanism. Rare (a login that expired while work was queued) and nothing is lost, the item stays saved.
+        log.info("pass-2 thread ended: %s; the queue stays saved", exc)
+    except Exception:  # noqa: BLE001 - the thread must not die loudly; the queue stays saved
+        log.exception("pass-2 thread failed; the queue stays saved")
 
 
 def drain_pending(persona_dir: Path, max_items: int | None = None) -> int:

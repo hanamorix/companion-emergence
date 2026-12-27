@@ -1014,15 +1014,15 @@ def test_judge_selftune_cadence_due_now_when_missing() -> None:
         pd = Path(d)
         now = datetime(2026, 6, 29, 12, tzinfo=UTC)
         state = pc.load_cadence(pd, dev_constants.JUDGE_TUNE_CADENCE_FILE)
-        assert pc.is_due(state, now=now) is True
+        assert pc.is_due(state, now=now, interval_s=dev_constants.JUDGE_TUNE_INTERVAL_HOURS * 3600.0) is True
 
 
 def test_judge_selftune_cadence_not_due_after_advance_and_fires_at_interval() -> None:
     now = datetime(2026, 6, 29, 12, tzinfo=UTC)
     interval_s = dev_constants.JUDGE_TUNE_INTERVAL_HOURS * 3600.0
     state = pc.advance(now=now, interval_s=interval_s)
-    assert pc.is_due(state, now=now) is False
-    assert pc.is_due(state, now=now + timedelta(seconds=interval_s)) is True
+    assert pc.is_due(state, now=now, interval_s=interval_s) is False
+    assert pc.is_due(state, now=now + timedelta(seconds=interval_s), interval_s=interval_s) is True
 
 
 def test_judge_selftune_cadence_save_load_round_trip() -> None:

@@ -64,15 +64,33 @@ def _entry_timestamps(buffer: Path) -> list[datetime]:
     return stamps
 
 
-def compute_active_session_hours(persona_dir: Path, *, now: datetime) -> float:
+def split_into_runs(stamps: list[datetime]) -> list[list[datetime]]:
+    """Split ``stamps`` (in the order given) into runs: a gap of ``_SESSION_GAP_MINUTES`` or more between two neighbours
+    starts a new run. The one place the 30-minute rule is applied: the live session's start and the stats line's
+    sittings and stretches both call it. An empty list gives no runs."""
+    runs: list[list[datetime]] = []
+    for stamp in stamps:
+        if runs and (stamp - runs[-1][-1]).total_seconds() / 60.0 < _SESSION_GAP_MINUTES:
+            runs[-1].append(stamp)
+        else:
+            runs.append([stamp])
+    return runs
+
+
+def compute_active_session_hours(
+    persona_dir: Path, *, now: datetime, idle_minutes: float = _IDLE_THRESHOLD_MINUTES
+) -> float:
     """How long the *current continuous* chat session has been live, in hours.
 
     For each active conversation buffer in
     ``<persona_dir>/active_conversations/*.jsonl``:
 
-    - If the last turn was more than ``_IDLE_THRESHOLD_MINUTES`` (5 min) ago,
-      the session isn't currently live — the buffer contributes 0.0 (stale /
-      orphan guard).
+    - If the last turn was ``idle_minutes`` ago or more, the session isn't
+      currently live — the buffer contributes 0.0 (stale / orphan guard). The
+      default (5 min) answers "is a chat going on right now?". The body-state
+      tool passes ``_SESSION_GAP_MINUTES`` (#959): the last saved turn is older
+      than 5 minutes in a reply that takes longer, or when saving the person's
+      message failed, and the session is not over then.
     - Otherwise the session started at the head of the *latest contiguous run*
       of turns: walking back from the most recent turn, the run ends at the
       first gap >= ``_SESSION_GAP_MINUTES`` (30 min). A buffer that spans an
@@ -95,19 +113,13 @@ def compute_active_session_hours(persona_dir: Path, *, now: datetime) -> float:
             if not stamps:
                 continue
 
-            # Liveness gate: no activity in the last 5 min → not currently live.
+            # Liveness gate: no activity in the last `idle_minutes` → not currently live.
             last_ts = stamps[-1]
-            if (now - last_ts).total_seconds() / 60.0 >= _IDLE_THRESHOLD_MINUTES:
+            if (now - last_ts).total_seconds() / 60.0 >= idle_minutes:
                 continue
 
-            # Session start = head of the latest contiguous run. Walk back from
-            # the last turn; a gap >= 30 min is where the current sitting began.
-            session_start = last_ts
-            for i in range(len(stamps) - 1, 0, -1):
-                gap_minutes = (stamps[i] - stamps[i - 1]).total_seconds() / 60.0
-                if gap_minutes >= _SESSION_GAP_MINUTES:
-                    break
-                session_start = stamps[i - 1]
+            # Session start = head of the latest contiguous run.
+            session_start = split_into_runs(stamps)[-1][0]
 
             if earliest_start is None or session_start < earliest_start:
                 earliest_start = session_start

@@ -17,6 +17,7 @@ from brain.emotion import engine_files, engine_rebuild, engine_utils
 from brain.emotion.engine_rebuild import CatchUpError, catch_up, replay
 from brain.emotion.engine_utils import EngineState, RepeatEntry, day_of
 from brain.memory.store import Memory, MemoryStore
+from brain.utils import log_throttle
 from tests.unit.brain.emotion._engine_support import (
     change,
     local_day,
@@ -250,12 +251,17 @@ def test_a_point_that_raises_midway_is_put_back_as_it_was_and_the_next_point_sti
     monkeypatch.setattr(engine_rebuild, "fold_entry", folds_then_raises)
     broken = row(D[2], emotions={"joy": 6.0, "grief": 3.0}, mid="broken")
     fine = row(D[3], emotions={"sadness": 2.0}, mid="fine")
+    # warn_throttled's table is process-wide: an earlier run in this process (mutmut runs the suite twice, #882)
+    # would turn this warning into a DEBUG line, so the test starts from an empty table.
+    monkeypatch.setattr(log_throttle, "_last", {})
     with caplog.at_level(logging.WARNING):
         state, folded = _run([broken, fine])
     assert folded == {"fine"}
     assert set(state.emotions) == {"sadness"}
     assert "joy" not in state.emotions
-    assert any("unexpected RuntimeError" in r.getMessage() for r in caplog.records)
+    assert any(
+        r.levelno == logging.WARNING and "unexpected RuntimeError" in r.getMessage() for r in caplog.records
+    )
 
 
 def test_replaying_the_same_window_twice_into_fresh_states_gives_the_same_state() -> None:

@@ -36,7 +36,7 @@ def tick_is_due(
         elapsed_m = (now - datetime.fromisoformat(last)).total_seconds() / 60.0
     except (ValueError, TypeError):
         return True
-    return elapsed_m >= interval_minutes
+    return abs(elapsed_m) >= interval_minutes  # a last run that far ahead was by a wrong clock (#994)
 
 
 def save_tick_cadence(persona_dir, now: datetime) -> None:

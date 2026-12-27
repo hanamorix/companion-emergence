@@ -1,6 +1,9 @@
 import contextlib
 from datetime import UTC, datetime
 
+import pytest
+
+from brain.bridge.cli_throttle import ThrottleDeferred
 from brain.kindled_link.relationship import (
     PeerRelationshipState,
     persist_relationship_state,
@@ -61,8 +64,9 @@ def test_reflection_releases_reserved_slot_on_throttle_defer(tmp_path):
     # Reflection mirrors the gate: atomic reserve, refund on throttle-defer so
     # the deferred call doesn't burn the provider cap (defer ≠ failure).
     spy = _SpyStore(tmp_path / "k.db")
-    run_relationship_reflection(store=spy, provider=_P("{}"), peer_id="kid_a",
-        transcript="x", now=NOW, today="2026-06-20", throttle=_Defer())
+    with pytest.raises(ThrottleDeferred):  # #849: tells the tick this was not a run
+        run_relationship_reflection(store=spy, provider=_P("{}"), peer_id="kid_a",
+            transcript="x", now=NOW, today="2026-06-20", throttle=_Defer())
     assert "try_reserve_provider" in spy.calls
     assert "release_provider_slot" in spy.calls
     assert "incr_provider_count" not in spy.calls

@@ -371,7 +371,7 @@ def _promote_all(candidates, *, deps):
     from brain.initiate.d_call_schema import DCallRow, make_d_call_id
     from brain.initiate.reflection import DDecision, DReflectionResult
 
-    decisions = [DDecision(i, "promote", "stub", "high") for i in range(len(candidates))]
+    decisions = [DDecision(i, "promote", "stub", "high") for i in range(1, len(candidates) + 1)]
     result = DReflectionResult(decisions=decisions, tick_note=None)
     dcall = DCallRow(
         d_call_id=make_d_call_id(deps.now),
@@ -446,12 +446,13 @@ def test_voice_reflection_defers_when_chat_active(tmp_path):
 
     cli_throttle.mark_interactive_active()
 
-    run_voice_reflection_tick(
-        tmp_path,
-        provider=provider,
-        crystallizations=[],
-        dreams=[],
-        companion_name="Nell",
-    )
+    with pytest.raises(cli_throttle.ThrottleDeferred):  # #849: tells the supervisor this was not a run
+        run_voice_reflection_tick(
+            tmp_path,
+            provider=provider,
+            crystallizations=[],
+            dreams=[],
+            companion_name="Nell",
+        )
 
     assert provider.call_count == 0, "provider.complete must not be called while chat is active"

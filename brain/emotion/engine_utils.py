@@ -271,11 +271,26 @@ def _hold(value: float) -> float:
     return min(max(value, 0.0), dev_constants.EMOTION_VALUE_CAP)
 
 
-def _decay(hours: float, half_life_hours: float) -> float:
+def half_life_of(name: str, persona: float | None) -> float:
+    """A feeling's half-life in days once her vocabulary has answered for the tidied `name`: her number (`persona`; None when she has
+    none or her entry is null), else `dev_constants.EMOTION_HALF_LIFE_DAYS`, else `dev_constants.EMOTION_DEFAULT_HALF_LIFE_DAYS`.
+
+    The engine's order (`EmotionEngine.half_life`), reachable without an engine (#784 A4 item 3: a blend's half-life).
+    """
+    if persona is not None:
+        return persona
+    table = dev_constants.EMOTION_HALF_LIFE_DAYS.get(name)
+    if table is not None:
+        return table
+    return dev_constants.EMOTION_DEFAULT_HALF_LIFE_DAYS
+
+
+def decay(hours: float, half_life_hours: float) -> float:
+    """The factor an average's weight is aged by after `hours`, for a half-life of `half_life_hours`."""
     return 0.5 ** (hours / half_life_hours)
 
 
-def _fold_average(average: Average, value: float, w: float) -> None:
+def fold_average(average: Average, value: float, w: float) -> None:
     """`weight = aged weight + w`; `average = average + (value - average) x w / weight`.
 
     The delta form of the weighted mean: an average fed the value it already holds does not move at all, so a steady feeling
@@ -312,19 +327,19 @@ def _fold(
         if state.last_update is not None:
             elapsed = (at - state.last_update).total_seconds() / 3600.0
             for other in state.emotions.values():
-                other.short.weight *= _decay(elapsed, short_hours)
-                other.long.weight *= _decay(elapsed, long_hours)
+                other.short.weight *= decay(elapsed, short_hours)
+                other.long.weight *= decay(elapsed, long_hours)
         state.last_update = at
         w_short = w_long = w
     else:
         # Before the reference time: the entry is pre-aged by its own age and ages nothing else. Both orders store the
         # same sum of w x 0.5^(age / H), so the averages do not depend on the order entries arrive in.
         elapsed = (state.last_update - at).total_seconds() / 3600.0
-        w_short = w * _decay(elapsed, short_hours)
-        w_long = w * _decay(elapsed, long_hours)
+        w_short = w * decay(elapsed, short_hours)
+        w_long = w * decay(elapsed, long_hours)
     emotion_state = existing if existing is not None else EmotionState()
-    _fold_average(emotion_state.short, short_value, w_short)
-    _fold_average(emotion_state.long, long_value, w_long)
+    fold_average(emotion_state.short, short_value, w_short)
+    fold_average(emotion_state.long, long_value, w_long)
     if existing is None:
         if emotion_state.long.weight <= 0.0:
             return  # so old that nothing of it survives: no ghost emotion
@@ -540,7 +555,9 @@ def source_modifier(memory: Memory, trust: float) -> float:
 Check = Path | Literal["registry", "tidy"]
 
 
-def resolve_emotions(raw: Mapping[str, object], *, signed: bool = False, check: Check) -> dict[str, float]:
+def resolve_emotions(
+    raw: Mapping[str, object], *, signed: bool = False, check: Check, dropped: list[str] | None = None
+) -> dict[str, float]:
     """The one step that turns an emotion map into the names and values the engine folds.
 
     First the check on her vocabulary (spec section 6), by `check`: a persona folder asks her vocabulary for that persona
@@ -549,7 +566,7 @@ def resolve_emotions(raw: Mapping[str, object], *, signed: bool = False, check: 
     become canonical (`vocabulary.canonical_name`; the result is keyed by the tidied name); two spellings of one name become one
     entry whose value is the average of the two (this is not the reader's "keep the larger"); then each value is held to 0-10.
     A value that is not a finite number is dropped with a log line. `signed=True` is for a change's amounts: the sign is kept and
-    nothing is held.
+    nothing is held. A caller that passes `dropped` gets the names the check discarded added to it, so it need not ask again (#426).
     """
     used: dict[str, str | None] | None = None
     if check != "tidy":
@@ -562,6 +579,8 @@ def resolve_emotions(raw: Mapping[str, object], *, signed: bool = False, check: 
             logger.warning("dropping an emotion whose name %r is not text", name)
             continue
         if used is not None and used.get(name) is None:
+            if dropped is not None:
+                dropped.append(name)
             continue
         try:
             number = None if isinstance(value, bool) or not isinstance(value, (int, float)) else float(value)
@@ -850,11 +869,22 @@ def _moves_between(
     return moves, felts
 
 
+def persona_past_long_window(persona_start_at: datetime | None, end: datetime) -> bool:
+    """The engine's 30-day test: is `end` at least `EMOTION_LONG_HALF_LIFE_D` days after the persona's start?
+
+    A persona with no recorded start is never past it. `_shift_of` asks it with the end of a feeling's last snapshot day;
+    body energy asks it with the time of the heartbeat it steps (its "used to" multipliers wait for the same 30 days).
+    """
+    if persona_start_at is None:
+        return False
+    return end - persona_start_at >= timedelta(days=dev_constants.EMOTION_LONG_HALF_LIFE_D)
+
+
 def _shift_of(days: Sequence[SnapshotDay], persona_start_at: datetime | None) -> int:
-    if not days or persona_start_at is None:
+    if not days:
         return 0
-    # The gate: the end of the last snapshot day must be at least 30 days after the persona's start.
-    if _day_start(_add_days(days[-1].day, 1)) - persona_start_at < timedelta(days=dev_constants.EMOTION_LONG_HALF_LIFE_D):
+    # The start gate, with the end of the last snapshot day as the end.
+    if not persona_past_long_window(persona_start_at, _day_start(_add_days(days[-1].day, 1))):
         return 0
     long_moves, _ = _moves_between(days, lambda d: d.long)
     long_runs = run_tracker(long_moves, seed=_seed_for(days, 0))
@@ -874,7 +904,7 @@ def _shift_of(days: Sequence[SnapshotDay], persona_start_at: datetime | None) ->
 def shift_for(snapshot_days: Mapping[str, Sequence[SnapshotDay]], persona_start_at: datetime | None) -> dict[str, int]:
     """For each emotion: +1 (a rising run), -1 (a falling run) or 0, from its 30-day snapshot. Rules: A3 E5.22 to E5.26.
 
-    Shifted only when the start gate is open (the last snapshot day ends 30 or more days after `persona_start_at`; null is
+    Shifted only when the start gate is open (`persona_past_long_window` of the end of the last snapshot day; null is
     closed) and the long average has a finished run, and the short average's run in progress is longer than the longest
     finished long run (equal does not count; the long run is measured from its recorded start), and, for a fall, she felt the
     emotion on more than half of the run's days. Takes no `now`: the gate compares the last snapshot day.
@@ -943,10 +973,9 @@ def close_days(state: EngineState, t: datetime) -> None:
     Accepted edges (`docs/source-spec/2026-10-28-emotion-rework-ThinkerOfThoughts-half-design.md` section 6):
 
     * A system clock set forward and then corrected: this function closes the open day and sets `active_day` to the far-future
-      day, and then day closes stop until real time reaches that day, so the shift stays frozen at its last value and, with
-      no day closing, the change-log files the drain would delete pile up. The deletion half belongs to the drain (it
-      anchors on the active day as it stood before its closes). The open design call, telling a corrected clock from a long
-      absence, needs a chosen number or a new rule; it is tracked in #660.
+      day, as it would after a long absence (the two look the same here). The drain's rewind brings it back once the clock is
+      corrected (`rewind_future_day`, #660, `docs/source-spec/2026-11-27-660-clock-forward-unfreeze-design.md`); the jump itself
+      is not undone: the day it closed early stays closed and the weights stay unaged across the skipped days.
     * An entry dated in a day that has already closed cannot undo the zero already folded for it: that day holds both the zero
       and the entry.
     """
@@ -972,11 +1001,65 @@ def close_days(state: EngineState, t: datetime) -> None:
     state.active_day = today
 
 
+def _rewind_target(state: EngineState, clock: datetime) -> str | None:
+    """The open day a rewind to `clock` would set, or None when the rewind is not due or would change nothing (#660)."""
+    if state.active_day is None:
+        return None
+    real = day_of(clock)
+    if real >= state.active_day:
+        return None
+    days = [d.day for e in state.emotions.values() for d in e.snapshot]
+    kept = [day for day in days if day <= real]
+    if days and not kept:
+        return None  # the clock is earlier than every day she has: more likely a clock wrongly set back than a corrected one
+    target = max(real, _add_days(max(kept), 1)) if kept else real
+    if target == state.active_day and len(kept) == len(days):
+        return None
+    return target
+
+
+def rewind_due(state: EngineState, clock: datetime) -> bool:
+    """True when :func:`rewind_future_day` at `clock` would change `state`. Pure: changes nothing (the drain's quick skip)."""
+    return _rewind_target(state, clock) is not None
+
+
+def rewind_future_day(state: EngineState, clock: datetime) -> bool:
+    """Bring the open day back after a clock set forward and then corrected (#660). Pure: mutates `state`, writes nothing.
+
+    `clock` must be read while the caller holds the engine lock: only a clock read before a wait for the lock can see a time
+    earlier than the last save, so a clock read under it is earlier than the open day only after a corrected clock. With `R` the
+    day of `clock`, when `R` is earlier than `active_day`: every snapshot day later than `R` is dropped (those days never
+    happened); `active_day` becomes the later of `R` and the day after the newest remaining snapshot day (snapshot days stay in
+    strictly increasing order); every `last_entry_day` later than that is pulled back to it (validation refuses one later
+    than `active_day`); and a `last_update` later than `clock` is pulled back to it (left there, it would make each quiet-day
+    zero count as old, so quiet days would barely lower a feeling until the next event). Returns whether anything changed: a due
+    rewind that would change nothing changes nothing and returns False. The jump itself is not undone
+    (`docs/source-spec/2026-11-27-660-clock-forward-unfreeze-design.md`).
+
+    Not due when the state has snapshot days and `R` is earlier than all of them: a clock wrongly set back (a dead battery that
+    boots to 2020) looks like a corrected one and would drop her whole 30-day history. Accepted edges: a jump of more than 30
+    days that ran past a midnight can leave only wrong days, so day closes stay frozen until real time reaches the oldest of
+    them; and a clock wrongly set back to a day she still has snapshots from loses the snapshot days after it.
+    """
+    target = _rewind_target(state, clock)
+    if target is None:
+        return False
+    real = day_of(clock)
+    for e in state.emotions.values():
+        e.snapshot = [d for d in e.snapshot if d.day <= real]
+        if e.last_entry_day is not None and e.last_entry_day > target:
+            e.last_entry_day = target
+    if state.last_update is not None and state.last_update > clock:
+        state.last_update = clock
+    state.active_day = target
+    return True
+
+
 def merge_twin_emotion_states(twins: Sequence[EmotionState]) -> EmotionState:
     """One feeling's saved state made from all the saved keys that land on one name (#801 section 7). Pure: no input is changed.
 
     The short and the long average are each the weighted mean over all the twins with the weights added: each later twin is
-    folded into a copy of the first by `_fold_average`, so every weight counts alike wherever the twin sits in the file; all
+    folded into a copy of the first by `fold_average`, so every weight counts alike wherever the twin sits in the file; all
     weights 0 keeps the first twin and a twin of weight 0 adds nothing. The latest `last_entry_day` across the twins is kept (a
     missing one loses). The snapshots are joined by day: a day held by several twins gets the plain mean of their short values and
     of their long values, and counts as felt if any twin felt it (a twin of weight 0 still counts here: its days are days she
@@ -990,8 +1073,8 @@ def merge_twin_emotion_states(twins: Sequence[EmotionState]) -> EmotionState:
     short = Average(first.short.avg, first.short.weight)
     long = Average(first.long.avg, first.long.weight)
     for twin in twins[1:]:
-        _fold_average(short, twin.short.avg, twin.short.weight)
-        _fold_average(long, twin.long.avg, twin.long.weight)
+        fold_average(short, twin.short.avg, twin.short.weight)
+        fold_average(long, twin.long.avg, twin.long.weight)
     held: dict[str, list[SnapshotDay]] = {}
     for twin in twins:
         for day in twin.snapshot:

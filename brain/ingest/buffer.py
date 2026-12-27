@@ -497,6 +497,52 @@ def _latest_user_ts_in_session_archive(persona_dir: Path, session_id: str) -> da
     return None
 
 
+def _archived_file_session(name: str) -> tuple[str, int] | None:
+    """The session id and rank of an archived conversation file's name, or None for any other name.
+
+    ``<sid>.jsonl`` is the legacy single file (rank -1, before every segment); ``<sid>.<NNN>.jsonl`` is segment NNN. A session id
+    holds no dot, so the first dot ends it."""
+    if not name.endswith(".jsonl"):
+        return None
+    session_id, _, segment = name[: -len(".jsonl")].partition(".")
+    if not _SESSION_ID_RE.fullmatch(session_id):
+        return None
+    if not segment:
+        return session_id, -1
+    if segment.isascii() and segment.isdigit():  # str.isdigit() also accepts "²", which int() rejects
+        return session_id, int(segment)
+    return None
+
+
+def archived_files_written_since(persona_dir: Path, since: datetime) -> list[Path]:
+    """The archived conversation files (every session's legacy file and segments) last written at or after ``since``, in name order.
+
+    A file's rows are no later than its last write, so a file last written before ``since`` holds no turn from ``since`` on and is
+    left out without being opened. Reads only: a missing folder lists as [] and nothing is created. An unlistable folder lists as
+    [], and a file that cannot be inspected is left out, each with a warning."""
+    folder = persona_dir / "archived_conversations"
+    try:
+        names = list_dir(folder)
+    except OSError:
+        warn_throttled(logger, "archived_files_written_since:unlistable", "the archived conversations folder cannot be listed")
+        return []
+    since_ns = (since - _EPOCH) // timedelta(microseconds=1) * 1000
+    out: list[Path] = []
+    for name in names:
+        if _archived_file_session(name) is None:
+            continue
+        try:
+            stat = stat_path(folder / name)
+        except OSError:
+            warn_throttled(
+                logger, "archived_files_written_since:stat", "the archived file %s cannot be inspected; skipped", name
+            )
+            continue
+        if stat is not None and stat.is_file and stat.mtime_ns >= since_ns:
+            out.append(folder / name)
+    return out
+
+
 def _latest_user_ts_in_archive(persona_dir: Path, best: datetime | None) -> datetime | None:
     """The later of ``best`` (the newest user ``ts`` already found, None for none) and the newest archived user ``ts``."""
     # Not ``_archived_conversations_dir``: it creates the folder. A missing folder lists as [].
@@ -508,21 +554,13 @@ def _latest_user_ts_in_archive(persona_dir: Path, best: datetime | None) -> date
             logger, "last_user_turn_ts:unlistable_archive", "last_user_turn_ts: the archived conversations folder cannot be listed"
         )
         return best
-    # The session ids come from the names (``<sid>.jsonl`` legacy, ``<sid>.<NNN>.jsonl`` segments; a session id holds no
-    # dot). Each session's last file is read off this one listing: its largest numbered segment, else the legacy file.
+    # Each session's last file is read off this one listing: its largest numbered segment, else the legacy file.
     last_file: dict[str, tuple[int, str]] = {}
     for name in names:
-        if not name.endswith(".jsonl"):
+        parsed = _archived_file_session(name)
+        if parsed is None:
             continue
-        session_id, _, segment = name[: -len(".jsonl")].partition(".")
-        if not _SESSION_ID_RE.fullmatch(session_id):
-            continue
-        if not segment:
-            rank = -1  # the legacy file comes before every numbered segment
-        elif segment.isascii() and segment.isdigit():
-            rank = int(segment)
-        else:
-            continue
+        session_id, rank = parsed
         if session_id not in last_file or (rank, name) > last_file[session_id]:
             last_file[session_id] = (rank, name)
     # Session ids are not in time order, so the sessions are visited newest file first by modification time (a file's
@@ -561,6 +599,45 @@ def last_user_turn_ts(persona_dir: Path) -> datetime | None:
     active files' and the archive's newest user ``ts``. A naive ``ts`` means UTC. Reads only: no folder is created.
     """
     return _latest_user_ts_in_archive(persona_dir, _latest_user_ts_in_active_files(persona_dir))
+
+
+def last_conversation_turns(persona_dir: Path) -> list[dict]:
+    """The user and assistant rows, oldest first, of the conversation that holds the user's last turn; [] for none.
+
+    Its archived rows come first, then those still in its active file; a row in both (a close that stopped halfway) counts
+    once. A row with an unusable speaker or text is left out, and a file that cannot be read is skipped with a log line."""
+    last = last_user_turn_ts(persona_dir)
+    if last is None:
+        return []
+
+    def read(path: Path) -> list[dict]:
+        try:
+            return read_jsonl(path, recover=Recovery.RAISE)
+        except Exception:
+            logger.exception("last_conversation_turns: %s cannot be read; skipped", path.name)
+            return []
+
+    # The active files before the archive: rows only move from the first to the second, so none is missed in between.
+    folder = persona_dir / "active_conversations"
+    active = {sid: read(folder / f"{sid}.jsonl") for sid in list_active_sessions(persona_dir)}
+    archived: dict[str, list[tuple[int, Path]]] = {}
+    for path in archived_files_written_since(persona_dir, _EPOCH):
+        if (parsed := _archived_file_session(path.name)) is not None:
+            archived.setdefault(parsed[0], []).append((parsed[1], path))
+    newest = next(
+        (sid for sid, rows in active.items() if any(r.get("speaker") == "user" and lenient_utc(r.get("ts")) == last for r in rows)),
+        None,
+    )
+    if newest is None:  # its archive was last written at or after that turn, so no older one is opened
+        written = {parsed[0] for p in archived_files_written_since(persona_dir, last) if (parsed := _archived_file_session(p.name))}
+        newest = next((sid for sid in written if _latest_user_ts_in_session_archive(persona_dir, sid) == last), "")
+    rows = [row for _, path in sorted(archived.get(newest, [])) for row in read(path)] + active.get(newest, [])
+    turns = {
+        (str(row.get("ts")), row["speaker"], row["text"]): row
+        for row in rows
+        if row.get("speaker") in ("user", "assistant") and isinstance(row.get("text"), str) and row["text"].strip()
+    }
+    return list(turns.values())
 
 
 # --- Archive commit marker (Bug 3: idempotent archive-under-crash-retry) -----

@@ -10,8 +10,8 @@ alone on its line with no colon (``**MEMORY**``), upper case only. An extended m
 bare marker of that name, it sits in prompt order (NOTES, MEMORY, VERDICT) relative to every accepted marker, and it is the
 last of its name; a NOTES marker must also be the first non-blank line, so no preamble is ever cut off, and a VERDICT
 marker must be the last content of the reply or carry a verdict the prompt offers (close, continue, spawn:), so a prose
-line with text after it cannot end a section and lose that text. Everything else
-(``MEMORY's``, ``VERDICT- x``, a marker word mid-line) is text. A reply with all three bare markers parses exactly as it
+line with text after it cannot end a section and lose that text. An offered verdict does end its section, and text after
+its line is dropped, as it is after the first line of a bare VERDICT section. Everything else (``MEMORY's``, ``VERDICT- x``, a marker word mid-line) is text. A reply with all three bare markers parses exactly as it
 did before extended markers existed.
 """
 from __future__ import annotations
@@ -53,13 +53,13 @@ class SessionOutput:
     verdict: str
     spawn_topics: tuple[str, ...]
     degraded: bool
-    # The sections of MEMORY and VERDICT that carry no text in the reply (both for a degraded reply). A reply with notes
-    # and a non-empty ``missing`` is a layout the parser did not read; the caller records it.
+    # The sections of MEMORY and VERDICT that carry no text in the reply (both for a degraded reply). A reply with a
+    # non-empty ``missing`` is a layout the parser did not read; the caller records it.
     missing: tuple[str, ...]
 
 
 def _is_taken_verdict(raw: str, body_start: int) -> bool:
-    """True when an inline VERDICT marker whose text starts at ``body_start`` may end its section without losing text.
+    """True when an inline VERDICT marker whose text starts at ``body_start`` may end the section it stands in.
 
     A VERDICT section keeps only its first line, so what follows that line is dropped. The marker is therefore taken when
     nothing but white space follows its value line (the last content of the reply, whatever the value says), or when the

@@ -34,6 +34,23 @@ def _opt_out_of_huggingface_telemetry() -> None:
 _opt_out_of_huggingface_telemetry()
 del _opt_out_of_huggingface_telemetry
 
+
+def _opt_out_of_safetensors_conversion() -> None:
+    """Keep transformers from asking Hugging Face to convert a cached model's weights (#573).
+
+    A load of a cached model that has only `.bin` weights starts a background thread that calls the Hugging Face API,
+    `local_files_only` or not. `DISABLE_SAFETENSORS_CONVERSION` is the library's own switch, read at every load. As
+    above, a value the user set is left alone and a blank one is not a choice.
+    """
+    import os
+
+    if not os.environ.get("DISABLE_SAFETENSORS_CONVERSION", "").strip():
+        os.environ["DISABLE_SAFETENSORS_CONVERSION"] = "1"
+
+
+_opt_out_of_safetensors_conversion()
+del _opt_out_of_safetensors_conversion
+
 # Derive version from package metadata so a future bump in pyproject.toml
 # can't silently disagree with what `nell --version` and `brain.__version__`
 # report. Falls back to the last-known string only when running directly

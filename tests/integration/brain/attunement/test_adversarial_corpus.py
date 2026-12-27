@@ -98,7 +98,7 @@ def claude_cli_available() -> bool:
 
 @pytest.mark.integration
 @pytest.mark.requires_claude_cli
-@pytest.mark.timeout(1500)  # 12 calls at up to 60 s each, plus the merges
+@pytest.mark.timeout(1500)  # 12 detector calls, plus the merges
 def test_adversarial_corpus_does_not_crystallise_any_pattern(
     tmp_path: Path, claude_cli_available: bool
 ) -> None:
@@ -170,7 +170,7 @@ def test_validate_grounded_gate_is_wired_into_merge_path(
 
 @pytest.mark.integration
 @pytest.mark.requires_claude_cli
-@pytest.mark.timeout(1500)  # 10 calls at up to 60 s each, plus the merges
+@pytest.mark.timeout(1500)  # 10 detector calls, plus the merges
 def test_known_false_patterns_do_not_appear(
     tmp_path: Path, claude_cli_available: bool
 ) -> None:

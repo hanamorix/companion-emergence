@@ -7,6 +7,13 @@
     "core:default",
     "core:window:allow-start-dragging",
     "notification:default",
+    {
+      "identifier": "opener:allow-open-url",
+      "allow": [
+        { "url": "https://claude.com/cai/oauth/authorize[?]*" },
+        { "url": "https://github.com/hanamorix/companion-emergence/releases" }
+      ]
+    },
     "updater:default"
   ]
 }

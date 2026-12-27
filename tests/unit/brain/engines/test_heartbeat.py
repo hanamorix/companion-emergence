@@ -301,6 +301,26 @@ def test_heartbeat_state_save_and_load_round_trips(tmp_path: Path) -> None:
     assert loaded.last_tick_at == when
 
 
+def test_the_time_the_links_are_faded_up_to_round_trips(tmp_path: Path) -> None:
+    path = tmp_path / "state.json"
+    state = HeartbeatState.fresh(trigger="open")
+    state.last_decay_at = datetime(2026, 4, 23, 10, 0, 0, tzinfo=UTC)
+    state.save(path)
+    loaded = HeartbeatState.load(path)
+    assert loaded is not None
+    assert loaded.last_decay_at == state.last_decay_at
+
+
+@pytest.mark.parametrize("damaged", ["garbage", 5, [1]])
+def test_a_damaged_time_the_links_are_faded_up_to_costs_only_itself(tmp_path: Path, damaged: object) -> None:
+    path = tmp_path / "state.json"
+    HeartbeatState.fresh(trigger="open").save(path)
+    path.write_text(json.dumps({**json.loads(path.read_text()), "tick_count": 77, "last_decay_at": damaged}))
+    loaded = HeartbeatState.load(path)
+    assert loaded is not None
+    assert (loaded.tick_count, loaded.last_decay_at) == (77, None)
+
+
 def test_heartbeat_state_save_is_atomic(tmp_path: Path) -> None:
     """save() writes to <path>.new then renames — no partial writes on crash."""
     path = tmp_path / "state.json"
@@ -483,6 +503,32 @@ def test_second_tick_leaves_stored_emotions_as_written(live_engine: HeartbeatEng
     assert reloaded._stored_emotions == {"love": 9.0, "tenderness": 5.0}
 
 
+@pytest.mark.parametrize(
+    ("days_away", "left"),
+    [
+        pytest.param(6, 0.83, marks=pytest.mark.no_base_failure(reason="a gap under the limit fades in full, as before")),
+        (8, 0.82),
+        (90, 0.82),
+        (3650, 0.82),
+    ],
+)
+def test_one_gap_fades_the_links_by_a_week_at_most(live_engine: HeartbeatEngine, days_away: int, left: float) -> None:
+    """#1025: links lose 0.01 a day, so a hundred days with the app closed, or one tick under a clock that was wrong,
+    took every one of 1 or less. The owner chose the limit: one gap counts for seven days at most."""
+    live_engine.hebbian.strengthen("a", "b", delta=0.89)
+    HeartbeatConfig(dream_every_hours=99999, emit_memory="never").save(live_engine.config_path)
+    live_engine.run_tick(trigger="open")  # init
+    state = HeartbeatState.load(live_engine.state_path)
+    assert state is not None
+    state.last_tick_at -= timedelta(days=days_away)
+    state.save(live_engine.state_path)
+
+    live_engine.run_tick(trigger="open")
+    assert live_engine.hebbian.weight("a", "b") == pytest.approx(left, abs=1e-4)
+    live_engine.run_tick(trigger="close")  # what the limit left out is not taken off later
+    assert live_engine.hebbian.weight("a", "b") == pytest.approx(left, abs=1e-4)
+
+
 def test_dream_gate_respects_config(live_engine: HeartbeatEngine) -> None:
     """dream_every_hours config gates dream firing."""
     _seed_conversation(live_engine.store, "seed", importance=9.0)
@@ -524,6 +570,71 @@ def test_hebbian_gc_prunes_weak_edges(live_engine: HeartbeatEngine) -> None:
     assert result.edges_pruned >= 1
     assert live_engine.hebbian.weight("a", "b") == 0.0
     assert live_engine.hebbian.weight("c", "d") > 0.0
+
+
+@pytest.mark.parametrize("broken", ["heartbeat memory", "state file"])
+def test_a_tick_cut_short_does_not_fade_the_same_time_again(
+    live_engine: HeartbeatEngine, monkeypatch: pytest.MonkeyPatch, broken: str
+) -> None:
+    """#960: the fading was stored at once and the time it counts from only at the end of the tick, so every tick that
+    broke off in between made the next one take the same time off again."""
+    from brain.engines import heartbeat
+
+    live_engine.hebbian.strengthen("a", "b", delta=0.5)
+    HeartbeatConfig(dream_every_hours=999, emit_memory="always").save(live_engine.config_path)
+    live_engine.run_tick(trigger="open")  # init
+    state = HeartbeatState.load(live_engine.state_path)
+    assert state is not None
+    state.last_tick_at -= timedelta(hours=48)
+    state.save(live_engine.state_path)
+
+    def fail(*_a, **_k):
+        raise OSError("broken")
+
+    with monkeypatch.context() as m:
+        m.setattr(heartbeat, *(("write_json", fail) if broken == "state file" else ("build_tier_provider", fail)))
+        for _ in range(3):
+            with pytest.raises(OSError, match="broken"):
+                live_engine.run_tick(trigger="close")
+    live_engine.run_tick(trigger="close")
+
+    # two days at 0.01 a day, once
+    assert live_engine.hebbian.weight("a", "b") == pytest.approx(0.48, abs=1e-4)
+
+
+def test_a_time_that_cannot_be_saved_leaves_the_fading_for_the_next_tick(
+    live_engine: HeartbeatEngine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The rest of the tick still runs: it is the only thing that takes chat memories out of the pending queue."""
+    live_engine.hebbian.strengthen("a", "b", delta=0.5)
+    HeartbeatConfig(dream_every_hours=999, emit_memory="never").save(live_engine.config_path)
+    live_engine.run_tick(trigger="open")  # init
+    state = HeartbeatState.load(live_engine.state_path)
+    assert state is not None
+    state.last_tick_at -= timedelta(hours=48)
+    state.save(live_engine.state_path)
+
+    real_save, saves = HeartbeatState.save, []
+
+    def fail_once(self: HeartbeatState, path: Path) -> None:
+        saves.append(path)
+        if len(saves) == 1:
+            raise PermissionError("locked by a virus scanner")
+        real_save(self, path)
+
+    monkeypatch.setattr(HeartbeatState, "save", fail_once)
+    live_engine.run_tick(trigger="close")
+    assert live_engine.hebbian.weight("a", "b") == 0.5
+    live_engine.run_tick(trigger="close")
+    assert live_engine.hebbian.weight("a", "b") == pytest.approx(0.48, abs=1e-4)
+
+
+@pytest.mark.no_base_failure(reason="guards the new early save: a dry run must not write it; nothing wrote it before")
+def test_a_dry_run_leaves_the_fading_for_the_next_tick(live_engine: HeartbeatEngine) -> None:
+    live_engine.run_tick(trigger="open")  # init
+    before = live_engine.state_path.read_bytes()
+    live_engine.run_tick(trigger="manual", dry_run=True)
+    assert live_engine.state_path.read_bytes() == before
 
 
 def test_research_always_deferred(live_engine: HeartbeatEngine) -> None:
@@ -663,6 +774,33 @@ def test_the_heartbeat_memory_prompt_names_no_decay_pass(
     assert "decay" not in captured["system"].lower()
     assert "—" not in captured["system"]
     assert captured["system"].startswith("You are Nell. You just finished a background heartbeat cycle")
+
+
+def test_the_tick_after_a_clock_that_ran_ahead_counts_no_negative_time(
+    live_engine: HeartbeatEngine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#994: that tick dreams, so it also writes a heartbeat memory; the last tick was "a year from now" then."""
+    prompts: list[str] = []
+
+    class CapturingProvider(FakeProvider):
+        def generate(self, prompt, *, system=None):
+            prompts.append(prompt)
+            return super().generate(prompt, system=system)
+
+    monkeypatch.setattr("brain.engines.heartbeat.build_tier_provider", lambda persona_dir, tier: CapturingProvider())
+    _seed_conversation(live_engine.store, "seed", importance=9.0)
+    live_engine.run_tick(trigger="open")  # init
+    state = HeartbeatState.load(live_engine.state_path)
+    state.last_tick_at = state.last_dream_at = state.last_tick_at + timedelta(days=365)
+    state.save(live_engine.state_path)
+
+    result = live_engine.run_tick(trigger="close")
+
+    assert result.dream_id is not None and result.heartbeat_memory_id is not None
+    assert [p for p in prompts if p.startswith("elapsed=")] == ["elapsed=0.0h, edges_pruned=0, dream_fired=yes"]
+    assert result.elapsed_seconds == 0.0
+    row = json.loads(live_engine.heartbeat_log_path.read_text(encoding="utf-8").splitlines()[-1])
+    assert row["elapsed_seconds"] == 0.0
 
 
 def test_a_heartbeat_state_file_with_a_decay_cursor_from_an_older_build_still_loads_and_drops_it_on_save(
@@ -1280,16 +1418,18 @@ def test_heartbeat_interest_bump_hook(tmp_path: Path) -> None:
         prior_state.last_tick_at = datetime.now(UTC) - timedelta(hours=1)
         prior_state.save(tmp_path / "heartbeat_state.json")
 
-        store.create(
-            Memory.create_new(
-                content="Hana sent me a passage about clarice lispector today",
-                memory_type="fact",
-                domain="brain",
-                emotions={},
-                tags=["auto_ingest", "conversation", "fact"],
-                metadata={"source_summary": "conversation:sess-bump"},
-            )
+        mem = Memory.create_new(
+            content="Hana sent me a passage about clarice lispector today",
+            memory_type="fact",
+            domain="brain",
+            emotions={},
+            tags=["auto_ingest", "conversation", "fact"],
+            metadata={"source_summary": "conversation:sess-bump"},
         )
+        # A minute before the tick: the bump's window ends at the tick's start (#887), and Windows' ~15 ms clock can
+        # give a row made just before run_tick the same timestamp as the tick, which leaves it for the next tick.
+        mem.created_at = datetime.now(UTC) - timedelta(minutes=1)
+        store.create(mem)
 
         engine = HeartbeatEngine(
             store=store,
@@ -2248,6 +2388,38 @@ def test_daemon_state_dream_entry_written_when_dream_fires(tmp_path: Path) -> No
         assert anomaly is None
         assert daemon_state.last_dream is not None
         assert daemon_state.last_dream.dominant_emotion != ""
+    finally:
+        engine.store.close()
+        engine.hebbian.close()
+
+
+def test_writing_down_a_stored_dream_is_not_a_recall(tmp_path: Path, monkeypatch) -> None:
+    """A dream already in the memory store is read from there for daemon_state.json. That read is the brain's own
+    bookkeeping: it must not count as her remembering the dream (#559)."""
+    from brain.engines.daemon_state import load_daemon_state
+
+    engine, persona_dir = _make_engine_with_persona_dir(tmp_path)
+    try:
+        dream = Memory.create_new(
+            content="DREAM: a tide that comes in twice", memory_type="dream", domain="us", emotions={"awe": 6.0}
+        )
+        engine.store.create(dream)
+        HeartbeatConfig(dream_every_hours=0.001, emit_memory="never").save(engine.config_path)
+        engine.run_tick(trigger="open")  # init
+        state = HeartbeatState.load(engine.state_path)
+        assert state is not None
+        state.last_dream_at -= timedelta(hours=1)
+        state.save(engine.state_path)
+        before = engine.store.get(dream.id, bump=False)
+        monkeypatch.setattr(engine, "_try_fire_dream", lambda: dream.id)
+
+        assert engine.run_tick(trigger="close").dream_id == dream.id
+
+        daemon_state, _ = load_daemon_state(persona_dir)
+        assert daemon_state.last_dream is not None
+        assert daemon_state.last_dream.summary.startswith("DREAM: a tide")
+        after = engine.store.get(dream.id, bump=False)
+        assert (after.recall_count, after.last_accessed_at) == (before.recall_count, before.last_accessed_at)
     finally:
         engine.store.close()
         engine.hebbian.close()

@@ -22,6 +22,7 @@ from typing import Literal
 
 from brain.initiate.audit import read_recent_audit
 from brain.initiate.user_pattern import UserPresence
+from brain.utils.time import within_cooldown
 
 logger = logging.getLogger(__name__)
 
@@ -62,33 +63,17 @@ def count_recent_sends(
     window_hours: float,
     now: datetime | None = None,
 ) -> int:
-    """Count audit rows in the last `window_hours` where decision matches urgency."""
+    """Count audit rows in the last `window_hours` where decision matches urgency.
+
+    One dated a whole window or more ahead was written while the clock ran ahead, and does not count (#1002).
+    """
+    now = now or datetime.now(UTC)
     target_decision = f"send_{urgency}"
     return sum(
         1
         for row in read_recent_audit(persona_dir, window_hours=window_hours, now=now)
-        if row.decision == target_decision
+        if row.decision == target_decision and within_cooldown(row.ts, now, window_hours)
     )
-
-
-def _latest_send_time(
-    persona_dir: Path,
-    *,
-    urgency: UrgencyShort,
-    now: datetime | None = None,
-) -> datetime | None:
-    target_decision = f"send_{urgency}"
-    latest: datetime | None = None
-    for row in read_recent_audit(persona_dir, window_hours=72, now=now):
-        if row.decision != target_decision:
-            continue
-        try:
-            ts = datetime.fromisoformat(row.ts)
-        except ValueError:
-            continue
-        if latest is None or ts > latest:
-            latest = ts
-    return latest
 
 
 def check_send_allowed(
@@ -161,10 +146,8 @@ def check_send_allowed(
         return False, f"{urgency}_cap_24h_reached"
 
     min_gap = notify_min_gap_hours if urgency == "notify" else quiet_min_gap_hours
-    last = _latest_send_time(persona_dir, urgency=urgency, now=now)
-    if last is not None:
-        delta = now - last
-        if delta < timedelta(hours=min_gap):
-            return False, f"{urgency}_min_gap_not_met"
+    # The count leaves out a send dated by a clock that ran ahead (#1002).
+    if count_recent_sends(persona_dir, urgency=urgency, window_hours=min_gap, now=now):
+        return False, f"{urgency}_min_gap_not_met"
 
     return True, None

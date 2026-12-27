@@ -19,6 +19,7 @@ from pathlib import Path
 
 import uvicorn
 
+from brain import build_identity
 from brain.bridge import respawn_guard, start_backoff, state_file
 from brain.bridge.server import build_app
 from brain.bridge.shutdown import BridgeShutdownController
@@ -232,6 +233,16 @@ def _detach_runtime_log(handler: logging.Handler | None) -> None:
         handler.close()
 
 
+def _record_build(persona_dir: Path) -> None:
+    """Say which build is starting, in the runtime log and in the persona's ``bridge_starts.jsonl`` (#594), so any later
+    log entry can be matched to the code that wrote it. Best-effort: it never stops a start."""
+    try:
+        logger.info("bridge starting: pid %d, build %s", os.getpid(), build_identity.current())
+        build_identity.record_start(persona_dir, datetime.now(UTC).isoformat())
+    except Exception:  # noqa: BLE001
+        logger.warning("could not record which build is starting", exc_info=True)
+
+
 def run_bridge_foreground(
     persona_dir: Path,
     *,
@@ -248,6 +259,7 @@ def run_bridge_foreground(
     import secrets
 
     _setup_runtime_logging(persona_dir)
+    _record_build(persona_dir)
 
     # #456 (C43 a, C55): watcher files (progress record, hard-exit request, stop intent) left by an earlier process
     # are not this bridge's. Both callers (runner.main, cmd_run) hold the bridge lock here; a runner that lost it has

@@ -5,7 +5,7 @@ the framework baseline, returns JSON-shaped entries ready for writing
 to `{persona_dir}/emotion_vocabulary.json`. Handles all three OG-user
 classes uniformly:
 
-- Nell — every nell_specific emotion she used gets a canonical entry
+- Nell — every canonical personal emotion she used gets its canonical entry
 - Other OG users with same defaults — same canonical entries
 - Power users with runtime-registered customs — placeholder entries
   the user can refine later
@@ -29,7 +29,7 @@ def extract_persona_vocabulary(
     """Return persona-vocabulary entries for emotions referenced in memories
     that are NOT already shipped by the framework baseline.
 
-    Entries for known nell_specific emotions use canonical descriptions +
+    Entries for the canonical personal emotions use canonical descriptions +
     decay values from `_CANONICAL`. Entries for unknown emotion names
     use a placeholder description + sensible default decay (14 days).
 

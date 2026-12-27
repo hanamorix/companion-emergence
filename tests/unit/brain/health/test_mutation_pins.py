@@ -171,9 +171,10 @@ def test_mut_session_hours_archive_and_session_readers_raise_when_unreadable(tmp
 
 
 def test_mut_closure_sites_pass_recover_raise() -> None:
-    """chat_history (an endpoint closure) and _adapt_anchors (a nested helper) are not callable in isolation: pin
-    that their reader call carries recover=Recovery.RAISE, read from the source."""
-    for rel, outer in (("brain/bridge/supervisor.py", "_adapt_anchors"), ("brain/bridge/server.py", "chat_history")):
+    """chat_history (an endpoint closure) is not callable in isolation: pin that its reader call carries
+    recover=Recovery.RAISE, read from the source. (The arcs pass's moment logs, once pinned here too, are proven by
+    behaviour: tests/bridge/test_narrative_pass_moments_676.py, the unreadable-log test.)"""
+    for rel, outer in (("brain/bridge/server.py", "chat_history"),):
         tree = ast.parse((Path(__file__).resolve().parents[4] / rel).read_text(encoding="utf-8"))
         fn = next(
             n for n in ast.walk(tree) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) and n.name == outer

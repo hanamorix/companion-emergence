@@ -1,12 +1,13 @@
 """`read()` and `status()` of the emotion engine (Engine 4, #579).
 
 Reads never write, never recover and never take the lock. `read()` answers `Reading(short, long, difference, shift)` for the
-present emotions whose names are in the vocabulary registry; `{}` while the state cannot be used. It asks the persona loader
-to refresh the registry first, inside its own `try`.
+present emotions whose names are in the vocabulary registry; `{}` while the state cannot be used. The registry
+follows her vocabulary file by itself.
 """
 
 from __future__ import annotations
 
+import json
 import logging
 from pathlib import Path
 
@@ -50,10 +51,6 @@ def _two_emotion_state() -> EngineState:
     return state
 
 
-def _no_refresh(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.delattr(persona_loader, "refresh_if_changed", raising=False)
-
-
 # --- short_values: the one place a reader turns readings into the short-average map ---------------------------------
 
 
@@ -73,8 +70,7 @@ def test_short_values_of_no_readings_is_an_empty_map_and_a_new_dict_each_time() 
     assert engine.short_values(readings) == {}
 
 
-def test_short_values_of_the_real_engine_read_carries_the_stored_short_averages(persona: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    _no_refresh(monkeypatch)
+def test_short_values_of_the_real_engine_read_carries_the_stored_short_averages(persona: Path) -> None:
     save(persona, _two_emotion_state())
     values = engine.short_values(engine.engine_for(persona).read())
     assert values == {"joy": 6.0, "grief": 1.0}  # `ghost` has no weight left, so it is not a reading and not here
@@ -83,8 +79,7 @@ def test_short_values_of_the_real_engine_read_carries_the_stored_short_averages(
 # --- read() (Rd1, Rd4) --------------------------------------------------------------------------------------
 
 
-def test_read_returns_the_stored_averages_their_difference_and_only_the_present_emotions(persona: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    _no_refresh(monkeypatch)
+def test_read_returns_the_stored_averages_their_difference_and_only_the_present_emotions(persona: Path) -> None:
     save(persona, _two_emotion_state())
     readings = install(persona).read()
     assert set(readings) == {"joy", "grief"}  # `ghost` has no long weight: not present
@@ -94,7 +89,6 @@ def test_read_returns_the_stored_averages_their_difference_and_only_the_present_
 
 
 def test_read_changes_no_file_takes_no_lock_and_returns_fresh_values_each_time(persona: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    _no_refresh(monkeypatch)
     save(persona, _two_emotion_state())
     eng = install(persona)
     before = tree(persona)
@@ -111,7 +105,6 @@ def test_read_changes_no_file_takes_no_lock_and_returns_fresh_values_each_time(p
 def test_read_is_empty_while_the_state_is_missing_unreadable_or_flagged_and_takes_no_lock_for_it(
     persona: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    _no_refresh(monkeypatch)
     eng = install(persona)
     spy = LockSpy(monkeypatch)
     assert eng.read() == {}  # missing
@@ -125,8 +118,7 @@ def test_read_is_empty_while_the_state_is_missing_unreadable_or_flagged_and_take
     assert spy.calls == 0  # a lock-taking read fails here even though the answer is empty
 
 
-def test_read_is_empty_while_a_catch_up_failed(persona: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    _no_refresh(monkeypatch)
+def test_read_is_empty_while_a_catch_up_failed(persona: Path) -> None:
     make_live(persona, D[1])
     eng = install(persona, D[8])
     assert eng.is_live()  # the running engine has seen the switch-over; the state is gone afterwards
@@ -138,7 +130,6 @@ def test_read_is_empty_while_a_catch_up_failed(persona: Path, monkeypatch: pytes
 
 
 def test_the_shift_is_worked_out_once_per_state_load_and_kept_with_the_cached_state(persona: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    _no_refresh(monkeypatch)
     save(persona, _two_emotion_state())
     calls: list[int] = []
     real = engine.shift_for
@@ -156,7 +147,6 @@ def test_the_shift_is_worked_out_once_per_state_load_and_kept_with_the_cached_st
 
 def test_the_shift_comes_from_the_snapshot_and_the_start_gate(persona: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """A direct check that the readings carry `shift_for`'s answer for the emotion: the gate is closed with no start date."""
-    _no_refresh(monkeypatch)
     state = _two_emotion_state()
     state.persona_start_at = None
     save(persona, state)
@@ -171,9 +161,8 @@ def test_the_shift_comes_from_the_snapshot_and_the_start_gate(persona: Path, mon
 
 
 def test_a_name_not_in_the_registry_is_left_out_logged_once_and_appears_once_it_is_registered(
-    persona: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    persona: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
-    _no_refresh(monkeypatch)
     state = _two_emotion_state()
     state.emotions[NOVEL] = EmotionState(short=Average(3.0, 1.0), long=Average(3.0, 1.0), last_entry_day=_day(3))
     save(persona, state)
@@ -187,56 +176,22 @@ def test_a_name_not_in_the_registry_is_left_out_logged_once_and_appears_once_it_
     assert NOVEL in eng.read()
 
 
-# --- the refresh (Rd3) ---------------------------------------------------------------------------------------
+# --- a name another process adds (Rd3) --------------------------------------------------------------------------
 
 
-def test_a_name_registered_by_another_process_appears_on_the_next_read_and_the_refresh_gets_the_vocabulary_path(
-    persona: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+@pytest.mark.no_base_failure(reason="the registry followed the file before the dead refresh hook was removed (#784); this pins it through read()")
+def test_a_name_another_process_writes_to_the_vocabulary_file_appears_on_the_next_read(persona: Path) -> None:
+    path = vocabulary_file.vocabulary_path(persona)
+    entry = {"name": NOVEL, "description": "added elsewhere", "category": "persona_extension", "decay_half_life_days": 14.0}
+    path.write_text(json.dumps({"version": 1, "emotions": []}), encoding="utf-8")
+    persona_loader.load_persona_vocabulary(path, read_only=True)
     state = _two_emotion_state()
     state.emotions[NOVEL] = EmotionState(short=Average(3.0, 1.0), long=Average(3.0, 1.0), last_entry_day=_day(3))
     save(persona, state)
-    asked: list[Path] = []
-
-    def refresh(path: Path) -> None:
-        asked.append(path)
-        if vocabulary.get(NOVEL) is None:
-            vocabulary.register(Emotion(name=NOVEL, description="registered elsewhere", category="persona_extension", decay_half_life_days=14.0))
-
-    monkeypatch.setattr(persona_loader, "refresh_if_changed", refresh, raising=False)
-    assert NOVEL in install(persona).read()
-    assert asked == [vocabulary_file.vocabulary_path(persona)]
-
-
-def test_with_no_refresh_function_the_call_does_nothing_and_the_read_returns_the_registrys_names(
-    persona: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    _no_refresh(monkeypatch)
-    save(persona, _two_emotion_state())
-    assert set(install(persona).read()) == {"joy", "grief"}
-
-
-@pytest.mark.parametrize("failure", ["raises", "wrong arguments"])
-def test_a_refresh_that_fails_is_logged_once_and_the_read_still_returns_the_registrys_names_not_empty(
-    persona: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, failure: str
-) -> None:
-    save(persona, _two_emotion_state())
-    if failure == "raises":
-
-        def refresh(path: Path) -> None:
-            raise RuntimeError("the vocabulary file is damaged")
-
-    else:
-
-        def refresh() -> None:  # takes no argument: the call fails with a TypeError
-            return None
-
-    monkeypatch.setattr(persona_loader, "refresh_if_changed", refresh, raising=False)
     eng = install(persona)
-    with caplog.at_level(logging.WARNING, logger="brain.emotion.engine"):
-        assert set(eng.read()) == {"joy", "grief"}
-        assert set(eng.read()) == {"joy", "grief"}
-    assert len([r for r in caplog.records if "vocabulary refresh failed" in r.getMessage()]) == 1  # once per distinct failure
+    assert NOVEL not in eng.read()
+    path.write_text(json.dumps({"version": 1, "emotions": [entry]}), encoding="utf-8")
+    assert NOVEL in eng.read()
 
 
 # --- status (Rd5) -------------------------------------------------------------------------------------------------
@@ -259,7 +214,6 @@ def test_status_for_a_missing_state_a_main_state_a_backup_and_an_unreadable_stat
 
 
 def test_status_is_false_and_read_empty_for_any_failure_of_the_call_itself(persona: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    _no_refresh(monkeypatch)
     eng = install(persona)
     monkeypatch.setattr(eng._state_cache, "get", lambda: (_ for _ in ()).throw(RuntimeError("a bug")))
     assert eng.status() == engine.EngineStatus(False, None)

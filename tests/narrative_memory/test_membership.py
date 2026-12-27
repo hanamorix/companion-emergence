@@ -1,17 +1,14 @@
-"""Membership test — hebbian path + embedding path + boundaries."""
+"""Which memories belong to an arc: a strong connection to any member, and nothing else (#952)."""
 
 from __future__ import annotations
 
 from dataclasses import dataclass
 
-import numpy as np
+import pytest
 
 from brain import dev_constants
 from brain.narrative_memory.arc import Arc, ArcMember
-from brain.narrative_memory.membership import (
-    centroid_for,
-    is_candidate,
-)
+from brain.narrative_memory.membership import is_candidate
 
 
 @dataclass
@@ -26,16 +23,6 @@ class FakeHebbian:
         if (b, a) in self.weights:
             return self.weights[(b, a)]
         return 0.0
-
-
-@dataclass
-class FakeEmbeddings:
-    """EmbeddingsView fake — memory_id -> vector lookup."""
-
-    vectors: dict[str, np.ndarray]
-
-    def get(self, memory_id: str) -> np.ndarray | None:
-        return self.vectors.get(memory_id)
 
 
 def _arc_with_members(member_ids: tuple[str, ...]) -> Arc:
@@ -69,104 +56,17 @@ class FakeMemory:
     id: str
 
 
-def test_is_candidate_hebbian_path_above_threshold():
+@pytest.mark.parametrize(
+    ("weights", "belongs"),
+    [
+        ({("mem_c", "mem_b"): dev_constants.MEMBER_HEBBIAN_THRESHOLD}, True),
+        ({("mem_c", "mem_b"): dev_constants.MEMBER_HEBBIAN_THRESHOLD - 0.01}, False),
+        ({("mem_c", "elsewhere"): 10.0}, False),
+        ({}, False),
+    ],
+)
+def test_a_memory_belongs_when_it_is_strongly_connected_to_any_member(
+    weights: dict[tuple[str, str], float], belongs: bool
+) -> None:
     arc = _arc_with_members(("mem_a", "mem_b"))
-    candidate = FakeMemory(id="mem_c")
-    hebbian = FakeHebbian(weights={("mem_c", "mem_b"): dev_constants.MEMBER_HEBBIAN_THRESHOLD})
-    embeddings = FakeEmbeddings(vectors={})
-    cache: dict[str, np.ndarray] = {}
-    result, via = is_candidate(
-        candidate, arc, hebbian=hebbian, embeddings=embeddings, centroid_cache=cache
-    )
-    assert result is True
-    assert via == "hebbian"
-
-
-def test_is_candidate_hebbian_path_below_threshold():
-    arc = _arc_with_members(("mem_a",))
-    candidate = FakeMemory(id="mem_c")
-    hebbian = FakeHebbian(weights={("mem_c", "mem_a"): dev_constants.MEMBER_HEBBIAN_THRESHOLD - 0.5})
-    embeddings = FakeEmbeddings(vectors={})
-    cache: dict[str, np.ndarray] = {}
-    result, via = is_candidate(
-        candidate, arc, hebbian=hebbian, embeddings=embeddings, centroid_cache=cache
-    )
-    assert result is False
-    assert via is None
-
-
-def test_is_candidate_embedding_path_above_threshold():
-    arc = _arc_with_members(("mem_a",))
-    candidate = FakeMemory(id="mem_c")
-    hebbian = FakeHebbian(weights={})
-    # Cosine = 1.0 for parallel vectors > MEMBER_EMBEDDING_THRESHOLD
-    vec = np.array([1.0, 0.0, 0.0])
-    embeddings = FakeEmbeddings(vectors={"mem_a": vec, "mem_c": vec})
-    cache: dict[str, np.ndarray] = {}
-    result, via = is_candidate(
-        candidate, arc, hebbian=hebbian, embeddings=embeddings, centroid_cache=cache
-    )
-    assert result is True
-    assert via == "embedding"
-
-
-def test_is_candidate_embedding_path_below_threshold():
-    arc = _arc_with_members(("mem_a",))
-    candidate = FakeMemory(id="mem_c")
-    hebbian = FakeHebbian(weights={})
-    # Orthogonal -> cosine 0.0 < MEMBER_EMBEDDING_THRESHOLD
-    embeddings = FakeEmbeddings(
-        vectors={"mem_a": np.array([1.0, 0.0]), "mem_c": np.array([0.0, 1.0])}
-    )
-    cache: dict[str, np.ndarray] = {}
-    result, via = is_candidate(
-        candidate, arc, hebbian=hebbian, embeddings=embeddings, centroid_cache=cache
-    )
-    assert result is False
-    assert via is None
-
-
-def test_is_candidate_both_paths_fail():
-    arc = _arc_with_members(("mem_a",))
-    candidate = FakeMemory(id="mem_c")
-    hebbian = FakeHebbian(weights={})
-    embeddings = FakeEmbeddings(vectors={})
-    cache: dict[str, np.ndarray] = {}
-    result, via = is_candidate(
-        candidate, arc, hebbian=hebbian, embeddings=embeddings, centroid_cache=cache
-    )
-    assert result is False
-    assert via is None
-
-
-def test_centroid_for_with_multiple_members_is_mean():
-    arc = _arc_with_members(("mem_a", "mem_b"))
-    embeddings = FakeEmbeddings(
-        vectors={
-            "mem_a": np.array([1.0, 0.0]),
-            "mem_b": np.array([0.0, 1.0]),
-        }
-    )
-    cache: dict[str, np.ndarray] = {}
-    centroid = centroid_for(arc, embeddings=embeddings, cache=cache)
-    assert centroid is not None
-    np.testing.assert_allclose(centroid, np.array([0.5, 0.5]))
-    # Second call hits cache (same object identity).
-    assert centroid_for(arc, embeddings=embeddings, cache=cache) is centroid
-
-
-def test_centroid_for_single_member_falls_back_to_seed():
-    arc = _arc_with_members(("mem_a",))
-    vec = np.array([1.0, 0.0])
-    embeddings = FakeEmbeddings(vectors={"mem_a": vec})
-    cache: dict[str, np.ndarray] = {}
-    centroid = centroid_for(arc, embeddings=embeddings, cache=cache)
-    assert centroid is not None
-    np.testing.assert_allclose(centroid, vec)
-
-
-def test_centroid_for_all_members_missing_returns_none():
-    arc = _arc_with_members(("mem_a", "mem_b"))
-    embeddings = FakeEmbeddings(vectors={})
-    cache: dict[str, np.ndarray] = {}
-    assert centroid_for(arc, embeddings=embeddings, cache=cache) is None
+    assert is_candidate(FakeMemory(id="mem_c"), arc, hebbian=FakeHebbian(weights=weights)) is belongs

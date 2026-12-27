@@ -44,6 +44,9 @@ class GrowthTickResult:
     proposals_seen: int
     proposals_rejected: int
     vocabulary_crystallizer_status: str = "implemented"
+    # The outcome that ended the vocabulary adds early ("cannot_write" or "missing"), else None. Tells a tick that stopped on a write
+    # failure from one that had no proposal worth adding: both leave `emotions_added` at 0.
+    vocabulary_add_stopped: str | None = None
 
 
 def _should_run_growth_tick(
@@ -84,7 +87,8 @@ def run_growth_tick(
          could not be added (`cannot_write`, logged by the writer, or `missing`: no
          bridge to add through) is neither counted nor logged as added, and the
          tick adds no further name (no second wait on the same lock or bridge);
-         the crystallizer proposes it again.
+         the crystallizer proposes it again. The result's `vocabulary_add_stopped`
+         names that outcome.
 
     `dry_run=True` calls the crystallizer but skips both writes; the
     returned `emotions_added` reflects "would-have-added" semantics.
@@ -112,6 +116,7 @@ def run_growth_tick(
 
     emotions_added = 0
     proposals_rejected = 0
+    add_stopped: str | None = None
 
     for proposal in proposals:
         tidied = gate_name(proposal.name)
@@ -133,6 +138,7 @@ def run_growth_tick(
         if result.outcome in ("cannot_write", "missing"):
             # Nothing was written, and the cause is logged by the writer (`cannot_write`) or is that this process has no bridge to
             # add through (`missing`: only the bridge writes her vocabulary): no further wait for the lock or the bridge this tick.
+            add_stopped = result.outcome
             break
         if result.outcome == "refused":
             proposals_rejected += 1  # a field the entry cannot hold (the access has logged it): not added, not remembered as a name
@@ -186,6 +192,7 @@ def run_growth_tick(
         proposals_seen=len(proposals),
         proposals_rejected=proposals_rejected,
         vocabulary_crystallizer_status=VOCABULARY_CRYSTALLIZER_STATUS,
+        vocabulary_add_stopped=add_stopped,
     )
 
 

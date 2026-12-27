@@ -33,8 +33,9 @@ no median, the turn takes the NO-RERANK path: the coarse cut's candidates are
 ranked by cosine and gated by a COSINE floor (`MemoryStore.get_cosine_floor`,
 its own table, bootstrapped from the same bundled pairs until the daily tick
 calibrates it; the bootstrap is computed once per process at process start,
-never on the reply path, and a failed one is retried at the next lull by the
-central cadence job: until a cosine floor exists this path renders keyword
+never on the reply path, and a failed one is retried in the background (on each
+new message, at the next lull, or when a caller finds the model not built):
+until a cosine floor exists this path renders keyword
 results only, S85). A reranker failure therefore no longer demotes the turn to
 keyword-only. The two scales never mix: a reranked candidate is gated by the
 normalized rerank floor, a cosine-path candidate by the cosine floor, and each
@@ -1264,6 +1265,7 @@ def search_paragraphs(
     *,
     keyword_words: Collection[str] | None = None,
     exclude: Collection[str] = frozenset(),
+    only_ids: Collection[str] | None = None,
     log_calibration: bool,
 ) -> ParagraphSearch | None:
     """One message's per-paragraph semantic search, up to the gated
@@ -1274,7 +1276,8 @@ def search_paragraphs(
     Steps: (1) split (`split_paragraphs`); (2) the lean pool: the stacked
     unit matrix (`EmbeddingMatrix.stacked`, P-23) restricted to the rows that
     are active and in state 'active' (`MemoryStore.active_state_memory_types`,
-    P-27), minus `exclude`; its time plus the token-count probe is the
+    P-27), minus `exclude` and, when `only_ids` is given (#343, the tool's
+    emotion filter; passive recall never gives it), only those; its time plus the token-count probe is the
     message's `T_m` sample (P-26; the embedding provider's construction, its
     model load (S109) and its first embed (S117) are one-time and are not);
     (3) the queries: one paragraph; with token counts unknown the whole
@@ -1331,7 +1334,8 @@ def search_paragraphs(
         return None
     types = store.active_state_memory_types()
     excluded = frozenset(exclude)
-    rows = [i for i, mid in enumerate(ids) if mid in types and mid not in excluded]
+    searched_ids = types.keys() if only_ids is None else types.keys() & frozenset(only_ids)
+    rows = [i for i, mid in enumerate(ids) if mid in searched_ids and mid not in excluded]
     if not rows:
         return None
     row_index = np.asarray(rows, dtype=np.intp)
@@ -1340,9 +1344,13 @@ def search_paragraphs(
     before_provider = _clock()
     try:
         # Looked up via the MODULE so a test's monkeypatch on
-        # `embeddings.build_embedding_provider` is honored.
-        embedder = embeddings_mod.build_embedding_provider()
+        # `embeddings.build_embedding_provider` is honored. In the bridge this never waits for the model's download:
+        # not built yet raises at once and the background thread builds it (#833).
+        embedder = embeddings_mod.get_ready_embedding_provider()
         embedder_model_id = embedder.model_id()
+    except embeddings_mod.EmbeddingNotReadyError:
+        log.debug("semantic recall: the embedding model is not built yet, falling back to lexical")
+        return None
     except Exception:  # noqa: BLE001 — fail-soft
         log.exception("semantic recall: embedding provider unavailable — falling back to lexical")
         return None

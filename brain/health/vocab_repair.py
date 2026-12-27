@@ -22,7 +22,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from brain import prompt_strings
-from brain.emotion import vocabulary_access, vocabulary_file
+from brain.emotion import vocab_heal_marker, vocabulary_access, vocabulary_file
 from brain.emotion.vocabulary import canonical_name
 from brain.health.json_io import Recovery, read_json, write_json
 from brain.health.parse_failures import record_parse_failure
@@ -56,6 +56,7 @@ class RepairReport:
     described: int      # number of placeholder descriptions replaced
     status: str         # "complete" | "skipped"
     completed_at: str   # ISO timestamp
+    refused: bool = False  # #849: descriptions are wanted, but the background slot was refused before any call
 
 
 # ---------------------------------------------------------------------------
@@ -100,12 +101,7 @@ def should_run_vocab_repair(persona_dir: Path) -> bool:
     if data is None:  # missing or corrupt
         return False
 
-    from brain.health.reconstruct import PLACEHOLDER_DESCRIPTION
-
-    for entry in data.get("emotions", []):
-        if isinstance(entry, dict) and entry.get("description") == PLACEHOLDER_DESCRIPTION:
-            return True
-    return False
+    return any(isinstance(entry, dict) and _is_placeholder(entry) for entry in data.get("emotions", []))
 
 
 def run_vocab_repair(
@@ -123,16 +119,14 @@ def run_vocab_repair(
 
     Returns a RepairReport whether or not work was done.
     """
-    from brain.health.reconstruct import PLACEHOLDER_DESCRIPTION
-
     existing = _load_state(persona_dir)
     prior_complete = existing is not None and existing.get("status") == "complete"
     prior_repaired = int(existing.get("repaired", 0)) if prior_complete else 0
     prior_described = int(existing.get("described", 0)) if prior_complete else 0
 
     vocab_path = vocabulary_file.vocabulary_path(persona_dir)
-    data = read_json(vocab_path, default=lambda: None, recover=Recovery.CONTENT, expect=dict)
-    if data is None or not isinstance(data.get("emotions"), list):
+    data = _read_vocabulary_with_entries(vocab_path)
+    if data is None:
         # missing, corrupt (the module logged it), or a file with no emotions list: skip, as before
         return _write_and_return(persona_dir, repaired=0, described=0)
 
@@ -151,8 +145,10 @@ def run_vocab_repair(
         raise OSError(f"vocab_repair: the twin merge could not be written to {vocab_path.name}")
     if merge_result.pairs:
         logger.info("vocab_repair: merged %d variant twin(s): %s", len(merge_result.pairs), merge_result.pairs)
+        vocab_heal_marker.clear(vocab_path)  # entries left her file: the next store-carrying load heals again (#784 A4 item 2)
         # The file changed under us: the steps below work from what it holds now.
-        data = read_json(vocab_path, default=lambda: None, recover=Recovery.CONTENT, expect=dict)
+        # Read the same way as above: a hand edit between the merge's write and this read can leave no emotions list.
+        data = _read_vocabulary_with_entries(vocab_path)
         if data is None:
             return _write_and_return(persona_dir, repaired=0, described=0)
 
@@ -175,7 +171,7 @@ def run_vocab_repair(
     for entry in emotions:
         if not isinstance(entry, dict):
             continue
-        if entry.get("description") != PLACEHOLDER_DESCRIPTION:
+        if not _is_placeholder(entry):
             continue
         name = entry.get("name")
         if not isinstance(name, str):
@@ -224,11 +220,13 @@ def run_vocab_repair(
                 "vocab_repair: Step 2 description derivation failed (kept placeholders): %s", exc
             )
 
-    return _write_and_return(
+    report = _write_and_return(
         persona_dir,
         repaired=prior_repaired + repaired,
-        described=prior_described + described,
+        described=prior_described + (described or 0),
     )
+    report.refused = described is None
+    return report
 
 
 # ---------------------------------------------------------------------------
@@ -252,20 +250,24 @@ def _write_and_return(persona_dir: Path, *, repaired: int, described: int) -> Re
     )
 
 
-def _is_old_stub(entry: dict) -> bool:
-    """The entry is still a placeholder with the old bad half-life (so the bump has not been made by anyone since)."""
-    from brain.health.reconstruct import PLACEHOLDER_DESCRIPTION
-
-    return (
-        entry.get("description") == PLACEHOLDER_DESCRIPTION and entry.get("decay_half_life_days") == _OLD_STUB_DECAY_DAYS
-    )
-
-
 def _is_placeholder(entry: dict) -> bool:
     """The entry still carries the placeholder description (so no one has described it since)."""
     from brain.health.reconstruct import PLACEHOLDER_DESCRIPTION
 
     return entry.get("description") == PLACEHOLDER_DESCRIPTION
+
+
+def _is_old_stub(entry: dict) -> bool:
+    """The entry is still a placeholder with the old bad half-life (so the bump has not been made by anyone since)."""
+    return _is_placeholder(entry) and entry.get("decay_half_life_days") == _OLD_STUB_DECAY_DAYS
+
+
+def _read_vocabulary_with_entries(vocab_path: Path) -> dict | None:
+    """Her vocabulary file as a dict that holds an `emotions` list, else None (missing, corrupt (the reader logged it), or no list)."""
+    data = read_json(vocab_path, default=lambda: None, recover=Recovery.CONTENT, expect=dict)
+    if data is None or not isinstance(data.get("emotions"), list):
+        return None
+    return data
 
 
 def _excerpts_for_name(name: str, store: MemoryStore) -> list[str]:
@@ -275,13 +277,17 @@ def _excerpts_for_name(name: str, store: MemoryStore) -> list[str]:
             persona_dir: Path | None = store.persona_dir
         except ValueError:
             persona_dir = None
-        # F3: cap the search so a high-frequency name doesn't pull all rows.
-        candidates = store.search_text(name, limit=10)
+        # F3: cap the search so a high-frequency name doesn't pull all rows. bump=False: finding evidence for a description is
+        # bookkeeping, not a recall (#784 A4).
+        candidates = store.search_text(name, limit=10, bump=False)
         excerpts = []
         wanted = canonical_name(name)
+        # Names only: a stored emotion whose value is not finite still counts as evidence for its name. Each name a hit carries goes
+        # through the memory check (`names_used`, spec section 6: an emotion that is read is checked against her vocabulary). A name
+        # her vocabulary does not hold that passes the gate is added to it as a stub with the check's placeholder description (a later
+        # run of this repair describes it); a name that fails the gate is discarded, does not match, and is not added. Outside the
+        # owner the bridge makes the add; with no bridge the name is discarded as missing.
         for mem in candidates:
-            # Names only: a stored emotion whose value is not finite still counts as evidence for its name. The repair runs in the
-            # owner, so the check is answered from the registry (a name it cannot hold does not count, spec section 6).
             used = vocabulary_access.names_used(persona_dir, MemoryStore.stored_emotion_names(mem))
             if wanted in {canonical_name(s) for s in used.values() if s is not None}:
                 text = mem.content[:_EXCERPT_CHAR_LIMIT]
@@ -301,10 +307,11 @@ def _describe_stubs(
     stub_names: list[str],
     store: MemoryStore,
     provider: LLMProvider,
-) -> int:
+) -> int | None:
     """Call provider in batches to derive descriptions; write them through `vocabulary_file.replace_fields`.
 
-    Returns the number of descriptions successfully replaced. A batch's descriptions that could not be written raise OSError
+    Returns the number of descriptions successfully replaced, or None when the background slot was refused before the first
+    batch, so nothing was asked. A batch's descriptions that could not be written raise OSError
     (the caller keeps the placeholders and the next start retries).
     """
     described = 0
@@ -339,6 +346,8 @@ def _describe_stubs(
                     "vocab_repair: throttle slot unavailable — "
                     "deferring remaining batches; Step 1 already landed"
                 )
+                if batch_start == 0:
+                    return None
                 break
 
             try:

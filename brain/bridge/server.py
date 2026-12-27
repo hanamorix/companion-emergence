@@ -54,8 +54,15 @@ from fastapi.routing import APIRoute
 from pydantic import BaseModel, Field, StrictBool
 
 from brain import __version__ as _brain_version
-from brain import tunables
-from brain.bridge import cli_throttle, events, model_error, provider_auth, shutdown_progress
+from brain import build_identity, tunables
+from brain.bridge import (
+    call_counter,
+    cli_throttle,
+    events,
+    model_error,
+    provider_auth,
+    shutdown_progress,
+)
 from brain.bridge.chat import (
     ChatMessage,
     ChatResponse,
@@ -80,6 +87,7 @@ from brain.bridge.shutdown import (
 )
 from brain.bridge.shutdown import REASON_UNKNOWN as _STOP_REASON_UNKNOWN
 from brain.bridge.shutdown_progress import tracked_to_thread
+from brain.chat import pass2_queue
 from brain.chat.session import (
     all_sessions,
     create_session,
@@ -101,7 +109,7 @@ from brain.persona_config import PersonaConfig
 from brain.tools.dispatch import dispatch
 from brain.update.overlay import loaded_overlay
 from brain.utils.atomic_write import save_with_backup_text
-from brain.utils.log_throttle import warn_throttled
+from brain.utils.log_throttle import counts_since_start, warn_throttled
 
 logger = logging.getLogger(__name__)
 
@@ -198,31 +206,35 @@ async def _drain_emotion_engine(persona_dir: Path) -> None:
         logger.info("emotion drain not run: the bridge is stopping; the queue is left for the next drain")
 
 
+def _start_pass2_drain(s: BridgeAppState) -> None:
+    """Start pass 2's own short-lived thread when the saved queue has work (blocking: one file-locked read).
+
+    Only a bridge with its background threads on starts it (`pass2_drain_enabled`: never the test-hook bridge or a bridge built
+    with background threads off). A counted task through `start_tracked_thread`, which starts nothing once the stop has begun."""
+    if not s.pass2_drain_enabled or pass2_queue.queue_length(s.persona_dir) == 0:
+        return
+    shutdown_progress.start_tracked_thread(
+        "pass-2 drain",
+        lambda: pass2_queue.drain_in_own_thread(s.persona_dir),
+        name="pass2-drain",
+        daemon=True,
+    )
+
+
+async def _start_pass2_drain_after_reply(s: BridgeAppState) -> None:
+    """After a reply was sent: start pass 2's thread if that reply (or an earlier one) left work queued, off the event loop.
+
+    Like `_drain_emotion_engine`, only the success path calls it (a turn that failed after queuing work waits for the next
+    reply or the next start), and a refusal after the stop began is not an error (the queue stays saved)."""
+    try:
+        await tracked_to_thread("pass-2 start", _start_pass2_drain, s)
+    except cli_throttle.ShutdownDeferred:
+        logger.info("pass-2 thread not started: the bridge is stopping; the queue is left for the next start")
+
+
 def _now() -> str:
     """Return current UTC time as ISO-8601 string."""
     return datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
-
-
-def _extract_old_text_from_diff(diff: str) -> str:
-    """Pull the first removed line out of a simple unified diff.
-
-    Handles the one-line diffs produced by the voice-reflection prompt
-    (a single `- old\n+ new` pair). Skips the `---` file header. Multi-
-    line diff support can come later when reflection learns to propose
-    bigger edits.
-    """
-    for line in diff.splitlines():
-        if line.startswith("- ") and not line.startswith("---"):
-            return line[2:]
-    return ""
-
-
-def _extract_new_text_from_diff(diff: str) -> str:
-    """Pull the first added line out of a simple unified diff. See `_extract_old_text_from_diff`."""
-    for line in diff.splitlines():
-        if line.startswith("+ ") and not line.startswith("+++"):
-            return line[2:]
-    return ""
 
 
 def _word_chunks(text: str) -> list[str]:
@@ -232,6 +244,17 @@ def _word_chunks(text: str) -> list[str]:
     Each chunk sent verbatim so reassembly == original text.
     """
     return re.findall(r"\S+|\s+", text)
+
+
+def _remember_protected(persona_dir: Path) -> None:
+    """Bridge start (#704, S5): remember both file guards' protected folders once, so one seen here and moved before any
+    guard check is still known. Runs in a worker thread (S20). Never raises."""
+    try:
+        from brain.files import protected_memory, read_guard, write_guard
+
+        protected_memory.remember([*write_guard.protected_folders(persona_dir), *read_guard.protected_folders(persona_dir)])
+    except Exception:  # noqa: BLE001 - a start step must not stop the bridge
+        logger.warning("bridge start: could not remember the protected folders", exc_info=True)
 
 
 async def _idle_watcher(state: BridgeAppState, idle_shutdown_seconds: float) -> None:
@@ -405,9 +428,13 @@ class _StreamingProxy:
     send reply_chunk frames in real time — while memory recall, tool dispatch,
     and buffer persistence still go through the full engine pipeline.
 
-    If the real provider does not implement chat_stream() (e.g. OllamaProvider,
-    FakeProvider), chat() falls back to the real provider's chat() unchanged and
-    no chunks are forwarded (the None sentinel is still sent so the WS loop exits).
+    If the real provider has no chat_stream() (e.g. FakeProvider), or has one
+    that does not speak the TextDelta/StreamDone event protocol — marked by
+    ``chat_stream_speaks_events = False``, as OllamaProvider is, whose
+    chat_stream() yields plain str chunks and takes no tools (#810) — chat()
+    calls the real provider's blocking chat() with the turn's tools and
+    forwards the reply as word chunks via _word_chunks. Tool calls come back
+    on that ChatResponse unchanged.
     """
 
     def __init__(
@@ -472,8 +499,10 @@ class _StreamingProxy:
                 audit_offset_before = 0
 
         chat_stream = getattr(self._real, "chat_stream", None)
-        if chat_stream is None:
-            # Provider has no streaming support; call chat() and forward the
+        if chat_stream is None or not getattr(self._real, "chat_stream_speaks_events", True):
+            # Provider has no chat_stream, or one that yields plain text and
+            # takes no tools (OllamaProvider, #810); call chat() — the only
+            # path that carries tools out and tool calls back — and forward the
             # full content as word tokens so the WS still emits reply_chunk frames.
             resp = self._real.chat(messages, tools=tools, options=options)
             if not suppress:
@@ -488,14 +517,14 @@ class _StreamingProxy:
                 if not suppress:
                     self._loop.call_soon_threadsafe(self._q.put_nowait, ev.text)
             elif isinstance(ev, StreamDone):
-                if ev.content and not chunks:
-                    # No per-token deltas arrived (result-frame-only path
-                    # or EOF assistant-snapshot fallback). Queue the
+                if ev.content and not "".join(chunks).strip():
+                    # No per-token deltas with text arrived (result-frame-only
+                    # path or EOF assistant-snapshot fallback). Queue the
                     # content so the WS still emits at least one
                     # reply_chunk frame — otherwise the chat bubble
                     # renders empty until reopen. Bug surfaced in
                     # v0.0.15-alpha.2; fix landed v0.0.16.1.
-                    chunks = [ev.content]
+                    chunks.append(ev.content)
                     if not suppress:
                         self._loop.call_soon_threadsafe(self._q.put_nowait, ev.content)
             elif isinstance(ev, StreamError):
@@ -1217,6 +1246,8 @@ class BridgeAppState:
     # #456 (Q6): the supervisor's state ("running" / "restarted" / "failed" ...), shown on /health and /persona/state.
     supervisor_status: Any | None = None
     migration_thread: Any | None = None  # compaction-backlog-migration (None when background threads are off)
+    # True only on a bridge with background threads on (not the test-hook bridge): replies may start pass 2's own thread.
+    pass2_drain_enabled: bool = False
     auth_token: str | None = None
     shutdown_controller: BridgeShutdownController | None = None
     # #523: the one in-flight launch decision of GET /sessions/active (``_shared_sessions_active_task``); None when idle.
@@ -1532,7 +1563,11 @@ def build_app(
         # Floor bootstraps (name-recall fix S85, revised; spec §2): the cosine
         # (S91: only the COSINE one) bootstrap floor is computed ONCE per
         # process, here at process start, on a daemon thread off every reply
-        # path (recall only peeks the caches). Until it finishes, the no-rerank
+        # path (recall only peeks the caches). That thread also builds the
+        # embedding model (its 2.2 GB download) whenever it is not built, floor
+        # or no floor (#833): `enable_background_embedding_build` below makes
+        # every other caller in this process take its keyword fallback until it
+        # is built instead of waiting. Until the floor exists, the no-rerank
         # path renders keyword results only. The RERANK floor bootstraps on
         # first need in the background; a failed bootstrap is retried in the
         # background on each incoming message (`respond()`, S92) and at the
@@ -1546,6 +1581,7 @@ def build_app(
                 from brain.bridge import cli_throttle as _cli_throttle
                 from brain.memory import floor_startup as _floor_startup
 
+                _floor_startup.enable_background_embedding_build(persona_dir)
                 app.state.bridge.floor_bootstrap_thread = _floor_startup.start_background(
                     persona_dir,
                     activity_marker=_cli_throttle.chat_activity_marker,
@@ -1630,6 +1666,18 @@ def build_app(
             app.state.bridge.supervisor_thread = sup_thread
             if hooks is not None:
                 hooks["start_tasks"](persona_dir)
+            else:
+                # Pass 2 runs on its own short-lived thread per reply; replies may start it from here on. One start now
+                # takes a leftover of an earlier run (or of `nell chat --no-bridge`), which would otherwise wait for the
+                # next reply.
+                app.state.bridge.pass2_drain_enabled = True
+                try:
+                    _start_pass2_drain(app.state.bridge)
+                except Exception:  # noqa: BLE001 - an optional leftover drain must never keep the bridge from starting
+                    logger.exception("pass-2 leftover drain not started; the queue stays saved")
+
+        # #704: remember the protected folders once at start, off the event loop (the lock wait must not block it)
+        await asyncio.to_thread(_remember_protected, persona_dir)
 
         # Idle-shutdown watcher (only if requested)
         idle_task = None
@@ -1838,6 +1886,7 @@ def build_app(
         return {
             "liveness": "ok",
             "version": _brain_version,
+            "build": str(build_identity.current()),  # #594; `version` stays bare: the app's handshake parses it
             "persona": s.persona,
             "uptime_s": int(uptime),
             "pid": os.getpid(),
@@ -1851,9 +1900,15 @@ def build_app(
             "pending_alarms": len(alarms),
             "anomalies": len(anomalies),
             "parse_failures_24h": parse_failures,
+            # #501: how often each `count_throttled` site fired: mostly work a cap or gate dropped, but also lock waits, files
+            # that could not be read and faults of the call counter, so a count is not always lost work. In memory only: it
+            # covers this process's uptime_s, not a day.
+            "cap_counts_since_start": counts_since_start(),
             # #246: the brain's CLI login state — "expired" means background LLM
             # calls are backed off and the app should offer re-authorisation.
             "provider_auth": provider_auth.state(),
+            # #799: today's home-wide count of background model calls (0 with no file or a bad one; never raises).
+            "background_calls_today": call_counter.today_total(),
             "overlay": None if running is None else {
                 "commit": running["commit"], "brain_version": running["brain_version"],
                 "bundle_match": running["bundle_match"]},
@@ -2553,7 +2608,7 @@ def build_app(
         """Apply an accepted voice-edit proposal — three-place write.
 
         Three writes on accept (all best-effort isolated):
-          1. nell-voice.md — atomic (the shared writer), replace old_text with new_text.
+          1. voice.md — atomic (the shared writer), replace old_text with new_text.
           2. initiate_audit.jsonl — record `replied_explicit` transition.
           3. crystallizations.db.voice_evolution — durable record of the edit.
 
@@ -2568,6 +2623,16 @@ def build_app(
             update_audit_state,
         )
         from brain.initiate.memory import update_initiate_memory_for_state
+        from brain.initiate.voice_edit import (
+            ALREADY_THERE,
+            APPLIED_WITH_OTHER_TEXT,
+            MAYBE_APPLIED,
+            PASSAGE_NOT_FOUND,
+            applied_edit,
+            proposed_texts,
+            why_not_applicable,
+            why_not_open,
+        )
         from brain.persona_config import PersonaConfig
         from brain.pronouns import resolve
         from brain.soul.store import SoulStore, VoiceEvolution
@@ -2594,36 +2659,41 @@ def build_app(
             ),
             None,
         )
-        if matched is None or not matched.diff:
+        if matched is None:
             raise HTTPException(
                 status_code=404,
                 detail=f"no voice-edit audit row for {audit_id}",
             )
 
-        old_text = _extract_old_text_from_diff(matched.diff)
-        proposed_new_text = _extract_new_text_from_diff(matched.diff)
-        if not old_text:
-            raise HTTPException(
-                status_code=409,
-                detail="cannot apply voice edit: diff has no removed line",
-            )
-
+        # #907: an edit already applied is not applied again (its new text can contain the old).
+        applied = applied_edit(s.persona_dir, audit_id)
         user_modified = isinstance(with_edits, str) and with_edits != ""
+        if applied is not None:
+            if user_modified and with_edits != applied.new_text:
+                raise HTTPException(status_code=409, detail=APPLIED_WITH_OTHER_TEXT)
+            return {"ok": True, "applied": applied.new_text, "user_modified": applied.user_modified}
+
+        # #926: a "no" stands, and nobody can agree to an edit they never saw.
+        closed = why_not_open(matched)
+        if closed is not None:
+            raise HTTPException(status_code=409, detail=closed)
+
+        old_text, proposed_new_text = proposed_texts(matched)
         new_text = with_edits if user_modified else proposed_new_text
 
-        # Pre-flight the voice template: existence + old_text presence are
-        # validated BEFORE the audit transition so we don't record a
-        # transition we can't honour. The actual file write happens after
-        # the audit update — see comment below.
+        # Pre-flight the voice template: the same check that told the app
+        # whether to offer Accept, run BEFORE the audit transition so we
+        # don't record a transition we can't honour. The actual file write
+        # happens after the audit update — see comment below.
         voice_path = s.persona_dir / "voice.md"
-        if not voice_path.exists():
-            raise HTTPException(status_code=409, detail="voice.md not found")
-        current = voice_path.read_text(encoding="utf-8")
-        if old_text not in current:
-            raise HTTPException(
-                status_code=409,
-                detail=("cannot apply voice edit: old text not present in template"),
-            )
+        current = voice_path.read_text(encoding="utf-8") if voice_path.exists() else ""
+        refusal = why_not_applicable(matched, current, with_edits if user_modified else None)
+        # An accept that stopped before it saved the evolution looks like this. The state and the text can also have come from
+        # elsewhere, so nothing is recorded as applied; the reason only says that it may have been.
+        if refusal in (ALREADY_THERE, PASSAGE_NOT_FOUND) and (matched.delivery or {}).get("current_state") == "replied_explicit":
+            refusal = MAYBE_APPLIED
+        if refusal is not None:
+            raise HTTPException(status_code=409, detail=refusal)
         new_content = current.replace(old_text, new_text, 1)
 
         # Place 1: audit row FIRST — record replied_explicit transition.
@@ -2659,7 +2729,7 @@ def build_app(
                     VoiceEvolution(
                         id=f"ve_{audit_id}",
                         accepted_at=now_iso,
-                        diff=matched.diff,
+                        diff=matched.diff or "",
                         old_text=old_text,
                         new_text=new_text,
                         rationale=matched.decision_reasoning,
@@ -2712,6 +2782,7 @@ def build_app(
             update_audit_state,
         )
         from brain.initiate.memory import update_initiate_memory_for_state
+        from brain.initiate.voice_edit import NEVER_SHOWN, applied_edit, why_not_open
         from brain.persona_config import PersonaConfig
         from brain.pronouns import resolve
 
@@ -2727,6 +2798,16 @@ def build_app(
         audit_id = req.get("audit_id")
         if not isinstance(audit_id, str):
             raise HTTPException(status_code=422, detail="audit_id required (string)")
+        # #907: the edit is already in the voice file; recording a dismissal would be untrue.
+        if applied_edit(s.persona_dir, audit_id) is not None:
+            return {"ok": True}
+        matched = next(
+            (r for r in iter_initiate_audit_full(s.persona_dir) if r.audit_id == audit_id),
+            None,
+        )
+        # #926: nobody saw it, so nobody turned it away. It isn't applied either way.
+        if matched is not None and why_not_open(matched) == NEVER_SHOWN:
+            return {"ok": True}
         now_iso = datetime.now(UTC).isoformat()
         update_audit_state(
             s.persona_dir,
@@ -2736,10 +2817,6 @@ def build_app(
         )
         # Parallel episodic memory re-render so ambient recall sees the
         # dismissal. Best-effort.
-        matched = next(
-            (r for r in iter_initiate_audit_full(s.persona_dir) if r.audit_id == audit_id),
-            None,
-        )
         if matched is not None:
             try:
                 store = MemoryStore(
@@ -3072,7 +3149,8 @@ def build_app(
     # ── POST /vocabulary/lookup and /vocabulary/add: the bridge owns her vocabulary (#801 section 5) ──
     @app.post("/vocabulary/lookup", dependencies=[Depends(require_http_auth)])
     async def vocabulary_lookup_endpoint(req: VocabularyLookupReq) -> dict[str, Any]:
-        found = vocabulary_access.lookup_local(req.names)
+        # The owner's reload can wait on the vocabulary file's lock (up to seconds), so it runs off the event loop like the add route.
+        found = await tracked_to_thread("vocabulary lookup", vocabulary_access.lookup_local, req.names)
         return {"entries": [vocabulary_access.found_to_wire(raw, entry) for raw, entry in found.items()]}
 
     @app.post("/vocabulary/add", dependencies=[Depends(require_http_auth)])
@@ -3126,6 +3204,8 @@ def build_app(
             )
             # The emotion engine's drain runs after the response is sent (spec 3.1 S4), and only on this success path.
             background_tasks.add_task(_drain_emotion_engine, s.persona_dir)
+            # Pass 2's own thread for any work this reply queued (it waits for no reply in flight itself).
+            background_tasks.add_task(_start_pass2_drain_after_reply, s)
             return {
                 "session_id": sid,
                 "reply": result.content,
@@ -3300,20 +3380,29 @@ def build_app(
             # 60s with no frame, so on each silent interval we emit a keepalive
             # frame to reset its idle timer. `respond_task` always puts the
             # None sentinel in its finally, so the loop still terminates.
-            while True:
-                try:
-                    chunk = await asyncio.wait_for(
-                        chunk_q.get(), timeout=_stream_keepalive_seconds()
-                    )
-                except TimeoutError:
-                    if respond_task.done():
-                        # Turn finished; drain the pending sentinel next pass.
+            try:
+                while True:
+                    try:
+                        chunk = await asyncio.wait_for(
+                            chunk_q.get(), timeout=_stream_keepalive_seconds()
+                        )
+                    except TimeoutError:
+                        if respond_task.done():
+                            # Turn finished; drain the pending sentinel next pass.
+                            continue
+                        await ws.send_json({"type": "keepalive", "at": _now()})
                         continue
-                    await ws.send_json({"type": "keepalive", "at": _now()})
-                    continue
-                if chunk is None:
-                    break
-                await ws.send_json({"type": "reply_chunk", "text": chunk})
+                    if chunk is None:
+                        break
+                    await ws.send_json({"type": "reply_chunk", "text": chunk})
+            except Exception:
+                # The client left (Stop, or a closed window), but the reply cannot be cancelled and is still written. Its
+                # message is on disk already (#301), so the turn keeps the lock until it ends: a new message, a snapshot
+                # or a close would otherwise come between the two. A stopping bridge cancels this wait after its grace time.
+                await asyncio.wait({respond_task})
+                if not respond_task.cancelled() and (failed := respond_task.exception()) is not None:
+                    logger.error("stream failed after the client left session=%s", session_id, exc_info=failed)
+                raise
 
             try:
                 result = await respond_task
@@ -3381,6 +3470,7 @@ def build_app(
         # lock is released so the next turn does not wait behind a catch-up, and only on the success path.
         if drain_after_close:
             await _drain_emotion_engine(s.persona_dir)
+            await _start_pass2_drain_after_reply(s)
 
     # ── WS /events — server-push only broadcast ────────────────────────────
     @app.websocket("/events")

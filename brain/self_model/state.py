@@ -26,7 +26,7 @@ from brain.utils.log_throttle import warn_throttled
 
 logger = logging.getLogger(__name__)
 
-_STATE_FILENAME = "self_model_state.json"
+STATE_FILENAME = "self_model_state.json"
 
 # History is bounded — keeps the last N completed gaps.
 _GAP_HISTORY_CAP = 20
@@ -118,7 +118,7 @@ class SelfModelState:
 
 
 def _state_path(persona_dir: Path) -> Path:
-    return persona_dir / _STATE_FILENAME
+    return persona_dir / STATE_FILENAME
 
 
 def load_or_recover(persona_dir: Path) -> tuple[SelfModelState, bool]:

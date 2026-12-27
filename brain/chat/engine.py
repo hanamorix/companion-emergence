@@ -21,11 +21,13 @@ from __future__ import annotations
 import logging
 import time
 from dataclasses import dataclass, field
+from datetime import timedelta
 from pathlib import Path
 
+from brain.body.session_hours import _SESSION_GAP_MINUTES
 from brain.bridge.chat import ChatMessage
 from brain.bridge.provider import LLMProvider
-from brain.chat import say_vs_do
+from brain.chat import reply_leaks, say_vs_do
 from brain.chat.budget import apply_budget
 from brain.chat.prompt import (
     _load_user_name,
@@ -43,14 +45,19 @@ from brain.chat.tool_recruit import select_tools
 from brain.chat.voice import load_voice
 from brain.engines.daemon_state import load_daemon_state
 from brain.ingest.buffer import _now_iso as buffer_now_iso
-from brain.ingest.buffer import read_session
+from brain.ingest.buffer import extract_lock_path, read_cursor, read_session
 from brain.initiate import presence_state
 from brain.memory.hebbian import HebbianMatrix
 from brain.memory.store import MemoryStore
 from brain.soul.store import SoulStore
 from brain.tools.naming import tool_prefix_of
+from brain.utils.file_lock import file_lock
+from brain.utils.time import lenient_utc
 
 logger = logging.getLogger(__name__)
+
+# How long a stored message without a reply is used again when the same text is sent (#301): the gap that ends a session.
+_RESEND_WINDOW = timedelta(minutes=_SESSION_GAP_MINUTES)
 
 
 def _self_model_gap_open(persona_dir: Path) -> bool:
@@ -295,12 +302,16 @@ def _respond_inner(
         outgoing_user_text = f"{user_input}\n{file_block}" if user_input else file_block
     else:
         outgoing_user_text = user_input
-    user_msg = ChatMessage(role="user", content=outgoing_user_text, ts=turn_ts)
+    stored_ts: str | None = None  # when the message was first sent, if the conversation already ends with it (#301)
     try:
         prior_turns = read_session(persona_dir, session.session_id)
+        stored_ts = _unanswered_ts(persona_dir, session.session_id, prior_turns, outgoing_user_text, turn_ts)
+        if stored_ts is not None:
+            prior_turns = prior_turns[:-1]  # this turn's message, not history: the prompt holds it once
         # Note: on call N+1, _persist_turn has already written turn N to
         # the buffer (engine.py persists BEFORE session.append_turn), so
-        # prior_turns reflects the complete prior history with no torn turn.
+        # prior_turns reflects the complete prior history. A turn whose reply
+        # failed left its user line, with no reply after it.
         history_msgs = _buffer_turns_to_messages(persona_dir, prior_turns)
     except Exception:
         logger.exception(
@@ -308,6 +319,19 @@ def _respond_inner(
             session.session_id,
         )
         history_msgs = list(session.history)
+
+    # The user's message goes on disk now, before any model call (the compaction inside apply_budget is one), so a
+    # failed reply, a crash or a closed app cannot lose it (#301). When this write fails, the row is written with the reply.
+    user_msg = ChatMessage(role="user", content=outgoing_user_text, ts=stored_ts or turn_ts)
+    unwritten: list[dict] = []
+    if stored_ts is None:
+        user_record = {
+            "session_id": session.session_id, "speaker": "user", "text": outgoing_user_text, "ts": turn_ts,
+        }
+        if _persist_turn(persona_dir, session.session_id, [user_record]) is not None:
+            unwritten = [user_record]
+    if not unwritten:
+        _note_user_seen(persona_dir, session.session_id, turn_ts)
 
     # No per-turn windowing (see comment at _HISTORY_WINDOW removal): the buffer
     # is sent as-is so the replayed prefix stays byte-stable between compactions.
@@ -377,8 +401,8 @@ def _respond_inner(
     )
     content = response.content or ""
 
-    # 8. Persist turn (best-effort, but surfaced in metadata). The outgoing
-    # user text (with any shared-file path line) is persisted as PLAIN TEXT —
+    # 8. Persist the reply (best-effort, but surfaced in metadata). The user's
+    # text went first, in step 6, with any shared-file path line as PLAIN TEXT:
     # the buffer needs no image_shas now that the transport is gone, and replay
     # simply re-sends the path line as ordinary text.
     #
@@ -391,15 +415,19 @@ def _respond_inner(
         rel = inv.get("stored_image_path") if isinstance(inv, dict) else None
         if rel and rel not in image_rel_paths:
             image_rel_paths.append(rel)
-    persistence_ok, persistence_error = _persist_turn(
-        persona_dir=persona_dir,
-        session_id=session.session_id,
-        user_text=outgoing_user_text,
-        assistant_text=content,
-        image_rel_paths=image_rel_paths,
-        user_ts=turn_ts,
+    persistence_error = _persist_turn(
+        persona_dir, session.session_id, [*unwritten, *_reply_records(session.session_id, content, image_rel_paths)]
     )
+    persistence_ok = persistence_error is None
+    if unwritten and persistence_ok:
+        _note_user_seen(persona_dir, session.session_id, turn_ts)
     session.append_turn(outgoing_user_text, content)
+    # #381: count prompt scaffolding in the model's own text (the blocking providers cut a role label out of `content`).
+    reply_leaks.record(
+        persona_dir,
+        content if response.uncut_content is None else response.uncut_content,
+        user_text=outgoing_user_text,
+    )
 
     duration_ms = int((time.monotonic() - t0) * 1000)
 
@@ -524,23 +552,32 @@ def _buffer_turns_to_messages(persona_dir: Path, turns: list[dict]) -> list[Chat
     return out
 
 
-def _persist_turn(
-    persona_dir: Path,
-    session_id: str,
-    user_text: str,
-    assistant_text: str,
-    image_rel_paths: list[str] | None = None,
-    user_ts: str | None = None,
-) -> tuple[bool, str | None]:
-    """Write both turns to the ingest buffer. Errors are logged, not raised.
+def _unanswered_ts(persona_dir: Path, session_id: str, turns: list[dict], text: str, now: str) -> str | None:
+    """The time of the conversation's last line when it is this very message, sent again and still without a reply (#301).
 
-    Mirrors OG _persist_turn (nell_bridge.py:200-230): failures here must
-    never break the chat response. The ingest pipeline will pick up the
-    buffer on session close (via nell chat REPL exit or supervisor sweep).
+    None means "store it as a new line": also when the line is older than ``_RESEND_WINDOW`` (silence is read from the last
+    user line, so its old time would look like time away), and when a memory pass has read it or is reading it now (its
+    cursor ends up past the line, and the reply would be extracted without its question).
+    """
+    last = turns[-1] if turns else {}
+    if last.get("speaker") != "user" or last.get("text") != text.strip():
+        return None
+    sent, resent = lenient_utc(last.get("ts")), lenient_utc(now)
+    if sent is None or resent is None or not timedelta(0) <= resent - sent < _RESEND_WINDOW:
+        return None
+    try:
+        with file_lock(extract_lock_path(persona_dir, session_id), blocking=False) as no_pass_running:
+            cursor = lenient_utc(read_cursor(persona_dir, session_id))
+    except OSError:
+        logger.warning("engine.respond: extraction cursor unreadable session=%s", session_id, exc_info=True)
+        return None
+    if not no_pass_running or (cursor is not None and cursor >= sent):
+        return None
+    return last["ts"]
 
-    A file-send turn's surfaced path line is already part of ``user_text``
-    (plain text) — no image_shas metadata is written now that the transport
-    is gone.
+
+def _reply_records(session_id: str, assistant_text: str, image_rel_paths: list[str]) -> list[dict]:
+    """The rows a reply adds: one per image she opened, then the reply.
 
     ``image_rel_paths``: content-addressed rel_paths (``images/<sha>.<ext>``)
     for any image read via read_file this turn. Each is written as a distinct
@@ -552,41 +589,34 @@ def _persist_turn(
     memory can bind to the image by content hash. The line text carries no
     em-dash / LLM-tell (persona-surface string rule).
     """
+    images = [
+        {"session_id": session_id, "speaker": "image", "text": f"[image opened, stored at {rel_path}]"}
+        for rel_path in image_rel_paths
+    ]
+    return [*images, {"session_id": session_id, "speaker": "assistant", "text": assistant_text}]
+
+
+def _persist_turn(persona_dir: Path, session_id: str, records: list[dict]) -> str | None:
+    """Append this turn's rows to the ingest buffer. Errors are logged and returned as text, never raised.
+
+    Mirrors OG _persist_turn (nell_bridge.py:200-230): failures here must
+    never break the chat response. The ingest pipeline will pick up the
+    buffer on session close (via nell chat REPL exit or supervisor sweep).
+
+    Called twice a turn (#301): with the user's message before the model is
+    called, so a failed reply cannot lose it, and with the reply's rows after.
+    """
     try:
-        user_record: dict = {
-            "session_id": session_id,
-            "speaker": "user",
-            "text": user_text,
-        }
-        if user_ts is not None:
-            user_record["ts"] = user_ts  # else persist stamps it now
-        image_records: list[dict] = [
-            {
-                "session_id": session_id,
-                "speaker": "image",
-                "text": f"[image opened, stored at {rel_path}]",
-            }
-            for rel_path in image_rel_paths or []
-        ]
-        assistant_record: dict = {
-            "session_id": session_id,
-            "speaker": "assistant",
-            "text": assistant_text,
-        }
-        # Persist the pair under the registry lock, redirecting to the rolled-over
+        # Persist under the registry lock, redirecting to the rolled-over
         # successor if this session was rolled over while the turn was in flight.
         # This closes the resolve-persist race (stage-6 r4): the rollover's
         # destructive section holds the same lock across its seed re-read → pointer
         # write, so this append can never resurrect a just-deleted old buffer — it
         # is either captured into the successor seed or redirected to the live
         # successor. See brain.chat.session.persist_turns_following_successor.
-        #
-        # The image records ride in the SAME call so a rollover cannot split a
-        # turn across two buffers, landing the user line in the successor and
-        # its image lines in the corpse (or vice versa).
-        resolved_user_ts = persist_turns_following_successor(
-            persona_dir, [user_record, *image_records, assistant_record]
-        )
+        # A rollover between the two calls carries the user line into the
+        # successor, and the reply's rows follow it there.
+        persist_turns_following_successor(persona_dir, records)
     except Exception as exc:  # noqa: BLE001
         # The contract here is explicit (per OG nell_bridge.py:200-230):
         # persistence errors must NEVER break the chat response. The chat
@@ -596,20 +626,17 @@ def _persist_turn(
             "conversation buffer write failed session=%s",
             session_id,
         )
-        return False, str(exc)
+        return str(exc)
+    return None
 
-    # Presence event hook (#225): update the persisted last-seen
-    # timestamp (no longer read for silence-days) AFTER persistence succeeds and session.py's registry lock
-    # has released. Own dedicated try/except, deliberately separate from
-    # the persistence try/except above — a presence-hook bug must never be
-    # misreported as a persistence error, and must never break the chat
-    # reply (the turn is already durably persisted by this point).
-    if resolved_user_ts is not None:
-        try:
-            presence_state.record_inbound_turn(persona_dir, resolved_user_ts)
-        except Exception:
-            logger.debug(
-                "record_inbound_turn failed session=%s", session_id, exc_info=True
-            )
 
-    return True, None
+def _note_user_seen(persona_dir: Path, session_id: str, ts: str) -> None:
+    """Presence event hook (#225): update the persisted last-seen timestamp (no longer read for silence-days).
+
+    Its own try/except: a presence-hook bug must never be misreported as a
+    persistence error, and must never break the chat reply.
+    """
+    try:
+        presence_state.record_inbound_turn(persona_dir, ts)
+    except Exception:
+        logger.debug("record_inbound_turn failed session=%s", session_id, exc_info=True)

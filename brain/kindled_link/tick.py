@@ -16,6 +16,7 @@ import logging
 from datetime import UTC, datetime
 from pathlib import Path
 
+from brain.bridge import cli_throttle
 from brain.kindled_link.audit import log_transport
 from brain.kindled_link.cadence import save_tick_cadence, tick_is_due
 from brain.kindled_link.gate import OutboundPayload
@@ -342,7 +343,9 @@ def _tick_peer(
 
     # Relationship reflection — run when cadence is due (provider call; caller
     # already confirmed config.kindled_link_enabled before entering _tick_peer).
-    if reflection_is_due(persona_dir, now):
+    # #849: a refused slot is not a run, so the cadence is left alone and the
+    # reflection stays due for the next tick.
+    if reflection_is_due(persona_dir, peer_id, now) and cli_throttle.slot_available():
         try:
             transcript_rows = store.recent_transcript(peer_id)
             transcript_text = " | ".join(row["text"] for row in reversed(transcript_rows))
@@ -364,7 +367,9 @@ def _tick_peer(
                 persona_name=persona_dir.name,
                 session_id=reflection_session_id,
             )
-            save_reflection_cadence(persona_dir, now)
+            save_reflection_cadence(persona_dir, peer_id, now)
+        except cli_throttle.ThrottleDeferred as exc:  # lost the slot after the check above
+            log.info("kindled tick: reflection refused for %s, still due: %s", peer_id, exc)
         except Exception:  # noqa: BLE001 — fault-isolated; reflection is best-effort
             log.warning("kindled tick: reflection failed for %s", peer_id, exc_info=True)
 

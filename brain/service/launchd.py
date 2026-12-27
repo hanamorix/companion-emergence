@@ -380,12 +380,12 @@ def start_service(*, persona: str) -> subprocess.CompletedProcess[str]:
     return run_launchctl(["kickstart", launchctl_target(persona)], timeout=15)
 
 
-def uninstall_service(*, persona: str, keep_plist: bool = False) -> Path:
+def uninstall_service(*, persona: str, keep_config: bool = False) -> Path:
     """Boot out the persona LaunchAgent and remove its plist unless requested."""
     paths = paths_for_persona(persona)
     # Uninstall should be idempotent: a not-loaded service is already stopped.
     run_launchctl(["bootout", launchctl_target(persona)])
-    if not keep_plist:
+    if not keep_config:
         try:
             paths.plist_path.unlink()
         except FileNotFoundError:

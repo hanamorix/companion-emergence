@@ -1646,10 +1646,11 @@ def test_forced_final_pass_runs_the_json_text_branch_and_writes_nothing(tmp_path
             response, _ = run_tool_loop(
                 [ChatMessage(role="system", content="SYS"), ChatMessage(role="user", content="hi")],
                 provider=_CappedProvider(probe_model="haiku", timeout_seconds=60),
-                tools=build_tools_list(),
+                tools=build_tools_list("Nell"),
                 store=store,
                 hebbian=hebbian,
                 persona_dir=persona_dir,
+                companion_name=persona_dir.name,
                 max_iterations=1,
                 chat_options={"volatile_suffix": "VS", "include_block_clock": False},
             )

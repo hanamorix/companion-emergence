@@ -147,8 +147,11 @@ def test_name_grows_vocab_only_via_crystalliser_not_placeholder_stub(tmp_path: P
     assert any(n.endswith("_blend") for n in names)
 
     entry = next(e for e in data["emotions"] if e["name"].endswith("_blend"))
-    # Proper half-life — NOT the 1.0-day placeholder stub the v0.0.32 bug minted.
-    assert entry["decay_half_life_days"] == 45.0
+    # Proper half-life — NOT the 1.0-day placeholder stub the v0.0.32 bug minted. Since #784 A4 item 3 a blend fades at the mean of
+    # its parents' half-lives (it was a fixed 45 days).
+    from brain.emotion.engine_utils import half_life_of
+
+    assert entry["decay_half_life_days"] == (half_life_of("grief", None) + half_life_of("loneliness", None)) / 2
     assert entry["decay_half_life_days"] != 1.0
     # Real description, not an empty/placeholder string.
     assert isinstance(entry.get("description"), str) and len(entry["description"]) > 20
@@ -341,12 +344,30 @@ def test_live_revise_lowers_the_feeling_and_writes_no_row(tmp_path: Path) -> Non
     assert _reconcile_rows(tmp_path) == []
 
 
-def test_live_revise_off_vocab_channel_folds_nothing(tmp_path: Path) -> None:
-    """The engine's fold checks the channel against her vocabulary (#801 section 6): with no bridge a channel she lacks is discarded."""
+def test_live_revise_off_vocab_channel_in_the_bridge_adds_it_and_folds_it(tmp_path: Path) -> None:
+    """In the bridge a channel she lacks is added as a placeholder entry and folded (#801 section 6; the review ruling accepts the placeholder)."""
+    from brain.emotion import vocabulary
+
+    vocabulary.set_bridge_owner(True)  # as in the bridge, the one process that adds a name (tests/conftest.py restores the flag)
+    eng = _go_live(tmp_path, joy=5.0)
+    assert vocabulary.get("joyy") is None
+    result = reconcile_self_read(persona_dir=tmp_path, action="revise", channel="joyy", delta=0.5)
+    assert result["ok"] is True
+    assert result["delta_written"] is True
+    assert vocabulary.get("joyy") is not None
+    assert _settled(eng)["joyy"].short > 0
+    assert _reconcile_rows(tmp_path) == []
+
+
+def test_live_revise_off_vocab_channel_without_a_bridge_is_dropped(tmp_path: Path) -> None:
+    """The channel is checked against her vocabulary (#801 section 6): with no bridge a channel she lacks is discarded, and
+    the call says so instead of reporting success (#816)."""
+    from brain.self_model.reconcile import _NAME_MISSING
+
     eng = _go_live(tmp_path, joy=5.0)
     before = _settled(eng)
     result = reconcile_self_read(persona_dir=tmp_path, action="revise", channel="zorblesque", delta=0.5)
-    assert result["delta_written"] is False  # a channel her vocabulary cannot hold is not folded, and the tool says so
+    assert result == {"error": _NAME_MISSING.format(channel="zorblesque")}  # not folded, and the tool says so
     assert _settled(eng) == before
     assert _reconcile_rows(tmp_path) == []
 
@@ -364,8 +385,28 @@ def _raising_tick(exc: Exception):
 _NAMING_STEM = "the naming step did not finish this time"
 _CHANGE_STEM = "the step that applies your change to your emotions did not finish this time"
 
+# The owner-approved wording of a lock that stayed busy (#803 m5), copied from the approved file, never built from the code's
+# pieces. Messages 1-4: accept or revise; 5-8: name; each is the stem, then ": ", then the reason.
+_CHANGE_FALLBACK_REASON = "another part of the app was using a file this step needed for the whole time this call waited, so your change was not applied. Make the same call again in this reply, which usually works because the other use is short. If it fails again, leave it: this gap is already marked as acknowledged, and the same channel will not come up in a new gap for about 24 hours."
+_NAMING_FALLBACK_REASON = "another part of the app was using a file this step needed for the whole time this step waited, so it stopped there. Make the same call again in this reply. If it fails again, leave it: the part that was saved before this step stays saved."
+_LOCK_MESSAGES = {
+    1: "the step that applies your change to your emotions did not finish this time: another part of the app was using the file that holds the current state of your emotions (emotion_state.json) for the whole 5 seconds this call waited, so your change was not applied. Make the same call again in this reply, which usually works because the other use is short. If it fails again, leave it: this gap is already marked as acknowledged, and the same channel will not come up in a new gap for about 24 hours.",
+    2: "the step that applies your change to your emotions did not finish this time: another part of the app was using the file that holds your list of emotion names (emotion_vocabulary.json) for the whole 5 seconds this call waited, so your change was not applied. Make the same call again in this reply, which usually works because the other use is short. If it fails again, leave it: this gap is already marked as acknowledged, and the same channel will not come up in a new gap for about 24 hours.",
+    3: "the step that applies your change to your emotions did not finish this time: another part of the app was using a file this step needed for the whole 5 seconds this call waited, so your change was not applied. Make the same call again in this reply, which usually works because the other use is short. If it fails again, leave it: this gap is already marked as acknowledged, and the same channel will not come up in a new gap for about 24 hours.",
+    4: "the step that applies your change to your emotions did not finish this time: another part of the app was using a file this step needed for the whole time this call waited, so your change was not applied. Make the same call again in this reply, which usually works because the other use is short. If it fails again, leave it: this gap is already marked as acknowledged, and the same channel will not come up in a new gap for about 24 hours.",
+    5: "the naming step did not finish this time: another part of the app was using the file that holds your list of emotion names (emotion_vocabulary.json) for the whole 5 seconds this step waited, so it stopped there. Make the same call again in this reply. If it fails again, leave it: the part that was saved before this step stays saved.",
+    6: "the naming step did not finish this time: another part of the app was using the file that holds the current state of your emotions (emotion_state.json) for the whole 5 seconds this step waited, so it stopped there. Make the same call again in this reply. If it fails again, leave it: the part that was saved before this step stays saved.",
+    7: "the naming step did not finish this time: another part of the app was using a file this step needed for the whole 5 seconds this step waited, so it stopped there. Make the same call again in this reply. If it fails again, leave it: the part that was saved before this step stays saved.",
+    8: "the naming step did not finish this time: another part of the app was using a file this step needed for the whole time this step waited, so it stopped there. Make the same call again in this reply. If it fails again, leave it: the part that was saved before this step stays saved.",
+}
+_BUSY_TEXTS = {
+    "self_model": "another part of the app was using the file that holds your self-model state (self_model_state.json) for the whole 3 seconds this call waited, so nothing was changed. Make the same call again in this reply, which usually works because the other use is short. If it fails again, leave it: nothing was changed, so the gap stays as it was.",
+    "other": "another part of the app was using a file this call needed for the whole 3 seconds this call waited, so nothing was changed. Make the same call again in this reply, which usually works because the other use is short. If it fails again, leave it: nothing was changed, so the gap stays as it was.",
+    "fallback": "another part of the app was using a file this call needed for the whole time this call waited, so nothing was changed. Make the same call again in this reply, which usually works because the other use is short. If it fails again, leave it: nothing was changed, so the gap stays as it was.",
+}
+
 # The reason each error class gets (one table, both paths): (exception, reason).
-def _reason_rows():
+def _reason_rows(change: bool = False):
     import sqlite3
 
     from brain.bridge.cli_throttle import ShutdownDeferred, ThrottleDeferred
@@ -375,11 +416,9 @@ def _reason_rows():
     return [
         (ShutdownDeferred("stop flag set"), "the app is shutting down."),
         (ProviderAuthDeferred("token rejected"), "background work needs the login renewed."),
-        (ThrottleDeferred("a CLI slot was not free"), "background work was paused, so you can make the same call again later."),
-        (
-            LockTimeoutError("waited for the vocabulary lock"),
-            "something you needed was busy for too long, so you can make the same call again in a moment.",
-        ),
+        # A plain ThrottleDeferred has no row of its own (nothing on these paths raises one): the unexpected-error row.
+        (ThrottleDeferred("a CLI slot was not free"), "an unexpected error happened."),
+        (LockTimeoutError("waited for the vocabulary lock"), _CHANGE_FALLBACK_REASON if change else _NAMING_FALLBACK_REASON),
         (sqlite3.OperationalError("unable to open database file"), "your memory database could not be opened or read."),
         (PermissionError(13, "Permission denied", "emotion_vocabulary.json"), "something could not be read or saved."),
         (RuntimeError("a bug"), "an unexpected error happened."),
@@ -418,14 +457,128 @@ def test_the_reason_table_tests_the_most_specific_class_first() -> None:
     from brain.self_model.reconcile import _REASON_UNEXPECTED, _REASONS, _reason_for
     from brain.utils.file_lock import LockTimeoutError
 
-    assert _reason_for(ShutdownDeferred) == "the app is shutting down."
-    assert _reason_for(ThrottleDeferred).startswith("background work was paused")
-    assert _reason_for(LockTimeoutError).startswith("something you needed was busy")  # not the OSError row
-    assert _reason_for(FileNotFoundError) == "something could not be read or saved."
-    assert _reason_for(Exception) == "an unexpected error happened."
-    for text in [reason for _cls, reason in _REASONS] + [_REASON_UNEXPECTED, _NAMING_STEM, _CHANGE_STEM]:
+    assert _reason_for(ShutdownDeferred, _CHANGE_STEM) == "the app is shutting down."
+    assert _reason_for(ThrottleDeferred, _CHANGE_STEM) == _REASON_UNEXPECTED  # a plain ThrottleDeferred has no row
+    assert not any(cls is ThrottleDeferred for cls, _reason in _REASONS)
+    assert _reason_for(LockTimeoutError, _CHANGE_STEM) == _CHANGE_FALLBACK_REASON  # not the OSError row
+    assert _reason_for(LockTimeoutError, _NAMING_STEM) == _NAMING_FALLBACK_REASON
+    assert _reason_for(FileNotFoundError, _CHANGE_STEM) == "something could not be read or saved."
+    assert _reason_for(Exception, _CHANGE_STEM) == "an unexpected error happened."
+    texts = [reason for _cls, reason in _REASONS if isinstance(reason, str)]
+    texts += [_REASON_UNEXPECTED, _NAMING_STEM, _CHANGE_STEM, *_LOCK_MESSAGES.values(), *_BUSY_TEXTS.values()]
+    for text in texts:
         assert not {"she", "her"} & set(text.lower().replace(".", "").split())  # kindled-facing: "you", never "she/her"
         assert chr(0x2014) not in text
+
+
+def _lock_error(path: str, seconds: str = "5") -> Exception:
+    from brain.utils.file_lock import LockTimeoutError
+
+    return LockTimeoutError(f"could not lock {path} within {seconds} s")
+
+
+@pytest.mark.parametrize(
+    ("number", "text", "stem"),
+    [
+        (1, "{d}/emotion_state.json within 5 s", "change"),
+        (2, "{d}/emotion_vocabulary.json within 5 s", "change"),
+        (3, "{d}/pending_something.json within 5 s", "change"),
+        (4, "waited for the engine lock", "change"),
+        (5, "{d}/emotion_vocabulary.json within 5 s", "name"),
+        (6, "{d}/emotion_state.json within 5 s", "name"),
+        (7, "{d}/pending_something.json within 5 s", "name"),
+        (8, "waited for the vocabulary lock", "name"),
+    ],
+)
+def test_a_lock_that_stayed_busy_gives_the_approved_message(tmp_path: Path, monkeypatch, number: int, text: str, stem: str) -> None:
+    """Each of the eight approved messages, byte for byte, through the real tool paths (accept via the engine's state lock,
+    name via the growth tick); the file and the wait come from the lock error's own message."""
+    from brain.emotion import engine_files
+    from brain.utils.file_lock import LockTimeoutError
+
+    raised = LockTimeoutError(("could not lock " + text.format(d=tmp_path)) if "within" in text else text)
+    if stem == "change":
+        _go_live(tmp_path, joy=5.0)
+        _seed_open_gap(tmp_path, per_channel={"joy": 4.0})
+
+        def boom(*_a, **_k):
+            raise raised
+
+        monkeypatch.setattr(engine_files, "state_lock", boom)
+        result = reconcile_self_read(persona_dir=tmp_path, action="accept", channel="joy", delta=0.3)
+    else:
+        _seed_open_gap(tmp_path, per_channel={}, magnitude=0.0, unnamed_pressure=0.6)
+        monkeypatch.setattr("brain.growth.scheduler.run_growth_tick", _raising_tick(raised))
+        result = reconcile_self_read(persona_dir=tmp_path, action="name", name="that-hollow-ache")
+    assert result == {"error": _LOCK_MESSAGES[number]}
+
+
+def test_the_lock_error_is_read_the_same_way_for_the_reason_and_the_busy_text() -> None:
+    """One parsing rule: the file is the last path part, the wait is the number before ' s'; a part that cannot be read
+    is replaced by the generic wording for that part alone."""
+    from brain.self_model.reconcile import _busy_text, _lock_timeout_reason
+    from brain.utils.file_lock import LockTimeoutError
+
+    for path in ("/home/x/p/emotion_state.json", "C:\\Users\\x y\\p\\emotion_state.json", "/home/a within b/p/emotion_state.json"):
+        reason = _lock_timeout_reason(_CHANGE_STEM, _lock_error(path))
+        assert reason == _LOCK_MESSAGES[1].split(": ", 1)[1], path
+    # The wait cannot be read (empty, not a plain number, an exponent): the file stays named, the number is replaced.
+    for seconds in ("", "abc", "1e+06", "inf"):
+        reason = _lock_timeout_reason(_CHANGE_STEM, _lock_error("/p/emotion_state.json", seconds))
+        assert "(emotion_state.json) for the whole time this call waited, so your change" in reason, seconds
+    assert "for the whole 0.5 seconds this step waited" in _lock_timeout_reason(_NAMING_STEM, _lock_error("/p/x.json", "0.5"))
+    # No file name can be read (an empty last part, a message that is not the lock's): the file is replaced, the wait stays.
+    assert "using a file this step needed for the whole 5 seconds" in _lock_timeout_reason(_CHANGE_STEM, _lock_error("/p/dir/"))
+    assert _lock_timeout_reason(_CHANGE_STEM, LockTimeoutError("could not lock")) == _CHANGE_FALLBACK_REASON
+    assert _lock_timeout_reason(_CHANGE_STEM, LockTimeoutError()) == _CHANGE_FALLBACK_REASON
+    assert _lock_timeout_reason(_CHANGE_STEM, RuntimeError("could not lock /p/emotion_state.json within 5 s")) == _CHANGE_FALLBACK_REASON
+    assert _lock_timeout_reason(_CHANGE_STEM, None) == _CHANGE_FALLBACK_REASON
+    # The busy text takes the same parse; each text names only its own files.
+    assert _busy_text(_lock_error("/p/self_model_state.json", "3")) == _BUSY_TEXTS["self_model"]
+    assert _busy_text(_lock_error("C:\\p\\self_model_state.json", "3")) == _BUSY_TEXTS["self_model"]
+    assert _busy_text(_lock_error("/p/emotion_state.json", "3")) == _BUSY_TEXTS["other"]
+    assert _busy_text(_lock_error("/p/other.json", "3")) == _BUSY_TEXTS["other"]
+    assert _busy_text(LockTimeoutError("busy")) == _BUSY_TEXTS["fallback"]
+    assert "(emotion_state.json)" not in _lock_timeout_reason(_CHANGE_STEM, _lock_error("/p/self_model_state.json"))
+
+
+def test_an_outcome_whose_failure_is_a_lock_timeout_without_a_readable_error_gets_the_generic_wording() -> None:
+    from brain.emotion.engine import HookOutcome
+    from brain.self_model.reconcile import _step_failed
+    from brain.utils.file_lock import LockTimeoutError
+
+    plain = _step_failed(_CHANGE_STEM, "change", outcome=HookOutcome(False, LockTimeoutError))
+    assert plain == {"error": _LOCK_MESSAGES[4]}
+    other = _step_failed(_CHANGE_STEM, "change", outcome=HookOutcome(False, LockTimeoutError, RuntimeError("could not lock /p/emotion_state.json within 5 s")))
+    assert other == {"error": _LOCK_MESSAGES[4]}  # the row follows the guard's class; only a LockTimeoutError's message is read
+    named = _step_failed(_CHANGE_STEM, "change", outcome=HookOutcome(False, LockTimeoutError, _lock_error("/p/emotion_state.json")))
+    assert named == {"error": _LOCK_MESSAGES[1]}
+
+
+@pytest.mark.parametrize(
+    ("action", "path", "seconds", "expected"),
+    [
+        ("accept", "self_model_state.json", "3", "self_model"),
+        ("dismiss", "self_model_state.json", "3", "self_model"),
+        ("name", "something_else.json", "3", "other"),
+        ("revise", None, None, "fallback"),
+    ],
+)
+def test_a_state_lock_that_stayed_busy_gives_the_approved_busy_text(tmp_path: Path, monkeypatch, action, path, seconds, expected) -> None:
+    from contextlib import contextmanager
+
+    from brain.utils.file_lock import LockTimeoutError
+
+    _seed_open_gap(tmp_path, per_channel={"joy": 4.0})
+
+    @contextmanager
+    def busy(_persona_dir):
+        raise LockTimeoutError(f"could not lock {tmp_path / path} within {seconds} s" if path else "busy")
+        yield
+
+    monkeypatch.setattr("brain.self_model.reconcile.locked", busy)
+    result = reconcile_self_read(persona_dir=tmp_path, action=action, channel="joy", delta=0.3, name="a-name")
+    assert result == {"error": _BUSY_TEXTS[expected]}
 
 
 def test_name_growth_tick_raising_on_a_pure_channel_gap_leaves_status_alone(tmp_path: Path, monkeypatch) -> None:
@@ -444,14 +597,15 @@ def test_accept_and_revise_delta_step_raising_returns_error_keeps_state_and_skip
     from brain.self_model.resolve import load_audit
 
     for action in ("accept", "revise"):
-        for exc, reason in _reason_rows():
+        for exc, reason in _reason_rows(change=True):
             _seed_open_gap(tmp_path)
 
             def boom(*_args, _exc=exc, **_kwargs):
                 raise _exc
 
             with monkeypatch.context() as m:
-                m.setattr("brain.emotion.vocabulary_access.names_used", boom)
+                # The fold, after the gap is acknowledged (the channel check before it is `names_used`, #816).
+                m.setattr("brain.emotion.engine.engine_for", boom)
                 result = reconcile_self_read(persona_dir=tmp_path, action=action, channel="grief", delta=0.3)
             assert result == {"error": f"{_CHANGE_STEM}: {reason}"}  # the reason by the class that reached the catch
             assert str(exc) not in result["error"]
@@ -460,6 +614,30 @@ def test_accept_and_revise_delta_step_raising_returns_error_keeps_state_and_skip
             assert state.current_gap.status == "acknowledged"
             assert "grief" in state.current_gap.channel_cooldowns
             assert load_audit(tmp_path)["reconciles_called"] == 0
+
+
+def test_a_channel_check_raising_returns_error_and_leaves_the_gap_untouched(tmp_path: Path, monkeypatch) -> None:
+    """#816: the channel is checked before the gap is touched, so a check that raises changes nothing, and a lock that stayed
+    busy gets the text that says so (not the change step's text, which says the gap is already acknowledged)."""
+    from brain.self_model.resolve import load_audit
+    from brain.utils.file_lock import LockTimeoutError
+
+    for exc, reason in _reason_rows(change=True):
+        _seed_open_gap(tmp_path)
+
+        def boom(*_args, _exc=exc, **_kwargs):
+            raise _exc
+
+        with monkeypatch.context() as m:
+            m.setattr("brain.emotion.vocabulary_access.names_used", boom)
+            result = reconcile_self_read(persona_dir=tmp_path, action="revise", channel="grief", delta=0.3)
+        expected = _BUSY_TEXTS["fallback"] if isinstance(exc, LockTimeoutError) else f"{_CHANGE_STEM}: {reason}"
+        assert result == {"error": expected}
+        state, _ = load_or_recover(tmp_path)
+        assert state.current_gap is not None
+        assert state.current_gap.status == "open"
+        assert "grief" not in (state.current_gap.channel_cooldowns or {})
+        assert load_audit(tmp_path)["reconciles_called"] == 0
 
 
 # --- a change the engine swallowed a failure for is not reported as written (RE19 item 2, #803 step 20) -----------------
@@ -502,7 +680,7 @@ def test_a_lock_timeout_or_a_bug_inside_the_engine_is_an_error_not_a_written_cha
 
     _go_live(tmp_path, joy=5.0)
     for raised, reason in (
-        (LockTimeoutError("engine lock"), "something you needed was busy for too long, so you can make the same call again in a moment."),
+        (LockTimeoutError("engine lock"), _CHANGE_FALLBACK_REASON),
         (PermissionError("denied"), "something could not be read or saved."),
         (RuntimeError("engine bug"), "an unexpected error happened."),
     ):
@@ -519,12 +697,267 @@ def test_a_lock_timeout_or_a_bug_inside_the_engine_is_an_error_not_a_written_cha
         assert engine_files.read_queue(tmp_path, from_line=0).events == []  # nothing reached the queue
 
 
-@pytest.mark.no_base_failure(reason="pins behaviour that already holds and that RE19 keeps: a change dropped whole for its names is delta_written false with no error")
-def test_a_change_dropped_whole_for_its_names_is_false_with_no_error(tmp_path: Path) -> None:
+def test_a_channel_no_bridge_can_add_is_refused_before_the_gap_is_touched(tmp_path: Path) -> None:
+    """#816: with no bridge a channel she lacks cannot be folded, so the call says so and changes nothing: the gap stays open,
+    the channel gets no cooldown and the counter is not incremented."""
+    from brain.self_model.reconcile import _NAME_MISSING
+    from brain.self_model.resolve import load_audit
+
     _go_live(tmp_path, joy=5.0)
     _seed_open_gap(tmp_path, per_channel={"zorblesque": 4.0})
     result = reconcile_self_read(persona_dir=tmp_path, action="revise", channel="zorblesque", delta=0.5)
-    assert result["delta_written"] is False and "error" not in result
+    assert result == {"error": _NAME_MISSING.format(channel="zorblesque")}
+    state, _ = load_or_recover(tmp_path)
+    assert state.current_gap is not None
+    assert state.current_gap.status == "open"
+    assert "zorblesque" not in (state.current_gap.channel_cooldowns or {})
+    assert load_audit(tmp_path)["reconciles_called"] == 0
+
+
+def test_a_channel_the_name_gate_refuses_is_refused_in_the_bridge_before_the_gap_is_touched(tmp_path: Path) -> None:
+    """#816: even the bridge cannot add a name the gate refuses (here, too long), so the call says so and changes nothing."""
+    from brain.dev_constants import EMOTION_NAME_MAX_CHARS
+    from brain.emotion import vocabulary
+    from brain.self_model.reconcile import _NAME_REFUSED
+    from brain.self_model.resolve import load_audit
+
+    vocabulary.set_bridge_owner(True)  # as in the bridge (tests/conftest.py restores the flag)
+    _go_live(tmp_path, joy=5.0)
+    channel = "a" * (EMOTION_NAME_MAX_CHARS + 1)
+    _seed_open_gap(tmp_path)
+    result = reconcile_self_read(persona_dir=tmp_path, action="accept", channel=channel, delta=0.4)
+    assert result == {"error": _NAME_REFUSED.format(channel=channel)}
+    state, _ = load_or_recover(tmp_path)
+    assert state.current_gap is not None
+    assert state.current_gap.status == "open"
+    assert channel not in (state.current_gap.channel_cooldowns or {})
+    assert vocabulary.get(channel) is None
+    assert load_audit(tmp_path)["reconciles_called"] == 0
+
+
+@pytest.mark.no_base_failure(reason="pins behaviour #816 keeps: a zero change is never name-checked, so it adds no placeholder and is acknowledged as before")
+def test_a_zero_change_on_a_channel_she_lacks_adds_no_placeholder_and_is_acknowledged(tmp_path: Path) -> None:
+    from brain.emotion import vocabulary
+
+    vocabulary.set_bridge_owner(True)  # as in the bridge, the one process that adds a name (tests/conftest.py restores the flag)
+    _go_live(tmp_path, joy=5.0)
+    _seed_open_gap(tmp_path, per_channel={"zorblesque": 4.0})
+    result = reconcile_self_read(persona_dir=tmp_path, action="accept", channel="zorblesque", delta=0.0)
+    assert result == {"ok": True, "action": "accept", "channel": "zorblesque", "delta_written": False}
+    assert vocabulary.get("zorblesque") is None
+    state, _ = load_or_recover(tmp_path)
+    assert state.current_gap is not None and state.current_gap.status == "acknowledged"
+
+
+# --- the channel vanishes from her vocabulary between the check and the fold (#875) --------------------------------------
+
+
+def _write_vocabulary(persona_dir: Path, *names: str) -> None:
+    """Rewrite her whole vocabulary file on disk with exactly these entries, as a rebuild or a repair does."""
+    import json
+
+    entries = [
+        {"name": n, "description": "a word of her own", "category": "persona_extension", "decay_half_life_days": 5.0, "intensity_clamp": 10.0}
+        for n in names
+    ]
+    (persona_dir / "emotion_vocabulary.json").write_text(json.dumps({"version": 1, "emotions": entries}), encoding="utf-8")
+
+
+def _after_the_state_change(monkeypatch, then) -> None:
+    """Run `then` once the real state change is saved and its lock released, before the fold: where another writer can land."""
+    from brain.self_model import reconcile
+
+    real = reconcile._change_current_gap
+
+    def change_then(*args, **kwargs):
+        result = real(*args, **kwargs)
+        then()
+        return result
+
+    monkeypatch.setattr(reconcile, "_change_current_gap", change_then)
+
+
+def _live_with_a_word_of_her_own(persona_dir: Path) -> None:
+    """Live, no bridge in this process: her file holds "zorblesque", so the channel check passes; without it the fold drops it."""
+    _write_vocabulary(persona_dir, "zorblesque")
+    _go_live(persona_dir, joy=5.0)
+
+
+@pytest.mark.parametrize(
+    "previous",
+    [
+        {"status": "open", "last_seen_ts": "2026-12-01T10:00:00+00:00", "channel_cooldowns": {"joy": "2026-12-02T10:00:00Z"}},
+        {"status": "acknowledged", "last_seen_ts": None, "channel_cooldowns": {"zorblesque": "2026-12-02T10:00:00Z"}},
+    ],
+    ids=["open", "acknowledged_earlier"],
+)
+def test_a_channel_gone_before_the_fold_is_an_error_and_the_gap_is_put_back(tmp_path: Path, monkeypatch, previous) -> None:
+    """The change was dropped, so the call may not report ok, count a reconcile or leave the gap hidden for its cooldown."""
+    from brain.emotion import engine_files
+    from brain.self_model.reconcile import _NAME_MISSING
+    from brain.self_model.resolve import load_audit
+
+    _live_with_a_word_of_her_own(tmp_path)
+    _seed_open_gap(tmp_path, per_channel={"zorblesque": 4.0}, **previous)
+    earlier = Gap(per_channel={"grief": 2.0}, magnitude=2.0, unnamed_pressure=0.0, status="resolved", first_seen_ts="2026-11-01T10:00:00+00:00")
+    save(tmp_path, SelfModelState(current_gap=load_or_recover(tmp_path)[0].current_gap, gap_history=[earlier]))
+    before, _ = load_or_recover(tmp_path)
+    assert before.gap_history == [earlier]
+    queued = len(engine_files.read_queue(tmp_path, from_line=0).events)
+    _after_the_state_change(monkeypatch, lambda: _write_vocabulary(tmp_path))
+
+    result = reconcile_self_read(persona_dir=tmp_path, action="revise", channel="zorblesque", delta=0.5)
+
+    assert result == {"error": _NAME_MISSING.format(channel="zorblesque")}
+    assert load_or_recover(tmp_path)[0] == before  # status, cooldowns, last_seen_ts and the history exactly as they were
+    assert load_audit(tmp_path)["reconciles_called"] == 0
+    assert len(engine_files.read_queue(tmp_path, from_line=0).events) == queued
+
+
+@pytest.mark.parametrize("writer", ["a_new_gap", "her_own_dismissal"])
+def test_a_gap_another_writer_changed_before_the_undo_is_left_alone(tmp_path: Path, monkeypatch, writer: str) -> None:
+    """The undo touches only the gap this call acknowledged: a gap saved in between, or a later choice on the same gap, wins.
+    The result then does not claim that nothing was changed."""
+    import threading
+
+    from brain.self_model.resolve import load_audit
+    from brain.self_model.state import locked, push_gap
+
+    _live_with_a_word_of_her_own(tmp_path)
+    _seed_open_gap(tmp_path, per_channel={"zorblesque": 4.0})
+    written: list[SelfModelState] = []
+
+    def write() -> None:
+        with locked(tmp_path):
+            state, _ = load_or_recover(tmp_path)
+            assert state.current_gap is not None
+            if writer == "a_new_gap":
+                state = push_gap(state, Gap(per_channel={"grief": 2.0}, magnitude=2.0, unnamed_pressure=0.0))
+            else:
+                state.current_gap.status = "dismissed"
+            save(tmp_path, state)
+            written.append(state)
+
+    def both() -> None:
+        _write_vocabulary(tmp_path)
+        t = threading.Thread(target=write, daemon=True)
+        t.start()
+        t.join(10)
+
+    _after_the_state_change(monkeypatch, both)
+    result = reconcile_self_read(persona_dir=tmp_path, action="revise", channel="zorblesque", delta=0.5)
+
+    assert len(written) == 1
+    assert load_or_recover(tmp_path)[0] == written[0]
+    assert result == {"error": f"{_CHANGE_STEM}: an unexpected error happened."}
+    assert load_audit(tmp_path)["reconciles_called"] == 0
+
+
+def test_an_undo_that_cannot_get_the_lock_says_the_gap_is_still_acknowledged(tmp_path: Path, monkeypatch) -> None:
+    from brain import dev_constants
+    from brain.self_model.resolve import load_audit
+    from brain.utils.file_lock import file_lock
+
+    monkeypatch.setattr(dev_constants, "SELF_MODEL_LOCK_WAIT_S", 0.2)
+    _live_with_a_word_of_her_own(tmp_path)
+    _seed_open_gap(tmp_path, per_channel={"zorblesque": 4.0})
+    holder = file_lock(tmp_path / "self_model_state.json")
+
+    def both() -> None:
+        _write_vocabulary(tmp_path)
+        holder.__enter__()  # a stalled holder: it keeps the lock past the undo's whole wait
+
+    _after_the_state_change(monkeypatch, both)
+    try:
+        result = reconcile_self_read(persona_dir=tmp_path, action="accept", channel="zorblesque", delta=0.5)
+    finally:
+        holder.__exit__(None, None, None)
+
+    assert result == {"error": _LOCK_MESSAGES[3].replace("5 seconds", "0.2 seconds")}
+    gap = load_or_recover(tmp_path)[0].current_gap
+    assert gap is not None and gap.status == "acknowledged" and "zorblesque" in gap.channel_cooldowns  # as the text says
+    assert load_audit(tmp_path)["reconciles_called"] == 0
+
+
+def test_an_undo_whose_save_fails_returns_an_error_instead_of_raising(tmp_path: Path, monkeypatch) -> None:
+    from brain.self_model.resolve import load_audit
+
+    _live_with_a_word_of_her_own(tmp_path)
+    _seed_open_gap(tmp_path, per_channel={"zorblesque": 4.0})
+
+    def full_disk(*_args, **_kwargs):
+        raise OSError(28, "No space left on device")
+
+    def both() -> None:
+        _write_vocabulary(tmp_path)
+        monkeypatch.setattr("brain.self_model.reconcile.save", full_disk)  # from here on: only the undo saves
+
+    _after_the_state_change(monkeypatch, both)
+    result = reconcile_self_read(persona_dir=tmp_path, action="revise", channel="zorblesque", delta=0.5)
+
+    assert result == {
+        "error": f"{_CHANGE_STEM}: something could not be read or saved. "
+        "The gap itself could not be reopened, so it still counts as acknowledged."  # the owner's yes on the wording: #956
+    }
+    gap = load_or_recover(tmp_path)[0].current_gap
+    assert gap is not None and gap.status == "acknowledged"  # as the text says
+    assert load_audit(tmp_path)["reconciles_called"] == 0
+
+
+def test_an_undo_that_cannot_read_the_gap_says_it_is_still_acknowledged(tmp_path: Path, monkeypatch) -> None:
+    """An unreadable state file loads as empty, which must not read as "somebody else changed the gap" (#956)."""
+    from brain.health import json_io
+
+    _live_with_a_word_of_her_own(tmp_path)
+    _seed_open_gap(tmp_path, per_channel={"zorblesque": 4.0})
+    read_bytes = json_io.read_bytes_stat
+
+    def unreadable(path: Path, *args, **kwargs):
+        if path.name.startswith("self_model_state.json"):
+            raise OSError(5, "Input/output error")
+        return read_bytes(path, *args, **kwargs)
+
+    def both() -> None:
+        _write_vocabulary(tmp_path)
+        monkeypatch.setattr(json_io, "read_bytes_stat", unreadable)
+
+    _after_the_state_change(monkeypatch, both)
+    result = reconcile_self_read(persona_dir=tmp_path, action="revise", channel="zorblesque", delta=0.5)
+
+    assert result == {
+        "error": f"{_CHANGE_STEM}: something could not be read or saved. "
+        "The gap itself could not be reopened, so it still counts as acknowledged."
+    }
+
+
+@pytest.mark.no_base_failure(reason="main never says the sentence; guards the first version of #985, which said it here too")
+@pytest.mark.parametrize("status", ["acknowledged", "dismissed"])
+def test_a_gap_that_was_not_open_is_not_called_reopened(tmp_path: Path, monkeypatch, status: str) -> None:
+    _live_with_a_word_of_her_own(tmp_path)
+    _seed_open_gap(tmp_path, per_channel={"zorblesque": 4.0}, status=status)
+
+    def full_disk(*_args, **_kwargs):
+        raise OSError(28, "No space left on device")
+
+    def both() -> None:
+        _write_vocabulary(tmp_path)
+        monkeypatch.setattr("brain.self_model.reconcile.save", full_disk)
+
+    _after_the_state_change(monkeypatch, both)
+    result = reconcile_self_read(persona_dir=tmp_path, action="revise", channel="zorblesque", delta=0.5)
+    assert result == {"error": f"{_CHANGE_STEM}: something could not be read or saved."}
+
+
+def test_a_channel_gone_before_the_fold_with_no_current_gap_is_an_error_too(tmp_path: Path, monkeypatch) -> None:
+    from brain.self_model.reconcile import _NAME_MISSING
+    from brain.self_model.resolve import load_audit
+
+    _live_with_a_word_of_her_own(tmp_path)
+    _after_the_state_change(monkeypatch, lambda: _write_vocabulary(tmp_path))
+    result = reconcile_self_read(persona_dir=tmp_path, action="revise", channel="zorblesque", delta=0.5)
+    assert result == {"error": _NAME_MISSING.format(channel="zorblesque")}
+    assert load_or_recover(tmp_path)[0].current_gap is None
+    assert load_audit(tmp_path)["reconciles_called"] == 0
 
 
 # --- the log line for a swallowed engine failure says specifically what went wrong (#803 step 20b) ----------------------
@@ -549,7 +982,7 @@ def test_the_log_line_for_a_swallowed_lock_timeout_names_the_class_and_text(tmp_
     with monkeypatch.context() as m, caplog.at_level(logging.WARNING):
         m.setattr(engine_files, "state_lock", boom)
         result = reconcile_self_read(persona_dir=tmp_path, action="accept", channel="joy", delta=0.3)
-    assert result == {"error": f"{_CHANGE_STEM}: something you needed was busy for too long, so you can make the same call again in a moment."}
+    assert result == {"error": f"{_CHANGE_STEM}: {_CHANGE_FALLBACK_REASON}"}
     records = _reconcile_log_records(caplog)
     assert len(records) == 1
     logged = records[0].getMessage()

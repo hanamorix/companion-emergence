@@ -19,7 +19,7 @@ This module exposes:
   - write_persona_config(persona_dir, user_name, ...) — writes the
     config preserving any existing fields.
   - install_voice_template(persona_dir, choice) — copies a starter
-    voice.md (the canonical Nell example) or leaves the file absent
+    voice.md (the example template) or leaves the file absent
     so the default applies.
   - VOICE_TEMPLATES — the catalogue of available starters.
 
@@ -33,7 +33,7 @@ from pathlib import Path
 from brain.paths import validate_persona_name as validate_persona_name
 
 VOICE_TEMPLATE_DEFAULT = "default"
-VOICE_TEMPLATE_NELL_EXAMPLE = "nell-example"
+VOICE_TEMPLATE_EXAMPLE = "example"
 VOICE_TEMPLATE_SKIP = "skip"
 
 VOICE_TEMPLATES = {
@@ -41,15 +41,23 @@ VOICE_TEMPLATES = {
         "Use the framework's generic DEFAULT_VOICE_TEMPLATE on first "
         "chat. You can author voice.md later by writing your own file."
     ),
-    VOICE_TEMPLATE_NELL_EXAMPLE: (
-        "Copy the canonical Nell voice.md as a starting point. Edit it "
-        "to remove Nell-specific content and add your persona's identity."
+    VOICE_TEMPLATE_EXAMPLE: (
+        "Copy the example voice.md as a starting point. Edit it to replace "
+        "the example identity with your persona's own."
     ),
     VOICE_TEMPLATE_SKIP: (
         "Same as 'default' — no voice.md will be written. Provided for "
         "scripts that want to be explicit."
     ),
 }
+
+# The names a template had before: an older app's wizard and existing scripts still send them (#853).
+_FORMER_VOICE_TEMPLATE_NAMES = {"nell-example": VOICE_TEMPLATE_EXAMPLE}
+
+
+def current_voice_template_name(name: str) -> str:
+    """The template's current name for `name`, which may be a former one. Any other name comes back unchanged."""
+    return _FORMER_VOICE_TEMPLATE_NAMES.get(name, name)
 
 
 def write_persona_config(
@@ -107,15 +115,17 @@ def install_voice_template(
     Args:
         persona_dir: Target persona's dir.
         template: One of VOICE_TEMPLATES keys ("default" / "skip" leave
-            no file; "nell-example" copies the canonical Nell voice.md
-            as a starting point — the user is expected to edit it).
+            no file; "example" copies the example voice.md as a
+            starting point, which the user is expected to edit), or a
+            former name of one ("nell-example").
 
-    The Nell example template is packaged inside the brain wheel at
-    ``brain/voice_templates/nell-voice.md`` and read via
+    The example template is packaged inside the brain wheel at
+    ``brain/voice_templates/example-voice.md`` and read via
     :mod:`importlib.resources`, so this works whether the framework
     is installed from source, from a wheel, or from inside the
     Phase 7 bundled NellFace.app.
     """
+    template = current_voice_template_name(template)
     if template not in VOICE_TEMPLATES:
         raise ValueError(
             f"unknown voice template {template!r} — must be one of {sorted(VOICE_TEMPLATES.keys())}"
@@ -127,16 +137,16 @@ def install_voice_template(
     if template in (VOICE_TEMPLATE_DEFAULT, VOICE_TEMPLATE_SKIP):
         return None
 
-    if template == VOICE_TEMPLATE_NELL_EXAMPLE:
+    if template == VOICE_TEMPLATE_EXAMPLE:
         from importlib.resources import files
 
         try:
             content = (
-                files("brain.voice_templates").joinpath("nell-voice.md").read_text(encoding="utf-8")
+                files("brain.voice_templates").joinpath("example-voice.md").read_text(encoding="utf-8")
             )
         except (FileNotFoundError, ModuleNotFoundError) as exc:
             raise FileNotFoundError(
-                "Nell voice example not packaged with this install of brain. "
+                "The example voice template is not packaged with this install of brain. "
                 "Reinstall from a recent wheel, or use template='default'."
             ) from exc
         voice_path.write_text(content, encoding="utf-8")

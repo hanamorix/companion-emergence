@@ -6,6 +6,7 @@ tests/bridge/test_vocabulary_two_process.py.
 
 from __future__ import annotations
 
+import asyncio
 import json
 from pathlib import Path
 
@@ -13,7 +14,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from brain.bridge.server import build_app
-from brain.emotion import vocabulary
+from brain.emotion import vocabulary, vocabulary_access
 from brain.health import json_io
 
 FILE = "emotion_vocabulary.json"
@@ -63,6 +64,25 @@ def test_lookup_all_lists_every_entry_by_its_tidied_name(persona_dir: Path) -> N
     assert by_name["quiet_dread"]["spelling"] == "Quiet Dread"
     assert by_name["love"]["category"] == "core"
     assert len(by_name) == len(vocabulary.list_all())
+
+
+def test_lookup_does_its_work_off_the_event_loop(persona_dir: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The owner's reload can wait on the vocabulary file's lock, so the route must not run it on the loop that serves every websocket."""
+    seen: list[bool] = []
+    real = vocabulary_access.lookup_local
+
+    def probe(names):
+        try:
+            asyncio.get_running_loop()
+            seen.append(True)  # an event loop is running in this thread: the work is on the loop
+        except RuntimeError:
+            seen.append(False)
+        return real(names)
+
+    monkeypatch.setattr("brain.bridge.server.vocabulary_access.lookup_local", probe)
+    with _client(persona_dir) as c:
+        assert c.post("/vocabulary/lookup", json={"names": ["joy"]}, headers=AUTH).status_code == 200
+    assert seen == [False]
 
 
 def test_lookup_rejects_a_body_that_is_neither_a_list_nor_all(persona_dir: Path) -> None:

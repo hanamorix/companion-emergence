@@ -29,8 +29,7 @@ class Arc:
     state transitions are one-way ("open" -> "closed"); a re-emerging
     theme produces a fresh arc seeded by a new anchor.
 
-    seed_anchor_type is one of {"dream", "growth", "soul"} in v1
-    (weather_shift anchors are skipped per spec §2).
+    seed_anchor_type is one of {"dream", "growth", "soul"}.
     """
 
     id: str
@@ -47,3 +46,4 @@ class Arc:
     members: tuple[ArcMember, ...]
     max_member_emotion_normalised: float = 0.0
     dominant_non_grief_emotion: tuple[str, float] | None = None
+    had_loss: bool = False  # set at the close: it had something to lose, so the grief block may name it (#676 D25)

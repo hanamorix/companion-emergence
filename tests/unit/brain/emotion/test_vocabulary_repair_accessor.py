@@ -117,6 +117,21 @@ def test_walk_persona_in_the_bridge_repairs_through_the_accessor(path, persona, 
     assert json.loads(path.read_text(encoding="utf-8")) == {"version": 1, "emotions": []}
 
 
+def test_a_repair_deletes_the_heal_marker_and_a_healthy_read_keeps_it(path, persona, owner):
+    """#784 A4 item 2: a repaired file can have lost names her memories use, so the repair deletes the final heal's marker and the next
+    store-carrying load heals again. A healthy file is not repaired and keeps the marker."""
+    from brain.emotion import vocab_heal_marker
+
+    _write_file(path, [_entry("kept one")])
+    vocab_heal_marker.mark_healed(path, 0)
+    walk_persona(persona)
+    assert vocab_heal_marker.is_healed(path)
+
+    path.write_text("{ not json", encoding="utf-8")
+    walk_persona(persona)
+    assert not vocab_heal_marker.is_healed(path)
+
+
 def test_the_loaders_heal_branch_leaves_the_copy_matching_the_repaired_file(path, owner):
     _write_file(path, [_entry("kept one")])
     persona_loader.load_persona_vocabulary(path)

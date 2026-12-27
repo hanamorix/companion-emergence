@@ -132,6 +132,25 @@ def test_upload_honours_a_lowered_upload_cap(persona_dir: Path) -> None:
 _KEY = "files.upload_max_bytes"
 
 
+def test_persona_state_tells_the_app_the_cap_upload_enforces(persona_dir: Path) -> None:
+    """#560: the app reads the cap from /persona/state, so the figure there is the one /upload refuses at, on every poll."""
+    default = file_store._UPLOAD_MAX_BYTES  # noqa: SLF001
+    client = _client(persona_dir)
+    with client:
+        assert client.get("/persona/state").json()["upload_max_bytes"] == default
+        # Changed while the bridge runs: the next poll carries it, and the route refuses one byte above what was told.
+        tunables.set_values({_KEY: 1500})
+        told = client.get("/persona/state").json()["upload_max_bytes"]
+        assert told == 1500
+        over = client.post("/upload", files={"file": ("x.bin", b"a" * (told + 1), "application/octet-stream")})
+        at = client.post("/upload", files={"file": ("x.bin", b"a" * told, "application/octet-stream")})
+        assert (over.status_code, at.status_code) == (413, 200)
+        # A hand-edited value that is no cap is told as the default the route falls back to, never as itself.
+        for bad in (0, -2):
+            tunables.set_values({_KEY: bad})
+            assert client.get("/persona/state").json()["upload_max_bytes"] == default, bad
+
+
 def test_upload_reads_a_cap_that_is_not_above_zero_as_the_registered_default(persona_dir: Path) -> None:
     """A hand-edited cap of 0 or below falls back to the registered default (#531), it does not refuse everything.
 

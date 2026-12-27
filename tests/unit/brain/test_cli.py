@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 
-from brain import cli
+from brain import build_identity, cli
 from brain.bridge.state_file import BridgeState
 from brain.bridge.state_file import write as write_bridge_state
 from brain.memory.store import MemoryStore
@@ -20,6 +20,17 @@ def test_version_flag_prints_version(capsys: pytest.CaptureFixture[str]) -> None
     assert exc_info.value.code == 0
     captured = capsys.readouterr()
     assert "companion-emergence" in captured.out
+
+
+def test_version_flag_adds_the_build_without_changing_stdout(capsys: pytest.CaptureFixture[str]) -> None:
+    """#594: the build goes to stderr. Every `scripts/update.sh` already out there compares the last word of each stdout
+    line of `nell --version` with the release version and reports a failed update when a second line appears."""
+    with pytest.raises(SystemExit) as exc_info:
+        cli.main(["--version"])
+    assert exc_info.value.code == 0
+    captured = capsys.readouterr()
+    assert captured.out == f"companion-emergence {cli.__version__}\n"
+    assert captured.err == f"build: {build_identity.current()}\n"
 
 
 def test_no_args_prints_help_and_exits_nonzero(
@@ -104,6 +115,28 @@ def test_status_reports_persona_config_memory_and_bridge_state(
     assert "pid: 12345" in captured.out
     assert "port: 8765" in captured.out
     assert "secret-token" not in captured.out
+
+
+def test_status_shows_this_build_and_the_builds_of_the_last_bridge_starts(
+    capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """#594: the reader of bridge_starts.jsonl. A persona that has no such file yet shows no such lines."""
+    persona_dir = _make_persona(tmp_path)
+    monkeypatch.setenv("KINDLED_HOME", str(tmp_path / "home"))
+    PersonaConfig(provider="fake", searcher="noop").save(persona_dir / "persona_config.json")
+    assert cli.main(["status", "--persona", "nell"]) == 0
+    out = capsys.readouterr().out
+    assert f"build: {build_identity.current()}\n" in out
+    assert "bridge_start" not in out
+
+    for n, commit in enumerate("abcd"):
+        build = build_identity.BuildIdentity("0.0.42", commit * 40, False)
+        monkeypatch.setattr(build_identity, "current", lambda build=build: build)
+        build_identity.record_start(persona_dir, f"2026-12-2{n}T00:00:00+00:00")
+    assert cli.main(["status", "--persona", "nell"]) == 0
+    assert [line for line in capsys.readouterr().out.splitlines() if line.startswith("bridge_start")] == [
+        f"bridge_start: 2026-12-2{n}T00:00:00+00:00 0.0.42+g{commit * 12}" for n, commit in [(1, "b"), (2, "c"), (3, "d")]
+    ]
 
 
 # ---------- nell bridge alias has been removed (audit 2026-05-07) ----------

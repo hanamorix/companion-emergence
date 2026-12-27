@@ -2,3 +2,4 @@
 expressions/
 app/src-tauri/icons/
 app/public/
+docs/readme/

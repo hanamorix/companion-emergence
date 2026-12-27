@@ -193,6 +193,6 @@ def test_pr_trigger_covers_the_pipeline():
 def test_pr_trigger_is_not_branch_limited_and_covers_the_widened_paths():
     pr = ON["pull_request"]
     assert "branches" not in pr
-    for p in ("app/package.json", "app/pnpm-lock.yaml", "uv.lock", "pyproject.toml",
+    for p in ("app/package.json", "app/pnpm-lock.yaml", "uv.lock", "pyproject.toml", "hatch_build.py",
               "brain/update/**"):
         assert p in pr["paths"], p

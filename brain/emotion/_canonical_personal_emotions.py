@@ -1,5 +1,5 @@
-"""Module-private fixture of 4 of the 5 emotions formerly in _BASELINE under
-`nell_specific` category (the fifth is no longer predefined).
+"""Module-private fixture of 4 of the 5 personal emotions formerly in _BASELINE
+(the fifth is no longer predefined).
 
 Used ONLY by `brain.migrator.og_vocabulary` to write canonical entries
 into a persona's `emotion_vocabulary.json` during migration. Not imported

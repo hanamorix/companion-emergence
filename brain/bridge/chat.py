@@ -344,9 +344,14 @@ class ChatResponse:
     raw:
         Provider-native payload for debugging / logging.  None if the provider
         does not expose raw data (e.g. FakeProvider).
+    uncut_content:
+        The model's own text, from a provider that cuts ``content`` at a leaked
+        role label; None from one that does not cut. Only read to count such
+        leaks (#381): never shown, stored or logged.
     """
 
     content: str
     tool_calls: tuple[ToolCall, ...] = field(default_factory=tuple)
     dispatched_invocations: tuple[dict[str, Any], ...] = field(default_factory=tuple)
     raw: dict[str, Any] | None = None
+    uncut_content: str | None = None

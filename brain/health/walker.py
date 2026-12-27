@@ -13,6 +13,7 @@ from brain.emotion.vocabulary import VOCABULARY_FILENAME
 from brain.health.anomaly import BrainAnomaly, BrainIntegrityError
 from brain.health.attempt_heal import _classify_cause
 from brain.health.json_io import JsonFileError, Recovery, anomaly_kind_for, read_json_result
+from brain.utils.sqlite_open import PrivateTextConnection
 
 logger = logging.getLogger(__name__)
 
@@ -158,7 +159,7 @@ def walk_persona(persona_dir: Path) -> list[BrainAnomaly]:
                     SoulStore(db_path=db_path).close()
                 else:  # works.db
                     # closing(): the connection's own `with` only commits; an open handle blocks a rename on Windows (#779)
-                    with closing(sqlite3.connect(str(db_path))) as conn:
+                    with closing(sqlite3.connect(str(db_path), factory=PrivateTextConnection)) as conn:
                         result = conn.execute("PRAGMA integrity_check").fetchall()
                     if result != [("ok",)]:
                         detail = "; ".join(str(row[0]) for row in result)

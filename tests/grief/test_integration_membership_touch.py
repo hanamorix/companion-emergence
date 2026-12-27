@@ -6,8 +6,6 @@ import json
 from pathlib import Path
 from typing import Any
 
-import numpy as np
-
 
 def test_membership_refresh_writes_grief_when_member_is_lost(tmp_path: Path) -> None:
     """An open arc whose member resolves to a graveyard entry should produce
@@ -80,10 +78,6 @@ def test_membership_refresh_writes_grief_when_member_is_lost(tmp_path: Path) -> 
         def weight(self, a: str, b: str) -> float:
             return 0.0
 
-    class _StubEmbeddings:
-        def get(self, memory_id: str) -> np.ndarray | None:
-            return None
-
     class _FakeFeltTime:
         lived_age_hours: float = 80.0
 
@@ -95,7 +89,6 @@ def test_membership_refresh_writes_grief_when_member_is_lost(tmp_path: Path) -> 
         salience_score=lambda memory, ctx: 0.5,
         is_exempt=lambda memory: False,
         hebbian=_StubHebbian(),
-        embeddings=_StubEmbeddings(),
         felt_time_state=_FakeFeltTime(),
     )
 

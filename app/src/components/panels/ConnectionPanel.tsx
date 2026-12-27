@@ -10,6 +10,7 @@ import { RestartBridgeButton } from "./RestartBridgeButton";
 import { ModelPicker } from "./ModelPicker";
 import {
   MODEL_UNCHECKED_MESSAGE,
+  modelDefaultRejectedMessage,
   modelFallbackMessage,
   modelRejectedNowMessage,
   modelUnsupportedMessage,
@@ -25,6 +26,7 @@ import { getVersion } from "@tauri-apps/api/app";
 import { errString } from "../../lib/errString";
 import type { Update } from "@tauri-apps/plugin-updater";
 import { BrainUpdateRow } from "./BrainUpdateRow";
+import { ExternalLink } from "../ExternalLink";
 
 const RELEASES_URL = "https://github.com/hanamorix/companion-emergence/releases";
 
@@ -82,6 +84,8 @@ export function ConnectionPanel({
   const [cliInstall, setCliInstall] = useState<InstallState>({ kind: "idle" });
   const [upd, setUpd] = useState<UpdateStatus>({ kind: "idle" });
   const [shape, setShape] = useState<InstallShape | null>(null);
+  // #924: a service install from an AppImage is always refused (#411), so no button is offered there.
+  const inAppImage = platform === "linux" && shape === "appimage";
   const [brainCheck, setBrainCheck] = useState(0);
   const [appVersion, setAppVersion] = useState<string | null>(null);
   useEffect(() => {
@@ -106,6 +110,8 @@ export function ConnectionPanel({
     guardTimerRef.current = null;
     guardRef.current = null;
     setPendingNotice(false);
+    // The pick stands in for the polled model only while a poll may predate it; after that the bridge is right.
+    setLocalModel(null);
   };
   useEffect(() => {
     const g = guardRef.current;
@@ -127,18 +133,25 @@ export function ConnectionPanel({
   // Models the Claude CLI rejected while in use (the bridge drops a record when the model changes or a
   // clean reply arrives). A record for the model the user has since replaced is stale until the next poll.
   // `model_fallbacks` says which jobs run their shipped default now because of it; a record with no fallback
-  // names the shipped default itself, which keeps failing until Claude Code is updated.
+  // names the shipped default itself, which keeps failing until Claude Code is updated. `failing_jobs` says which
+  // jobs that leaves with nothing to run (#539); an older bridge sends no such field.
+  // A job whose default was rejected too did not get anywhere by falling back, so nothing says that it did.
+  const stuck = new Set((state?.model_rejections ?? []).flatMap((rec) => rec.failing_jobs ?? []));
   const rejectionLines = (state?.model_rejections ?? []).flatMap((rec) => {
+    // Jobs that cannot run are said first, whatever else is true of the record.
+    if (rec.failing_jobs?.length) return [modelDefaultRejectedMessage(rec.model, rec.failing_jobs)];
     const jobs = fallbacks.filter((f) => f.configured === rec.model);
-    const chosen = rec.model === displayModel || jobs.some((f) => f.job === "interactive-chat");
+    const moved = jobs.filter((f) => !stuck.has(f.job));
+    if (jobs.length > 0 && moved.length === 0) return [];
+    const chosen = rec.model === displayModel || moved.some((f) => f.job === "interactive-chat");
     if (rec.model !== displayModel && rec.model === conn?.model && localModel !== null) return [];
-    return [modelRejectedNowMessage(rec.model, chosen, jobs.length > 0)];
+    return [modelRejectedNowMessage(rec.model, chosen, moved.length > 0)];
   });
   // #446: a hand-edited unsupported `model` value (Sonnet runs instead). Hidden at once after the user applies a
   // model here; the bridge's next poll then reports null.
   const unsupportedModel = localModel === null ? (state?.model_unsupported ?? null) : null;
   const unsupportedLine = unsupportedModel ? modelUnsupportedMessage(unsupportedModel) : null;
-  const fallbackLines = fallbacks.map(modelFallbackMessage);
+  const fallbackLines = fallbacks.filter((f) => !stuck.has(f.job)).map(modelFallbackMessage);
   // The picker is for a Claude persona only (another provider runs its own model), and only once the model is known.
   const claudePersona = conn?.provider === "claude-cli";
   const pickerChoice =
@@ -247,7 +260,14 @@ export function ConnectionPanel({
       <Row label="Heartbeat" value={formatHeartbeat(conn?.last_heartbeat_at)} />
       <Row label="Privacy" value="Local-only" accent />
 
-      <StatusBanner mode={mode} stateError={stateError} persona={persona} supervisor={state?.supervisor ?? null} />
+      <StatusBanner
+        mode={mode}
+        stateError={stateError}
+        persona={persona}
+        canInstallService={supervisorSupported && !inAppImage}
+        inAppImage={inAppImage}
+        supervisor={state?.supervisor ?? null}
+      />
 
       <Divider />
       <RecoverLauncher persona={persona} />
@@ -264,11 +284,23 @@ export function ConnectionPanel({
         }}
       >
         {platform === "macos" && "Install the brain as a launchd LaunchAgent so it stays alive when you close the app. Idempotent — safe to click again."}
-        {platform === "linux" && "Install the brain as a systemd --user service so it stays alive when you close the app. Idempotent — safe to click again."}
+        {platform === "linux" && !inAppImage && "Install the brain as a systemd --user service so it stays alive when you close the app. Idempotent — safe to click again."}
         {platform === "windows" && "Install the brain as a per-user Task Scheduler task so it stays alive when you close the app. Idempotent — safe to click again."}
         {!supervisorSupported && `Persistent supervisor installation is not supported on this platform. On ${currentPlatformLabel}, Companion will use the app-managed supervisor lifecycle instead.`}
+        {inAppImage && (
+          <>
+            In the AppImage the app starts the brain itself when you open it, so there is no service to install. On
+            Debian or Ubuntu, the .deb has the background service. If an earlier AppImage version installed a service,
+            it can keep the brain from starting. To remove it, run in a terminal:
+            <pre style={{ margin: "6px 0 0", whiteSpace: "pre-wrap", wordBreak: "break-all", userSelect: "text" }}>
+              {`systemctl --user disable --now companion-emergence-${persona}.service\n` +
+                `rm ~/.config/systemd/user/companion-emergence-${persona}.service\n` +
+                "systemctl --user daemon-reload"}
+            </pre>
+          </>
+        )}
       </div>
-      {supervisorSupported ? (
+      {inAppImage ? null : supervisorSupported ? (
         <InstallActionButton
           state={install}
           onClick={onInstallSupervisor}
@@ -616,17 +648,7 @@ function UpdateSection({
             >
               Auto-update is only available for the AppImage build.
             </div>
-            <a
-              href={RELEASES_URL}
-              target="_blank"
-              rel="noopener noreferrer"
-              style={{
-                fontSize: 11,
-                color: "var(--accent)",
-              }}
-            >
-              Visit releases page
-            </a>
+            <ExternalLink href={RELEASES_URL}>Visit releases page</ExternalLink>
           </>
         ) : (
           <button
@@ -684,11 +706,17 @@ function StatusBanner({
   mode,
   stateError,
   persona,
+  canInstallService,
+  inAppImage,
   supervisor = null,
 }: {
   mode: PersonaState["mode"];
   stateError: string | null;
   persona: string;
+  /** Whether the panel offers the service install below the banner. */
+  canInstallService: boolean;
+  /** #924: an old service pointing into a mount keeps the brain from starting there. */
+  inAppImage: boolean;
   /** #456 (Q6): the brain's background loop restarted after an error, or stopped after repeated ones. */
   supervisor?: SupervisorInfo | null;
 }) {
@@ -703,8 +731,10 @@ function StatusBanner({
   } else if (mode === "bridge_down") {
     kind = "error";
     headline = "Bridge offline.";
-    detail =
-      "The brain isn't reachable. Try installing the launchd supervisor below, or run `nell service status` from terminal.";
+    detail = canInstallService
+      ? "The brain isn't reachable. Try to install the background service below, or run `nell service status` in a terminal."
+      : "The brain isn't reachable. Try to restart it here, or close the app and open it again.";
+    if (inAppImage) detail += " If that doesn't help, remove an old service as described under Supervisor below.";
   } else if (mode === "offline") {
     kind = "error";
     headline = "Offline.";
@@ -713,7 +743,7 @@ function StatusBanner({
     kind = "warning";
     headline = "LLM provider unreachable.";
     detail =
-      "Replies will fall back to a local backup voice. Check that `claude` is on PATH for the launchd agent.";
+      "Replies will fall back to a local backup voice. Check that `claude` is on PATH for the brain.";
   } else if (supervisor?.state === "failed") {
     kind = "warning";
     headline = "Background work stopped.";

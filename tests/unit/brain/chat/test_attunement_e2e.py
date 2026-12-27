@@ -161,6 +161,7 @@ def test_attunement_pass2_writes_current_read_on_substantive_turn(tmp_path: Path
                 store=store,
                 hebbian=hebbian,
                 persona_dir=persona_dir,
+                companion_name=persona_dir.name,
             )
             assert resp.content == "Here with you."
             _drain_pass2_queue(persona_dir)
@@ -199,6 +200,7 @@ def test_attunement_pass2_writes_learned_patterns_on_substantive_turn(tmp_path: 
                 store=store,
                 hebbian=hebbian,
                 persona_dir=persona_dir,
+                companion_name=persona_dir.name,
             )
             _drain_pass2_queue(persona_dir)
     finally:
@@ -249,10 +251,11 @@ def test_both_pass2s_fire_on_same_turn(tmp_path: Path, monkeypatch):
             resp, invocations = run_tool_loop(
                 messages=[ChatMessage(role="user", content="I had a long day today, love.")],
                 provider=provider,
-                tools=build_tools_list(),
+                tools=build_tools_list("Nell"),
                 store=store,
                 hebbian=hebbian,
                 persona_dir=persona_dir,
+                companion_name=persona_dir.name,
             )
             assert "Tell me about it" in resp.content
 
@@ -434,6 +437,7 @@ def test_crystallisation_forming_to_known_on_10th_evidence(tmp_path: Path):
                 store=store,
                 hebbian=hebbian,
                 persona_dir=persona_dir,
+                companion_name=persona_dir.name,
             )
             _drain_pass2_queue(persona_dir)
     finally:
@@ -551,6 +555,7 @@ def test_short_message_does_not_fire_pass2(tmp_path: Path):
                 store=store,
                 hebbian=hebbian,
                 persona_dir=persona_dir,
+                companion_name=persona_dir.name,
             )
             _drain_pass2_queue(persona_dir)
             mock_detector.assert_not_called()
@@ -616,6 +621,7 @@ def test_budget_exhausted_defers_without_calling_detector(tmp_path: Path, monkey
                 store=store,
                 hebbian=hebbian,
                 persona_dir=persona_dir,
+                companion_name=persona_dir.name,
             )
             _drain_pass2_queue(persona_dir)
             mock_detector.assert_not_called()
@@ -653,6 +659,7 @@ def test_budget_exhausted_does_not_write_error_log(tmp_path: Path, monkeypatch: 
                 store=store,
                 hebbian=hebbian,
                 persona_dir=persona_dir,
+                companion_name=persona_dir.name,
             )
             _drain_pass2_queue(persona_dir)
     finally:

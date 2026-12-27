@@ -594,7 +594,7 @@ def _drive_one_maintenance_tick(persona_dir: Path, *, throttle_grants: bool):
     sidecar_spy = MagicMock()
 
     @contextmanager
-    def _fake_slot(*, now=None):
+    def _fake_slot(*, now=None, lull_required=True):
         yield throttle_grants
 
     with (
@@ -656,7 +656,7 @@ def test_maintenance_pass_defers_expensive_work_when_throttle_denies(tmp_path):
         persona_dir, "maintenance_cadence.json"
     )
     assert cadence_state.next_at is not None
-    assert supervisor.persisted_cadence.is_due(cadence_state, now=datetime.now(UTC))
+    assert supervisor.persisted_cadence.is_due(cadence_state, now=datetime.now(UTC), interval_s=6 * 3600.0)
 
 
 def test_maintenance_pass_runs_expensive_work_when_throttle_grants(tmp_path):
@@ -688,7 +688,7 @@ def test_forgetting_failure_does_not_skip_narrative_pass(tmp_path):
     narrative_spy = MagicMock()
 
     @contextmanager
-    def _granting_slot(*, now=None):
+    def _granting_slot(*, now=None, lull_required=True):
         yield True
 
     with (

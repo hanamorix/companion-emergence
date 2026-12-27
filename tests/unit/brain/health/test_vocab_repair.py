@@ -424,6 +424,22 @@ def test_repair_merges_variant_entries_keeping_the_described_one(tmp_path: Path)
     assert by_name["anticipatory-grief"]["description"] == "dread ahead"
 
 
+def test_a_merge_deletes_the_heal_marker(tmp_path: Path) -> None:
+    """#784 A4 item 2: a merge removes entries from her file, so it deletes the final heal's marker and the next store-carrying load
+    heals again."""
+    from brain.emotion import vocab_heal_marker
+    from brain.health.vocab_repair import run_vocab_repair
+
+    vocab_path = _write_vocab(tmp_path, [_proper_entry("love_grief_blend", "braided"), _stub_entry("grief_love_blend")])
+    vocab_heal_marker.mark_healed(vocab_path, 0)
+    store = _make_store(tmp_path)
+    try:
+        run_vocab_repair(tmp_path, store=store, provider=None)
+    finally:
+        store.close()
+    assert not vocab_heal_marker.is_healed(vocab_path)
+
+
 def test_repair_merges_a_stray_underscore_blend_key_with_its_twin(tmp_path: Path) -> None:
     """#800: a vocabulary file already holding `_grief_love_blend` (the old canonical_name output) is
     merged with `grief_love_blend` on the next repair run; the described entry wins, the stray key goes."""
@@ -625,6 +641,135 @@ def test_excerpt_evidence_counts_a_non_finite_valued_emotion_and_logs_no_drop(tm
 
     assert excerpts == ["a long ache_of_nan evening"]
     assert not [r for r in caplog.records if "dropping emotion" in r.getMessage()]
+
+
+def test_reading_excerpts_is_not_a_recall(tmp_path: Path) -> None:
+    """#784 A4 item 5: the repair's excerpt search is bookkeeping, so it leaves the memories' recall count and last access alone."""
+    from brain.health.vocab_repair import _excerpts_for_name
+
+    _write_vocab(tmp_path, [_stub_entry("emergence")])
+    store = _make_store(tmp_path)
+    try:
+        mem = Memory.create_new(content="emergence at dusk", memory_type="conversation", domain="us", emotions={"emergence": 5.0})
+        store.create(mem)
+        before = store.get(mem.id, bump=False)
+        assert _excerpts_for_name("emergence", store) == ["emergence at dusk"]
+        after = store.get(mem.id, bump=False)
+    finally:
+        store.close()
+    assert after.recall_count == before.recall_count
+    assert after.last_accessed_at == before.last_accessed_at
+
+
+def _row_with_an_unregistered_name(store: MemoryStore, name: str) -> None:
+    from datetime import UTC, datetime
+
+    store.create(
+        Memory.from_stored_row(
+            id="row-with-unregistered-name",
+            content=f"a quiet {name} evening",
+            memory_type="conversation",
+            domain="us",
+            created_at=datetime.now(UTC),
+            emotions={name: 3.0},
+        ),
+        fold=False,
+        check_names=False,  # the row is stored as a legacy row would be: with a name her vocabulary does not hold
+    )
+
+
+def test_a_name_the_excerpt_search_meets_goes_through_the_check_and_is_added_as_a_stub(tmp_path: Path) -> None:
+    """Spec section 6: a name read is checked; one that passes the gate and is not in her vocabulary is added as a placeholder stub."""
+    from brain.emotion import vocabulary
+    from brain.health.reconstruct import PLACEHOLDER_DESCRIPTION
+    from brain.health.vocab_repair import _excerpts_for_name
+
+    store = _make_store(tmp_path)  # file-backed: the check answers for her persona folder
+    vocabulary.set_bridge_owner(True)  # tests/conftest.py puts the flag back
+    try:
+        _row_with_an_unregistered_name(store, "tidepool_wonder")
+        assert vocabulary.get("tidepool_wonder") is None and not (tmp_path / "emotion_vocabulary.json").exists()
+        excerpts = _excerpts_for_name("tidepool_wonder", store)
+    finally:
+        vocabulary.set_bridge_owner(False)
+        store.close()
+    assert excerpts == ["a quiet tidepool_wonder evening"]
+    entries = json.loads((tmp_path / "emotion_vocabulary.json").read_text(encoding="utf-8"))["emotions"]
+    added = [e for e in entries if e["name"] == "tidepool_wonder"]
+    assert len(added) == 1
+    assert added[0]["description"] == PLACEHOLDER_DESCRIPTION
+
+
+def test_a_name_that_fails_the_gate_is_not_added_by_the_excerpt_search(tmp_path: Path) -> None:
+    """One row carries a name that passes the gate and one over the length limit: the first is added, the second is discarded."""
+    from datetime import UTC, datetime
+
+    from brain.dev_constants import EMOTION_NAME_MAX_CHARS
+    from brain.emotion import vocabulary
+    from brain.health.vocab_repair import _excerpts_for_name
+
+    too_long = "w" * (EMOTION_NAME_MAX_CHARS + 1)
+    store = _make_store(tmp_path)
+    vocabulary.set_bridge_owner(True)
+    try:
+        store.create(
+            Memory.from_stored_row(
+                id="row-with-two-names",
+                content="a quiet tidepool_wonder evening",
+                memory_type="conversation",
+                domain="us",
+                created_at=datetime.now(UTC),
+                emotions={"tidepool_wonder": 3.0, too_long: 2.0},
+            ),
+            fold=False,
+            check_names=False,
+        )
+        excerpts = _excerpts_for_name("tidepool_wonder", store)
+    finally:
+        vocabulary.set_bridge_owner(False)
+        store.close()
+    assert excerpts == ["a quiet tidepool_wonder evening"]
+    names = [e["name"] for e in json.loads((tmp_path / "emotion_vocabulary.json").read_text(encoding="utf-8"))["emotions"]]
+    assert "tidepool_wonder" in names  # the passing name was added by the check
+    assert too_long not in names  # the failing name was discarded, not added
+
+
+@pytest.mark.no_base_failure(reason="a control: a name her vocabulary already holds is found by the check on base too; this pins that the revert to the check keeps it")
+def test_the_excerpt_search_in_the_owner_still_finds_a_row_for_a_name_her_vocabulary_holds(tmp_path: Path) -> None:
+    from brain.emotion import vocabulary, vocabulary_file
+    from brain.health.vocab_repair import _excerpts_for_name
+
+    _write_vocab(tmp_path, [_proper_entry("tidepool_wonder")])
+    store = _make_store(tmp_path)
+    vocabulary.set_bridge_owner(True)
+    try:
+        vocabulary_file.reload(tmp_path / "emotion_vocabulary.json")
+        _row_with_an_unregistered_name(store, "tidepool_wonder")
+        excerpts = _excerpts_for_name("tidepool_wonder", store)
+    finally:
+        vocabulary.set_bridge_owner(False)
+        store.close()
+    assert excerpts == ["a quiet tidepool_wonder evening"]
+
+
+def test_repair_finishes_quietly_when_the_file_loses_its_emotions_list_after_the_merge(tmp_path: Path, monkeypatch) -> None:
+    from brain.emotion import vocabulary_file
+    from brain.health.vocab_repair import run_vocab_repair
+
+    path = _write_vocab(tmp_path, [_stub_entry("emergence")])
+
+    def merge_then_a_hand_edit(vocab_path, names=None):
+        vocab_path.write_text(json.dumps({"version": 1, "emotions": None}), encoding="utf-8")
+        return vocabulary_file.MergeResult([("dropped", "kept")])
+
+    monkeypatch.setattr(vocabulary_file, "merge", merge_then_a_hand_edit)
+    store = _make_store(tmp_path)
+    try:
+        report = run_vocab_repair(tmp_path, store=store, provider=None)
+    finally:
+        store.close()
+    assert report.status == "complete" and report.repaired == 0
+    assert json.loads(path.read_text(encoding="utf-8")) == {"version": 1, "emotions": None}
 
 
 def test_repair_warns_when_provider_json_matches_no_stub(tmp_path: Path, caplog) -> None:

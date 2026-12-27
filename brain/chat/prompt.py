@@ -52,12 +52,23 @@ from brain.memory.semantic_recall import (
 from brain.memory.store import MemoryStore, split_by_raw_query_floor
 from brain.soul.store import SoulStore
 from brain.tools.naming import fill_tool_prefix, prefix_tool_names
+from brain.utils.log_throttle import warn_throttled
 from brain.utils.time import format_local, to_local
 
 if TYPE_CHECKING:
     from brain.emotion.engine import Reading
 
 log = logging.getLogger(__name__)
+
+
+def _note_failure(block: str) -> None:
+    """#428: a block that fails is left out of the turn; say so in the log, with the traceback.
+    Prompt assembly runs every turn, so the warning is throttled per block. The blocks read private
+    text, so the exception's own message stays out of the log."""
+    warn_throttled(
+        log, f"prompt_block:{block}", "prompt assembly: %s failed; left out of this turn", block, exc_message=False
+    )
+
 
 # Direct-address framing — keeps the LLM speaking *to* the user rather than
 # narrating about them. OG source: nell_bridge.py:88-91.
@@ -113,7 +124,7 @@ def build_system_message(
           consciously call `search_memories` for "remember when we talked
           about X" cases. ``user_input=None`` (or empty / too short) skips
           the block entirely.
-      5. Body block (energy/temperature/exhaustion + body emotions — spec §4)
+      5. Body block (energy, temperature and body emotions; spec §4)
       6. Recent journal block (private — spec §4.3)
       7. Recent growth block (behavioral_log — spec §4.4)
 
@@ -189,8 +200,8 @@ def build_system_message(
     except Exception:  # noqa: BLE001
         # Per the fail-soft contract for prompt assembly (mirrors body /
         # journal / growth blocks): a failure here must never break chat
-        # composition. Audit-layer issues should surface elsewhere.
-        pass
+        # composition.
+        _note_failure("outbound recall")
 
     # Epistemic instruction — injected when recall infrastructure is active so
     # the model knows how to handle "not recognised" entities honestly.
@@ -289,7 +300,7 @@ def build_system_message(
         if maker_block:
             parts.append(maker_block)
     except Exception:  # noqa: BLE001
-        pass
+        _note_failure("maker awareness")
 
     # 7c. Interior research-awareness — recent research she ran on her own, so it
     # is present in context (she was previously unaware research had run at all;
@@ -299,7 +310,7 @@ def build_system_message(
         if research_block:
             parts.append(research_block)
     except Exception:  # noqa: BLE001
-        pass
+        _note_failure("research awareness")
 
     # 8. Inner monologue framing — names the record_monologue tool, articulates
     # situational trigger criteria. Per spec 2026-05-30 §2.
@@ -470,7 +481,7 @@ def build_volatile_context(
         if outbound_block:
             parts.append(outbound_block)
     except Exception:  # noqa: BLE001
-        pass
+        _note_failure("outbound recall")
 
     # 4b. Recall block — memories matching the current user input.
     if user_input is not None:
@@ -534,7 +545,7 @@ def build_volatile_context(
         if maker_block:
             parts.append(maker_block)
     except Exception:  # noqa: BLE001
-        pass
+        _note_failure("maker awareness")
 
     # 7c. Interior research-awareness — fail-soft (mirrors maker block above).
     try:
@@ -542,7 +553,7 @@ def build_volatile_context(
         if research_block:
             parts.append(research_block)
     except Exception:  # noqa: BLE001
-        pass
+        _note_failure("research awareness")
 
     # 8. Inner-monologue framing moved to build_static_system_message (the frozen
     # prefix): its "record_monologue FIRST, then reply" directive must be read
@@ -620,6 +631,7 @@ def _build_creative_dna_block(persona_dir: Path) -> str:
     try:
         dna = load_creative_dna(persona_dir)
     except Exception:  # noqa: BLE001
+        _note_failure("creative dna")
         return ""
 
     lines = ["── creative dna (your evolved writing voice) ──"]
@@ -660,15 +672,16 @@ def _build_creative_dna_block(persona_dir: Path) -> str:
 
 
 def _build_body_block(persona_dir: Path) -> str:
-    """Render the body block: computed energy/temperature/exhaustion +
+    """Render the body block: the saved energy level, temperature +
     six body emotions inline.
 
-    Per spec §4 + §7.3 — fail-soft. Any exception during body_state_from_short,
-    the engine read, or count_words_in_session → block omitted, chat
-    continues. Token cost ~80 (raw metadata, no LLM summarization).
+    Per spec §4 + §7.3, fail-soft. Any exception during body_state_from_short
+    or the engine read → block omitted, chat continues. Token cost ~80 (raw
+    metadata, no LLM summarization).
 
-    The body is projected from the emotion engine's short averages (the recent feeling); the mood summary below
-    shows the long averages. The two differ on purpose.
+    The energy is the level felt time saved (`read_energy_level`), shown to one decimal. The rest of the body is
+    projected from the emotion engine's short averages (the recent feeling); the mood summary below shows the long
+    averages. The two differ on purpose.
 
     Inviolate properties enforced here:
     - #4 the body projection does no I/O and no LLM call (guarded by tests/unit/brain/body/test_state.py);
@@ -680,8 +693,8 @@ def _build_body_block(persona_dir: Path) -> str:
         from datetime import UTC, datetime
 
         from brain.body.state import body_state_from_short
-        from brain.body.words import count_words_in_session
         from brain.emotion import engine
+        from brain.felt_time.state import read_energy_level
         from brain.utils.memory import days_since_human
 
         live_engine = engine.engine_for(persona_dir)
@@ -694,30 +707,22 @@ def _build_body_block(persona_dir: Path) -> str:
         short = engine.short_values(live_engine.read())
         now = datetime.now(UTC)
         days = days_since_human(now=now, persona_dir=persona_dir)
-        # Chat composer doesn't track session_hours yet — passes 0.0; words
-        # falls back to 1-hour window. Bridge daemon callers will hand a real
+        # Chat composer doesn't track session_hours yet, so it passes 0.0. Bridge daemon callers will hand a real
         # value through their own composition path when SP-7 wires it.
-        words = count_words_in_session(
-            persona_dir=persona_dir,
-            session_hours=0.0,
-            now=now,
-        )
         body = body_state_from_short(
             short,
             feels_high=live_engine.feels_high,
             session_hours=0.0,
-            words_written=words,
+            energy=read_energy_level(persona_dir),
             days_since_contact=days,
             now=now,
         )
     except Exception:  # noqa: BLE001
+        _note_failure("body")
         return ""
 
     lines = ["── body ──"]
-    lines.append(
-        f"energy: {body.energy}/10, temperature: {body.temperature}/9, "
-        f"exhaustion: {body.exhaustion}/10"
-    )
+    lines.append(f"energy: {body.energy:.1f}/10, temperature: {body.temperature}/9")
     if body.days_since_contact > 0.5:
         lines.append(f"days since user contact: {body.days_since_contact:.1f}")
 
@@ -767,6 +772,7 @@ def _build_emotion_summary(persona_dir: Path) -> str:
         write = _EMOTION_SUMMARY_FORMATS[dev_constants.EMOTION_SUMMARY_MODE]
         return ", ".join(write(name, reading) for name, reading in ranked)
     except Exception:  # noqa: BLE001
+        _note_failure("emotion summary")
         return ""
 
 
@@ -793,6 +799,7 @@ def _build_soul_highlights(soul_store: SoulStore) -> str:
             lines.append(f'  [{c.love_type}] "{snippet}"')
         return "\n".join(lines)
     except Exception:  # noqa: BLE001
+        _note_failure("soul highlights")
         return ""
 
 
@@ -1040,21 +1047,21 @@ def _bump_active_entries(
     persona_dir: Path,
     seen: set[str],
     pending_ids: list[str],
-    snippet_ids: list[str],
 ) -> None:
     """Apply the recall-counter ticks for the rendered "active:" entries.
 
     Render-loop rule (#231 consolidation): the bump follows the ACTUAL render.
     A row rendered FULL goes through the one `open_memory` door (+1.0 and
-    last_accessed_at, one engine report, per-id enqueue via ``pending_ids`` when
-    persona_dir is set). A row rendered as a snippet takes the shared rank-weighted
-    fractional bump (`_snippet_bump_amount`: 0.8 top -> 0.1 bottom over the
-    snippet rows in rendered order; a lone snippet -> 0.8) and its id joins
-    ``snippet_ids`` for the caller's one batched enqueue. When
-    `SNIPPET_MODE_ENABLED` is off every row renders full, so every row goes
-    through the door. ``seen`` is the ONE per-turn dedup set across every tier,
-    so a memory is bumped/enqueued once per turn (a memory found by both the
-    semantic and keyword paths is one entry, at its semantic tier: one bump).
+    last_accessed_at, one engine report, and its id joins ``pending_ids`` for
+    the caller's one batched re-check enqueue). A row rendered as a snippet
+    takes the shared rank-weighted fractional bump (`_snippet_bump_amount`:
+    0.8 top -> 0.1 bottom over the snippet rows in rendered order; a lone
+    snippet -> 0.8) and nothing else: it is not opened in full, so it is not
+    queued for a re-check (S72, invariant I5). When `SNIPPET_MODE_ENABLED` is
+    off every row renders full, so every row goes through the door. ``seen``
+    is the ONE per-turn dedup set across every tier, so a memory is bumped
+    once per turn (a memory found by both the semantic and keyword paths is
+    one entry, at its semantic tier: one bump).
     """
     for mem, full in entries:
         if full or not SNIPPET_MODE_ENABLED:
@@ -1074,7 +1081,6 @@ def _bump_active_entries(
             continue
         seen.add(mem.id)
         store.bump_recall(mem.id, _snippet_bump_amount(i, n_snip))
-        snippet_ids.append(mem.id)
 
 
 def _build_recall_block(
@@ -1314,6 +1320,7 @@ def _build_recall_block(
             heb = HebbianMatrix(persona_dir / "hebbian.db", integrity_check=False)
         except Exception:  # noqa: BLE001 — hebbian is a tie-breaker; degrade to None
             heb = None
+            _note_failure("recall: association weights")
         try:
             # Tier 1 (spec §5, S79): TODAY's search, the old capped selection
             # joined into one raw-string query, so nothing it finds is lost. The
@@ -1346,6 +1353,7 @@ def _build_recall_block(
                 else None,
             )
         except Exception:  # noqa: BLE001
+            _note_failure("recall: keyword search")
             result = None
         # Name query (R5, spec §5, S27, S35): ONE extra keyword query for the
         # message's name words, phrases through the same ranker, active and
@@ -1357,6 +1365,7 @@ def _build_recall_block(
             try:
                 ranked_names = rank_name_hits(store, heb, names, limit=limit * 2, started=started)
             except Exception:  # noqa: BLE001
+                _note_failure("recall: name search")
                 ranked_names = []
             name_active = _sort_keyword_tier([p for p in ranked_names if p[0].state == "active"])
             name_fading = _sort_keyword_tier([p for p in ranked_names if p[0].state == "fading"])
@@ -1380,7 +1389,7 @@ def _build_recall_block(
                     tier1,
                 )
             except Exception:  # noqa: BLE001
-                log.debug("_build_recall_block: tier-2 keyword step failed", exc_info=True)
+                _note_failure("recall: extra words")
                 ranked2 = []
             tier2_active = _sort_keyword_tier([p for p in ranked2 if p[0].state == "active"])
             tier2_fading = _sort_keyword_tier([p for p in ranked2 if p[0].state == "fading"])
@@ -1420,8 +1429,8 @@ def _build_recall_block(
     # combined query from a dedicated store.term_stats(tokens) read (Tier-1;
     # the old per-token "this token's own search returned nothing" predicate
     # cannot survive a single combined query). Matches the render string's
-    # literal claim ("no memory found"). Fail-soft: term_stats() itself
-    # returns {} on an empty store or any sqlite error.
+    # literal claim ("no memory found"). On any sqlite error term_stats()
+    # returns {}: nobody could look, so no word is listed (#428).
     # S71 (REVIEW-PENDING): the list keeps today's size and filter: it is
     # chosen from the tokens the old 10-token selector picked; the tokens
     # beyond that are searched but never listed.
@@ -1433,7 +1442,7 @@ def _build_recall_block(
     unfamiliar: list[str] = [
         t
         for t in legacy_tokens
-        if t not in listed_words and stats.get(t.lower(), (0, 0.0))[0] == 0
+        if t not in listed_words and t.lower() in stats and stats[t.lower()][0] == 0
     ]
 
     # B → A fallback: when noise risk is high, keep only proper-noun-shaped tokens.
@@ -1523,20 +1532,20 @@ def _build_recall_block(
 
     # ONE per-turn dedup set threaded through EVERY passive tier (#231
     # consolidation, reconciliation D): the active tier (semantic + keyword,
-    # merged) and the fading tier both consult/extend it, so a memory opened
-    # once is bumped/enqueued once across the whole turn.
+    # merged) and the fading tier both consult/extend it, so a memory is
+    # bumped once across the whole turn and opened (and queued) at most once.
     seen: set[str] = set()
 
     # Collector for every full-open id surfaced this turn, across every tier
-    # (active full renders, fading-rendered-full).
+    # (active full renders, fading-rendered-full): the only ids queued for a
+    # re-check (S72, invariant I5: a memory opened in full).
     # `open_memory` appends to this instead of enqueuing immediately; flushed
     # with ONE batched `enqueue_reappraisals` call near the end of this
     # function, restoring the pre-consolidation (4c916b24) batched write
     # instead of one file-lock/open/append per full-open id (#231 follow-up).
     full_open_ids: list[str] = []
-    snippet_enqueue_ids: list[str] = []
 
-    # Crash-safety (#231): the batched reappraisal flushes for this pass live
+    # Crash-safety (#231): the batched reappraisal flush for this pass lives
     # in a `finally` so ids collected before a mid-pass exception are still
     # enqueued. The pre-consolidation code enqueued each id immediately as it
     # surfaced, so it was crash-safe; batching the writes (4c916b24 follow-up)
@@ -1557,7 +1566,6 @@ def _build_recall_block(
                 persona_dir=persona_dir,
                 seen=seen,
                 pending_ids=full_open_ids,
-                snippet_ids=snippet_enqueue_ids,
             )
 
         lines = ["recall"]
@@ -1590,19 +1598,16 @@ def _build_recall_block(
         # --- Passive recall bumps + reappraisal enqueues (#231 consolidation) ---
         # The render-loop rule replaces the old scattered per-tier gating: a row
         # rendered in FULL goes through the one door (`open_memory`: +1.0 and
-        # last_accessed_at, one engine report, per-id enqueue when persona_dir is set), a genuine
-        # snippet takes the rank-weighted fractional bump and is folded into one
-        # batched enqueue. `seen` (created before the active tier is rendered and
-        # threaded through it and the fading tier) dedups every id across every
-        # tier this turn, so a memory opened once is bumped/enqueued once.
+        # last_accessed_at, one engine report, and its id joins `full_open_ids`
+        # for the one batched enqueue), a genuine snippet takes the rank-weighted
+        # fractional bump and nothing else (it is not opened in full, so it is
+        # not queued for a re-check: S72, invariant I5). `seen` (created before
+        # the active tier is rendered and threaded through it and the fading
+        # tier) dedups every id across every tier this turn, so a memory is
+        # bumped once and opened at most once.
         #
-        # Behaviour preservation (SNIPPET_MODE_ENABLED True, production): full-open
-        # ids -> +1.0, snippet/fading ids -> the identical fractional-by-rank amount,
-        # and the enqueue SET is unchanged (every surfaced id once). The only
-        # intended deltas are on the flag-OFF path, which now becomes correct by
-        # construction: a fading/semantic-snippet row rendered full (because snippet
-        # mode is off) is bumped and enqueued through the door instead of being
-        # silently skipped.
+        # With SNIPPET_MODE_ENABLED off (a flag-off path), a fading/semantic-snippet
+        # row is rendered full, so it is bumped and enqueued through the door.
 
         # FADING tier renders on EVERY branch, always `_recall_snippet(mem,
         # full=False)`, so `rendered_full` here is exactly `not SNIPPET_MODE_ENABLED`.
@@ -1616,7 +1621,6 @@ def _build_recall_block(
             if SNIPPET_MODE_ENABLED:
                 seen.add(mem.id)
                 store.bump_recall(mem.id, _snippet_bump_amount(i, n_fade))
-                snippet_enqueue_ids.append(mem.id)
             else:
                 open_memory(
                     mem,
@@ -1637,20 +1641,15 @@ def _build_recall_block(
                 persona_dir=persona_dir,
                 seen=seen,
                 pending_ids=full_open_ids,
-                snippet_ids=snippet_enqueue_ids,
             )
     finally:
-        # Two batched reappraisal enqueues cover every surfaced id exactly once
-        # (restored batching, #231 follow-up matching 4c916b24's single combined
-        # write per pass), and now fire even on a mid-pass exception:
-        #   - `full_open_ids`: every full-open id from every tier this turn
-        #     (active full renders, fading-rendered-full), collected via
-        #     `open_memory`'s `pending_ids` sink.
-        #   - `snippet_enqueue_ids`: the genuine-snippet ids (active snippets,
-        #     semantic and keyword alike, and the fading tier).
-        # Together every surfaced id is enqueued exactly once. Order: full-open
-        # ids first, then snippet ids.
-        # Each flush is guarded so a failure here cannot mask the original
+        # ONE batched reappraisal enqueue covers every memory opened in full this
+        # turn (restored batching, #231 follow-up matching 4c916b24's single
+        # combined write per pass), and fires even on a mid-pass exception:
+        # `full_open_ids` holds every full-open id from every tier (active full
+        # renders, fading-rendered-full), collected via `open_memory`'s
+        # `pending_ids` sink. A snippet is never in it (S72, invariant I5).
+        # The flush is guarded so a failure here cannot mask the original
         # exception or crash (fail-soft, matching this module's convention).
         if full_open_ids:
             from brain.memory.pending import PendingQueue
@@ -1659,14 +1658,6 @@ def _build_recall_block(
                 PendingQueue(persona_dir).enqueue_reappraisals(full_open_ids, source="recall")
             except Exception:  # noqa: BLE001
                 log.exception("_build_recall_block: full-open reappraisal flush failed")
-
-        if snippet_enqueue_ids:
-            from brain.memory.pending import PendingQueue
-
-            try:
-                PendingQueue(persona_dir).enqueue_reappraisals(snippet_enqueue_ids, source="recall")
-            except Exception:  # noqa: BLE001
-                log.exception("_build_recall_block: snippet reappraisal flush failed")
 
     return "\n".join(lines)
 
@@ -1693,6 +1684,7 @@ def _build_reply_to_outbound_block(
             None,
         )
     except Exception:  # noqa: BLE001
+        _note_failure("reply to outbound")
         return ""
     if matched is None:
         return ""
@@ -1884,8 +1876,8 @@ def _build_recent_journal_block(store: MemoryStore, *, window_days: int = 7, use
     Empty state shows the contract + a "no entries" marker so the brain
     knows it hasn't been writing.
 
-    Failure-safe: if store.list_by_type raises, falls back to empty-state.
-    Chat must never break because journal failed.
+    Failure-safe: if store.list_by_type raises, returns "" and the block is
+    left out. Chat must never break because journal failed.
     """
     from datetime import UTC, datetime, timedelta
 
@@ -1904,11 +1896,12 @@ def _build_recent_journal_block(store: MemoryStore, *, window_days: int = 7, use
     try:
         entries = [m for m in store.list_by_type("journal_entry") if m.created_at >= cutoff]
     except Exception:  # noqa: BLE001
-        # If the store query fails for any reason, render the empty-state
-        # contract rather than break chat composition. Failure logged
-        # elsewhere (store layer). Per feedback_implementation_plan_discipline.md:
-        # chat must NEVER break because a self-narrative block failed.
-        return contract + "\n\n(no journal entries this week)"
+        # Leave the block out (#428): "no entries this week" would be a false
+        # statement when the store could not be read. Per
+        # feedback_implementation_plan_discipline.md: chat must NEVER break
+        # because a self-narrative block failed.
+        _note_failure("recent journal")
+        return ""
 
     if not entries:
         return contract + "\n\n(no journal entries this week)"
@@ -1954,6 +1947,7 @@ def _build_felt_time_block(persona_dir: Path) -> str:
         ft = FeltTime(persona_dir=persona_dir)
         return render_prompt_context(ft.get_state())
     except Exception:  # noqa: BLE001
+        _note_failure("felt time")
         return ""
 
 
@@ -1969,6 +1963,7 @@ def _build_current_arc_block(persona_dir: Path) -> str:
 
         return render_current_arc_block(persona_dir)
     except Exception:  # noqa: BLE001
+        _note_failure("current arc")
         return ""
 
 
@@ -1983,8 +1978,8 @@ def _build_fading_summary_block(persona_dir: Path, store: MemoryStore) -> str:
 
         return render_grief_block(persona_dir, store)
     except Exception:  # noqa: BLE001
-        log.exception("grief.render_grief_block failed — falling back to silent block")
-        return "memory · loss: still."
+        _note_failure("loss")
+        return ""  # "still." says that nothing was lost, and nobody could look (#428)
 
 
 def _build_interior_continuity_block(store: MemoryStore, *, user_name: str = "the user") -> str:
@@ -2012,12 +2007,13 @@ def _collect_soul_hints(soul_store: SoulStore, limit: int) -> tuple[str, ...]:
 
 
 def _collect_narrative_hints(persona_dir: Path, limit: int) -> tuple[str, ...]:
-    """Pull recent open-arc titles for monologue framing. Best-effort."""
+    """The titles of the open arcs that grew most recently, for monologue framing. Best-effort."""
     try:
         from brain.narrative_memory.state import load_or_recover
 
         state = load_or_recover(persona_dir=persona_dir)
-        arcs = list(state.open.values())[:limit]
+        # The arcs block's order (#976).
+        arcs = sorted(state.open.values(), key=lambda a: a.last_extended_at_iso, reverse=True)[:limit]
         return tuple(a.title for a in arcs if getattr(a, "title", None))
     except Exception:  # noqa: BLE001
         log.exception("narrative-hint collection failed; continuing without")
@@ -2039,6 +2035,7 @@ def _build_attunement_block(persona_dir: Path) -> str:
 
         return build_attunement_block(persona_dir)
     except Exception:  # noqa: BLE001
+        _note_failure("attunement")
         return ""
 
 
@@ -2060,6 +2057,7 @@ def _build_self_model_block(persona_dir: Path, *, tool_prefix: str = "") -> str 
         state, _recovered = load_or_recover(persona_dir)
         return render_block(state, tool_prefix=tool_prefix)
     except Exception:  # noqa: BLE001
+        _note_failure("self-model gap")
         return None
 
 
@@ -2086,6 +2084,7 @@ def _build_recent_growth_block(persona_dir: Path, *, window_days: int = 7) -> st
     try:
         entries = read_behavioral_log(log_path, since=cutoff)
     except Exception:  # noqa: BLE001
+        _note_failure("recent growth")
         return ""
 
     if not entries:

@@ -11,9 +11,11 @@ drain (fold order, early-out, wiring) belong to the slice that builds it and ext
 from __future__ import annotations
 
 import ast
+import builtins
 import contextlib
 import copy
 import dataclasses
+import gc
 import io
 import json
 import logging
@@ -21,11 +23,11 @@ import math
 import sqlite3
 import sys
 import threading
-import time
 import uuid
 from collections.abc import Iterator
 from datetime import UTC, date, datetime, timedelta, timezone
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -36,6 +38,7 @@ from brain.emotion.engine_utils import EngineState, Event, day_of, fold_event, s
 from brain.health import json_io
 from brain.memory.store import Memory, MemoryStore
 from brain.utils import file_lock, file_ops
+from tests.thread_support import HELD_LOCK_VERDICT_S
 
 LOGGER = "brain.emotion.engine_files"
 NOW = datetime(2026, 6, 10, 15, 30, tzinfo=UTC)
@@ -439,19 +442,69 @@ def test_an_append_never_touches_what_is_already_in_the_file(tmp_path: Path) -> 
         before = after
 
 
-def _cpu_of_appends(persona_dir: Path, count: int) -> float:
-    events = [_event(i) for i in range(count)]
-    start = time.process_time()
-    for event in events:
-        engine_files.append_event(persona_dir, event)
-    return time.process_time() - start
+def _work_of_an_append(persona_dir: Path, depth: int, monkeypatch: pytest.MonkeyPatch) -> tuple[int, int]:
+    """What one append does behind `depth` queued events: the lines of Python it runs, and the bytes it reads and writes."""
+    lines = moved = 0
+    here = threading.get_ident()  # `open` is replaced for every thread: one left over from another test is not counted
+
+    class Counted(io.FileIO):
+        def readinto(self, buffer: Any) -> int | None:
+            return _count(super().readinto(buffer))
+
+        def read(self, size: int = -1) -> bytes | None:
+            data = super().read(size)
+            _count(len(data or b""))
+            return data
+
+        def readall(self) -> bytes | None:
+            return self.read()
+
+        def write(self, data: Any) -> int | None:
+            return _count(super().write(data))
+
+    def _count(size: int | None) -> int | None:
+        nonlocal moved
+        moved += (size or 0) if threading.get_ident() == here else 0
+        return size
+
+    def counted_open(file, mode="r", buffering=-1, encoding=None, errors=None, newline=None, closefd=True, opener=None):
+        raw = Counted(file, mode.replace("t", ""), closefd, opener)
+        if buffering == 0:
+            return raw
+        kind = io.BufferedRandom if "+" in mode else io.BufferedReader if "r" in mode else io.BufferedWriter
+        return kind(raw) if "b" in mode else io.TextIOWrapper(kind(raw), encoding, errors, newline)
+
+    def trace(_frame: object, event: str, _arg: object) -> Any:
+        nonlocal lines
+        lines += event == "line"  # one for every pass of a loop, too
+        return trace
+
+    for i in range(depth):
+        assert engine_files.append_event(persona_dir, _event(i))
+    event, before = _event(0), sys.gettrace()
+    with monkeypatch.context() as patch:
+        patch.setattr(builtins, "open", counted_open)
+        patch.setattr(io, "open", counted_open)  # what pathlib and os.fdopen call
+        gc.disable()  # a finalizer would add its own lines
+        sys.settrace(trace)
+        try:
+            written = engine_files.append_event(persona_dir, event)
+        finally:
+            sys.settrace(before)
+            gc.enable()
+    assert written and lines and moved
+    return lines, moved
 
 
-def test_the_cost_of_appends_does_not_grow_with_the_depth_of_the_queue(tmp_path: Path) -> None:
-    """Ten times the appends cost about ten times the time (the old whole-file rewrite cost about a hundred times)."""
-    small = _cpu_of_appends(tmp_path / "small", 200)
-    large = _cpu_of_appends(tmp_path / "large", 2000)
-    assert large < 30 * max(small, 0.02)
+@pytest.mark.no_base_failure(reason="replaces the timed test of the same rule, which main keeps too (#964)")
+def test_the_work_of_an_append_does_not_grow_with_the_depth_of_the_queue(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Counted, not timed: a busy machine cannot change the outcome (#964). It sees the Python lines and the bytes that go
+    through `open`. Not seen: work inside one C call that opens its file another way (`shutil.copy2`, `os.read`, `mmap`) or
+    opens none, and work done only on some appends, such as a rewrite on every 64th."""
+    shallow, deep = (_work_of_an_append(tmp_path / str(depth), depth, monkeypatch) for depth in (10, 510))
+    assert shallow == deep
 
 
 def test_the_queue_read_keeps_file_order_not_time_order(tmp_path: Path) -> None:
@@ -852,6 +905,7 @@ _RAW_FILE_ATTRS = frozenset(
 )
 
 
+@pytest.mark.reads_source(reason="walks engine_files.py's AST and counts its locked_within calls")
 def test_engine_files_makes_no_raw_file_call_and_takes_the_lock_in_one_place() -> None:
     tree = ast.parse(Path(engine_files.__file__).read_text(encoding="utf-8"))
     raw: list[str] = []
@@ -2416,11 +2470,11 @@ def test_a_held_engine_lock_does_not_hang_a_write_and_the_row_is_kept(
             with held_lock(engine_files.state_path(tmp_path)):
                 thread.start()
                 started = True
-                thread.join(5)
+                thread.join(HELD_LOCK_VERDICT_S)
                 finished = not thread.is_alive()
         finally:
             if started:
-                thread.join(5)  # a regression that hangs is released by the holder's exit, never left running
+                thread.join(HELD_LOCK_VERDICT_S)  # a regression that hangs is released by the holder's exit, never left running
     assert finished, "create hung behind a held engine lock"
     assert outcome == {"id": mem.id}
     assert _lines(tmp_path) == []  # the event was not recorded

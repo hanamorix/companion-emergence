@@ -28,7 +28,7 @@ import { computeWizardSteps } from "./wizardStepCounter";
 import { wizardInitModel } from "./chatModel";
 
 export type WizardMode = "fresh" | "migrate";
-export type VoiceTemplate = "default" | "nell-example" | "skip";
+export type VoiceTemplate = "default" | "example" | "skip";
 // MigrateSource is now canonical in appConfig.ts — imported above.
 // Re-export for consumers that import from Wizard.tsx directly.
 export type { MigrateSource };
@@ -152,7 +152,7 @@ export function Wizard({ onDone }: Props) {
           " — supervisor will fall back to the app's lifecycle.";
       }
     } else {
-      serviceTrailer = `\n\n[service] persistent supervisor install is available from the Connection panel on ${currentPlatformLabel}.`;
+      serviceTrailer = `\n\n[service] setup installs no background service on ${currentPlatformLabel}; the app starts the brain itself when you open it. The Connection panel offers a service install where one can work.`;
     }
 
     // Put `nell` on the user's PATH so the CLI is reachable from a terminal: a symlink on macOS and

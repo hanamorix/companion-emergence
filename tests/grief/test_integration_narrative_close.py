@@ -6,7 +6,6 @@ import json
 from pathlib import Path
 from typing import Any
 
-import numpy as np
 import pytest
 
 
@@ -37,14 +36,14 @@ def test_arc_close_writes_grief_breadcrumb_when_emotion_heavy(tmp_path: Path) ->
     store.create(m)
     store.close()
 
-    # Build an open arc with that single member, last extended at lived-age
+    # Build an open arc that memory joined after it opened, so the arc had grown (#676 D25), last extended at lived-age
     # 100, which is now 900 lived-hours stale (well past 72h close threshold).
     arc = Arc(
         id="arc-test",
         state="open",
         seed_anchor_type="dream",
         seed_anchor_ref="dream-1",
-        seed_memory_ids=("mem-heavy",),
+        seed_memory_ids=("mem-first",),
         title="cold rain thread",
         opened_at_iso="2026-05-10T00:00:00+00:00",
         lived_age_at_open=100.0,
@@ -73,10 +72,6 @@ def test_arc_close_writes_grief_breadcrumb_when_emotion_heavy(tmp_path: Path) ->
         def weight(self, a: str, b: str) -> float:
             return 0.0
 
-    class _StubEmbeddings:
-        def get(self, memory_id: str) -> np.ndarray | None:
-            return None
-
     run_pass(
         tmp_path,
         event_bus=_NullBus(),
@@ -85,7 +80,6 @@ def test_arc_close_writes_grief_breadcrumb_when_emotion_heavy(tmp_path: Path) ->
         salience_score=lambda memory, ctx: 0.5,
         is_exempt=lambda memory: False,
         hebbian=_StubHebbian(),
-        embeddings=_StubEmbeddings(),
         felt_time_state=_FakeFeltTime(),
     )
 
@@ -186,10 +180,6 @@ def test_arc_close_grieves_when_all_members_forgotten(tmp_path: Path) -> None:
         def weight(self, a: str, b: str) -> float:
             return 0.0
 
-    class _StubEmbeddings:
-        def get(self, memory_id: str) -> np.ndarray | None:
-            return None
-
     run_pass(
         tmp_path,
         event_bus=_NullBus(),
@@ -198,7 +188,6 @@ def test_arc_close_grieves_when_all_members_forgotten(tmp_path: Path) -> None:
         salience_score=lambda memory, ctx: 0.5,
         is_exempt=lambda memory: False,
         hebbian=_StubHebbian(),
-        embeddings=_StubEmbeddings(),
         felt_time_state=_FakeFeltTime(),
     )
 

@@ -2,6 +2,11 @@
 
 from __future__ import annotations
 
+import inspect
+import re
+
+import pytest
+
 from brain.tools import NELL_TOOL_NAMES
 from brain.tools.schemas import LOVE_TYPES, SCHEMAS
 
@@ -115,6 +120,13 @@ def test_get_body_state_schema_has_optional_session_hours() -> None:
     assert props["session_hours"]["type"] == "number"
 
 
+def test_get_body_state_description_names_energy_and_no_exhaustion() -> None:
+    """#650 spec section 3: the tool's description lists the energy and no exhaustion."""
+    description = SCHEMAS["get_body_state"]["description"]
+    assert "energy (1-10)" in description
+    assert "exhaust" not in description.lower()
+
+
 def test_build_schemas_replaces_nell_with_companion_name() -> None:
     """build_schemas('Mira') must return schemas with 'Mira' instead of 'Nell'."""
     from brain.tools.schemas import build_schemas
@@ -137,13 +149,14 @@ def test_build_schemas_does_not_mutate_original_schemas() -> None:
 
 
 def test_build_schemas_with_nell_is_identical_to_schemas() -> None:
-    """build_schemas('Nell') must be a semantically equivalent copy of SCHEMAS."""
+    """build_schemas('Nell') must be SCHEMAS with only the placeholders filled."""
     from brain.tools.naming import fill_tool_prefix
-    from brain.tools.schemas import SCHEMAS, build_schemas
+    from brain.tools.schemas import COMPANION_NAME_SLOT, SCHEMAS, build_schemas
 
     built = build_schemas("Nell")
     for name in SCHEMAS:
-        assert built[name]["description"] == fill_tool_prefix(SCHEMAS[name]["description"], ""), (
+        raw = SCHEMAS[name]["description"].replace(COMPANION_NAME_SLOT, "Nell")
+        assert built[name]["description"] == fill_tool_prefix(raw, ""), (
             f"build_schemas('Nell') description differs for '{name}'"
         )
 
@@ -160,6 +173,44 @@ def test_build_tools_list_uses_companion_name() -> None:
         )
 
 
+def _strings(node: object) -> list[str]:
+    """Every string in a schema, at any depth."""
+    if isinstance(node, str):
+        return [node]
+    if isinstance(node, dict):
+        node = list(node.values())
+    return [s for item in node for s in _strings(item)] if isinstance(node, list) else []
+
+
+def test_raw_schemas_name_the_companion_only_by_the_placeholder() -> None:
+    """#135: the source strings carry COMPANION_NAME_SLOT, never a persona's name."""
+    from brain.tools.schemas import COMPANION_NAME_SLOT
+
+    raw = _strings(SCHEMAS)
+    assert any(COMPANION_NAME_SLOT in text for text in raw)
+    assert [text for text in raw if "Nell" in text] == []
+
+
+@pytest.mark.no_base_failure(reason="guard: the old code rendered no unfilled slot either; it catches a misspelled or skipped one")
+@pytest.mark.parametrize("tool_prefix", ["", "mcp__brain-tools__"])
+def test_no_rendered_schema_keeps_an_unfilled_placeholder(tool_prefix: str) -> None:
+    """#135: walked at every depth, so a slot in a nested description build_schemas skips is caught, and so is a
+    misspelled one."""
+    from brain.tools.schemas import build_schemas
+
+    rendered = _strings(build_schemas("Mara", tool_prefix=tool_prefix))
+    assert [text for text in rendered if re.search(r"\{\w+\}", text)] == []
+
+
+def test_tool_loop_composers_have_no_default_companion_name() -> None:
+    """#135: a caller that has no name must fail, not speak of another persona."""
+    from brain.chat.tool_loop import build_tools_list, run_tool_loop
+
+    for composer in (build_tools_list, run_tool_loop):
+        default = inspect.signature(composer).parameters["companion_name"].default
+        assert default is inspect.Parameter.empty, f"{composer.__name__} gained a default"
+
+
 # The owner-ratified wording for #371 (decisions.md rulings 1-2), pinned EXACTLY. This text is in the cached
 # prompt prefix: any edit to it is a deliberate, reviewed change, not drift.
 _SOURCE_MEMORY_ID_PROPERTY = {
@@ -171,6 +222,38 @@ _SOURCE_MEMORY_ID_PROPERTY = {
         "moment is not a memory yet and you want it kept, save it with {tool_prefix}add_memory first and pass the id it returns."
     ),
 }
+
+
+# #784 A4 item 1: the wording she reads, approved by Hana on #874 (2026-12-05), pinned EXACTLY: any edit to it is a reviewed change.
+_EMOTION_HALF_LIVES_PROPERTY = {
+    "type": "object",
+    "description": (
+        "Optional: how many days a NEW feeling name you use here takes to fade by half (null = it never fades). "
+        "Ignored for a feeling you already have."
+    ),
+    "additionalProperties": {"type": ["number", "null"]},
+}
+
+
+def test_add_memory_takes_an_optional_half_life_for_each_new_feeling_name() -> None:
+    """#784 A4 item 1: one optional property, last, with the plan's wording; a number or null per name passes the MCP SDK's
+    validation, anything else does not."""
+    import jsonschema
+    import pytest
+
+    from brain.tools.schemas import build_schemas
+
+    params = build_schemas("Companion")["add_memory"]["parameters"]
+    assert list(params["properties"])[-1] == "emotion_half_lives"
+    assert params["properties"]["emotion_half_lives"] == _EMOTION_HALF_LIVES_PROPERTY
+    assert "emotion_half_lives" not in params["required"]
+
+    base = {"content": "c", "memory_type": "feeling", "domain": "self", "emotions": {"ache": 9}}
+    for accepted in ({"ache": 9}, {"ache": 2.5}, {"ache": None}, {}):
+        jsonschema.validate({**base, "emotion_half_lives": accepted}, params)
+    for rejected in ({"ache": "x"}, {"ache": [9]}, [9]):
+        with pytest.raises(jsonschema.ValidationError):
+            jsonschema.validate({**base, "emotion_half_lives": rejected}, params)
 
 
 def test_crystallize_soul_source_memory_id_property_is_exactly_the_ratified_one() -> None:

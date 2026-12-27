@@ -59,13 +59,18 @@ def build_persona_state(persona_dir: Path, *, now: datetime | None = None) -> di
         sorted by name, computed here so the app holds no fixed level of its own; None when the engine cannot be asked
       - body: dict | None — body state projected from the engine's short averages
       - interior: dict — last_dream / last_research / last_heartbeat themes
-      - soul_highlight: dict | None — one crystallization (highest resonance,
-        most recent on tie)
+      - soul_highlight: dict | None — the newest crystallization (the stronger
+        one of a tie), #637
+      - soul_strongest: dict | None — the highest-resonance crystallization (the
+        most recent of a tie), or None when it is soul_highlight itself
       - mode: "live" | "offline" — derived from data availability
       - persona: str — persona name (from persona_dir.name)
+      - upload_max_bytes: int — the size cap POST /upload enforces now (#560)
       - background_jobs: list[{"name": str, "running_for_seconds": float}] —
         currently-running gated job/heartbeat names (ram-spike-fix INC-11),
         ordered LONGEST-RUNNING FIRST; [] when none are running
+      - embedding_download_notice: {"state": "downloading" | "failed", "size_gb": float | None} | None, the memory-search
+        model being downloaded by the bridge's background thread, or its download failed (#833)
       - rebuild_notice: {"reason", "log_path"} | None, why the persona's
         switch-over did not complete and the bridge started on the state
         saved before, while the persona is not switched over (Hana's point 5
@@ -81,7 +86,8 @@ def build_persona_state(persona_dir: Path, *, now: datetime | None = None) -> di
         now = datetime.now(UTC)
     persona_name = persona_dir.name
     connection = _build_connection(persona_dir)
-    from brain import tunables
+    soul_highlight, soul_strongest = _build_soul(persona_dir)
+    from brain import file_store, tunables
 
     return {
         "persona": persona_name,
@@ -90,16 +96,21 @@ def build_persona_state(persona_dir: Path, *, now: datetime | None = None) -> di
         "feels_high": _build_feels_high(persona_dir),
         "body": _build_body(persona_dir, now=now),
         "interior": _build_interior(persona_dir),
-        "soul_highlight": _build_soul_highlight(persona_dir),
+        "soul_highlight": soul_highlight,
+        "soul_strongest": soul_strongest,
         "pending_writes": _build_pending_writes(persona_dir),
+        # #925: the voice edits shown and not answered, with the fields of their event, so a reload of the app keeps them.
+        "voice_edits_waiting": _build_voice_edits_waiting(persona_dir),
+        # #936: the same for the cards of the messages she sent on her own, for a day.
+        "messages_waiting": _build_messages_waiting(persona_dir, now=now),
         "connection": connection,
         "mode": "live",
         "recovering": _is_recovering(persona_dir),
         # #246: True while the brain's CLI login is expired (bridge-process state).
         "provider_auth_expired": provider_auth.state()["status"] == "expired",
         # #440: models the Claude CLI rejected (unknown, or not available to this account), limited to the ids the
-        # jobs are CONFIGURED with (not the ids they run now) so a rejected id stays in the notice while its job runs
-        # the shipped default instead. [] when none.
+        # jobs are configured with or run now, so a rejected id stays in the notice while its job runs the shipped
+        # default instead. `failing_jobs` (#539) names the jobs whose rejected model IS that default. [] when none.
         "model_rejections": _model_rejections(),
         # Jobs now running their shipped default because the id they are configured with was rejected:
         # [{"job", "configured", "using"}], [] when none.
@@ -110,6 +121,8 @@ def build_persona_state(persona_dir: Path, *, now: datetime | None = None) -> di
         # #446: the model setting in tunables.toml that is not a usable model (the shipped default runs instead),
         # shown display-safe, else None. Only for a claude-cli persona.
         "model_unsupported": _model_unsupported(connection),
+        # #560: the byte cap POST /upload enforces right now (`files.upload_max_bytes`), so the app holds no figure of its own.
+        "upload_max_bytes": file_store.upload_max_bytes(),
         "felt_time_recovered": _felt_time_recovered(persona_dir),
         "narrative_memory_recovered": _narrative_memory_replayed(persona_dir),
         # ram-spike-fix INC-11 (spec §6, S15/S23/S38): gated jobs and/or the
@@ -120,6 +133,9 @@ def build_persona_state(persona_dir: Path, *, now: datetime | None = None) -> di
             {"name": name, "running_for_seconds": round(elapsed, 3)}
             for name, elapsed in background_jobs.snapshot_with_elapsed()
         ],
+        # #833: the memory-search model is downloading, or its download failed and it is not on this computer:
+        # {"state": "downloading" | "failed", "size_gb": <float | None>}, else None. Read from the floor start-up's own state, stored nowhere.
+        "embedding_download_notice": _build_embedding_download_notice(),
         # Hana's point 5 on #633: a switch-over that did not complete, persisted in the persona folder (`rebuild_notice.json`) by
         # whichever process found it, so the window shows it until the persona is switched over: {"reason": <one line>,
         # "log_path": <the runtime log holding the error>}, else None. A pure read; the notice is cleared by its writer, never here.
@@ -158,9 +174,16 @@ def _build_rebuild_notice(persona_dir: Path) -> dict[str, str | None] | None:
 
 
 def _model_rejections() -> list[dict]:
-    from brain.bridge.model_tier import configured_job_models
+    from brain.bridge.model_tier import (
+        CLAUDE_TIERS,
+        configured_job_models,
+        jobs_on_default,
+        model_for_tier,
+    )
 
-    return model_error.state(only=set(configured_job_models().values()))
+    # The ids run now are in the list too: a fallback can land on a rejected default that no job is set to (#539).
+    ids = set(configured_job_models().values()) | {model_for_tier(job) for job in CLAUDE_TIERS}
+    return [{**rec, "failing_jobs": jobs_on_default(rec["model"])} for rec in model_error.state(only=ids)]
 
 
 def _model_fallbacks() -> list[dict]:
@@ -261,6 +284,21 @@ def _narrative_memory_replayed(persona_dir: Path) -> bool:
         return _flag_failed("narrative_memory_replayed")
 
 
+def _build_embedding_download_notice() -> dict[str, Any] | None:
+    """#833: `{"state": "downloading" | "failed", "size_gb": float | None}` while the bridge's background thread is fetching the
+    memory-search model (or its last fetch failed and it is not on this computer), else None. A pure read
+    (`floor_startup.embedding_download_notice`). Never raises: a failed read is None, with a throttled warning."""
+    try:
+        from brain.memory import floor_startup
+
+        return floor_startup.embedding_download_notice()
+    except Exception:  # noqa: BLE001
+        warn_throttled(
+            logger, "persona_state:embedding_download_notice", "embedding download notice failed; reporting None", exc_info=True
+        )
+        return None
+
+
 def _felt_time_recovered(persona_dir: Path) -> bool:
     """True iff felt-time state was rebuilt from logs and no tick has run since.
 
@@ -279,6 +317,28 @@ def _felt_time_recovered(persona_dir: Path) -> bool:
         return bool(json.loads(state_file.read_text(encoding="utf-8")).get("replayed", False))
     except Exception:  # noqa: BLE001
         return _flag_failed("felt_time_recovered")
+
+
+def _build_messages_waiting(persona_dir: Path, *, now: datetime) -> list[dict]:
+    """`audit.waiting_messages`, or [] with a throttled warning when it can't be read."""
+    try:
+        from brain.initiate.audit import waiting_messages
+
+        return waiting_messages(persona_dir, now=now)
+    except Exception:  # noqa: BLE001
+        warn_throttled(logger, "persona_state:messages_waiting", "persona_state: messages_waiting read failed")
+        return []
+
+
+def _build_voice_edits_waiting(persona_dir: Path) -> list[dict]:
+    """`voice_edit.waiting_proposals`, or [] with a throttled warning when it can't be read."""
+    try:
+        from brain.initiate.voice_edit import waiting_proposals
+
+        return waiting_proposals(persona_dir)
+    except Exception:  # noqa: BLE001
+        warn_throttled(logger, "persona_state:voice_edits_waiting", "persona_state: voice_edits_waiting read failed")
+        return []
 
 
 def _build_pending_writes(persona_dir: Path) -> list[dict]:
@@ -407,11 +467,12 @@ def _build_feels_high(persona_dir: Path) -> list[str] | None:
 
 
 def _build_body(persona_dir: Path, *, now: datetime) -> dict | None:
-    """Body block projected from the emotion engine's short averages (body_state_from_short). None on failure."""
+    """Body block: the saved energy level plus the rest projected from the emotion engine's short averages
+    (body_state_from_short). None on failure."""
     try:
         from brain.body.state import body_state_from_short
-        from brain.body.words import count_words_in_session
         from brain.emotion import engine
+        from brain.felt_time.state import read_energy_level
         from brain.utils.memory import days_since_human
 
         live_engine = engine.engine_for(persona_dir)
@@ -422,16 +483,11 @@ def _build_body(persona_dir: Path, *, now: datetime) -> dict | None:
         # session_hours from the active conversation buffer's
         # earliest entry — 0 when no session is open.
         session_hours = _active_session_hours(persona_dir, now=now)
-        words = count_words_in_session(
-            persona_dir=persona_dir,
-            session_hours=session_hours,
-            now=now,
-        )
         body = body_state_from_short(
             short,
             feels_high=live_engine.feels_high,
             session_hours=session_hours,
-            words_written=words,
+            energy=read_energy_level(persona_dir),
             days_since_contact=days,
             now=now,
         )
@@ -531,10 +587,27 @@ def _build_interior(persona_dir: Path) -> dict[str, Any]:
     return out
 
 
-def _build_soul_highlight(persona_dir: Path) -> dict | None:
-    """Pick one crystallization to display: highest resonance, then most recent.
+def _soul_moment(c) -> dict:
+    """One crystallization as the app shows it."""
+    return {
+        "id": c.id,
+        "moment": c.moment,
+        "love_type": c.love_type,
+        "resonance": c.resonance,
+        "crystallized_at": (
+            c.crystallized_at.isoformat() if hasattr(c.crystallized_at, "isoformat") else str(c.crystallized_at)
+        ),
+        "why_it_matters": getattr(c, "why_it_matters", None),
+    }
 
-    None when the soul is empty or the read fails.
+
+def _build_soul(persona_dir: Path) -> tuple[dict | None, dict | None]:
+    """(highlight, strongest): the two crystallizations the Soul tab shows (#637).
+
+    The highlight is the newest active crystallization (the stronger one of two crystallized at the same time), so the
+    tab moves as the soul grows and the app's new-crystallization flash, which watches its id, fires. The strongest is
+    the highest-resonance one (the most recent of a tie), or None when it is the highlight itself. Both None when the
+    soul is empty or the read fails.
     """
     try:
         from brain.soul.store import SoulStore
@@ -542,28 +615,13 @@ def _build_soul_highlight(persona_dir: Path) -> dict | None:
         store = SoulStore(persona_dir / "crystallizations.db")
         try:
             actives = store.list_active()
-            if not actives:
-                return None
-            # sort by (resonance desc, crystallized_at desc)
-            actives.sort(
-                key=lambda c: (c.resonance, c.crystallized_at),
-                reverse=True,
-            )
-            top = actives[0]
-            return {
-                "id": top.id,
-                "moment": top.moment,
-                "love_type": top.love_type,
-                "resonance": top.resonance,
-                "crystallized_at": (
-                    top.crystallized_at.isoformat()
-                    if hasattr(top.crystallized_at, "isoformat")
-                    else str(top.crystallized_at)
-                ),
-                "why_it_matters": getattr(top, "why_it_matters", None),
-            }
         finally:
             store.close() if hasattr(store, "close") else None
+        if not actives:
+            return None, None
+        newest = max(actives, key=lambda c: (c.crystallized_at, c.resonance))
+        strongest = max(actives, key=lambda c: (c.resonance, c.crystallized_at))
+        return _soul_moment(newest), (None if strongest.id == newest.id else _soul_moment(strongest))
     except Exception:  # noqa: BLE001
         logger.warning("persona_state: soul highlight read failed", exc_info=True)
-        return None
+        return None, None

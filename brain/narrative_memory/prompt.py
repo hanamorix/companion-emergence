@@ -20,7 +20,8 @@ _ALSO_OPEN_CAP = 2
 def render_current_arc_block(persona_dir: Path) -> str:
     """Returns the arcs block, or 'arcs: none open' on cold start.
 
-    No-cost read of arcs_state.json; never falls through to log replay.
+    Reads arcs_state.json; `load_or_recover` rebuilds in memory from the log when the
+    file is missing, damaged or behind it.
     """
     state = load_or_recover(persona_dir)
     if not state.open:
@@ -35,7 +36,7 @@ def render_current_arc_block(persona_dir: Path) -> str:
     others = sorted_arcs[1:]
 
     lines = ["arcs"]
-    lines.append(f'  current: "{current.title}" — {_describe_arc(current)}')
+    lines.append(f'  current: "{current.title}", {_describe_arc(current)}')
 
     if others:
         shown = others[:_ALSO_OPEN_CAP]
@@ -48,13 +49,7 @@ def render_current_arc_block(persona_dir: Path) -> str:
 
 
 def _describe_arc(arc: Arc) -> str:
-    """e.g. 'opened 4 lived-days ago, 8 memories, last extended 3 lived-hours ago'.
-
-    Wall-clock approximation in v1 — the prompt renderer does NOT have
-    FeltTimeState available, so 'lived-X-ago' is rendered from the
-    wall-clock delta. This matches the pragmatism the ambient block needs:
-    it's a hint, not a precise read-out.
-    """
+    """e.g. 'opened 4 days ago, 8 memories, last extended 3 hours ago'. Clock time, so not called "lived" (#976)."""
     opened_hrs = _hours_ago(arc.opened_at_iso)
     extended_hrs = _hours_ago(arc.last_extended_at_iso)
     return (
@@ -76,5 +71,5 @@ def _hours_ago(iso: str) -> float:
 
 def _render_hours(hours: float) -> str:
     if hours >= 48.0:
-        return f"{hours / 24.0:.0f} lived-days"
-    return f"{hours:.0f} lived-hours"
+        return f"{hours / 24.0:.0f} days"
+    return f"{hours:.0f} hours"

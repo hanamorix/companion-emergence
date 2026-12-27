@@ -177,7 +177,8 @@ def _run_migrate_locked(args: MigrateArgs, reader: OGReader) -> MigrationReport:
     # discarded. The folder is always empty here (`_ensure_clobber_safe` clears an `--output` folder under `--force`, and `<name>.new`
     # is removed and re-created), so the file never exists yet. `add` writes no file when no name is accepted (a source with only
     # core feelings), and refuses core feelings, which the framework holds.
-    # `vocabulary_emotions_migrated` counts the entries written (0 when the file could not be written).
+    # `vocabulary_emotions_migrated` counts the entries written (0 when the file could not be written; the entries that were written
+    # when only some names failed).
     # Accepted edge: when the file could not be written, the extracted descriptions, categories and half-lives are lost; the store's
     # owner-side check keeps each name tidied on its row and later reads add plain entries for them.
     vocab_target = vocabulary_file.vocabulary_path(work_dir)
@@ -193,8 +194,7 @@ def _run_migrate_locked(args: MigrateArgs, reader: OGReader) -> MigrationReport:
         failed = [r.raw for r in results if r.outcome == "cannot_write"]
         if failed:
             vocabulary_skipped_reason = f"migrate_error: the vocabulary file could not be written ({len(failed)} names)"
-        else:
-            vocabulary_emotions_migrated = sum(1 for r in results if r.changed)
+        vocabulary_emotions_migrated = sum(1 for r in results if r.changed)  # what was written, whatever else failed
     except (OSError, json.JSONDecodeError, ValueError) as exc:
         vocabulary_skipped_reason = f"migrate_error: {exc}"
 

@@ -19,7 +19,7 @@ from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from brain.emotion import vocabulary, vocabulary_file
+from brain.emotion import vocab_heal_marker, vocabulary, vocabulary_file
 from brain.health.json_io import JsonFileError, Recovery
 from brain.memory.store import MemoryStore
 from brain.utils import file_ops
@@ -42,6 +42,8 @@ def _rebuild_from_memories(path: Path, recon_data: dict) -> tuple[int, bool]:
         [(entry["name"], {k: v for k, v in entry.items() if k != "name"}) for entry in recon_data["emotions"]],
     )
     written = not any(r.outcome == "cannot_write" for r in results)
+    if written:
+        vocab_heal_marker.clear(path)  # a rebuilt file may lack names her memories use: the next store-carrying load heals (#784 A4 item 2)
     return len(vocabulary.list_all()) - before, written
 
 
@@ -251,7 +253,9 @@ def _load_followed(path: Path, *, store: MemoryStore | None, read_only: bool) ->
     if vocabulary.is_bridge_owner() and not read_only:
         vocabulary_file.clean_owner_file(path, data)
 
-    if store is not None:
+    # The memory heal runs once, behind a marker (#784 A4 item 2): since #803 every memory write checks its names, so only a file
+    # that was rebuilt or repaired can lose names, and every rebuild or repair deletes the marker.
+    if store is not None and not vocab_heal_marker.is_healed(path):
         registered += _heal_referenced_but_unregistered(path, store)
 
     return registered, anomaly
@@ -312,10 +316,13 @@ def _heal_referenced_but_unregistered(path: Path, store: MemoryStore) -> int:
             names.append(name)
 
     if not names:
+        vocab_heal_marker.mark_healed(path, 0)
         return 0
 
     results = vocabulary_file.add(path, [(name, None) for name in names])
     healed = sum(1 for r in results if r.changed)
+    if not any(r.outcome == "cannot_write" for r in results):
+        vocab_heal_marker.mark_healed(path, healed)  # a heal that could not write leaves no marker, so the next load tries again
     if healed:
         logger.warning(
             "emotion_vocabulary.json was missing %d referenced emotion(s) %s: "

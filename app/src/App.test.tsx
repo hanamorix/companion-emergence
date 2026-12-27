@@ -6,7 +6,7 @@
 //   4. no selection, ≥2 personas → picker shown
 
 import { describe, it, expect, vi, afterEach, beforeEach } from "vitest";
-import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import "@testing-library/jest-dom/vitest";
 
 // ── Heavy Tauri / Tauri-window deps ──────────────────────────────────────────
@@ -99,7 +99,14 @@ vi.mock("./components/NellAvatar", () => ({
 }));
 
 vi.mock("./components/ChatPanel", () => ({
-  ChatPanel: () => <div data-testid="chat-panel" />,
+  ChatPanel: ({ uploadMaxBytes, waitingVoiceEdits, waitingMessages }: { uploadMaxBytes?: number | null; waitingVoiceEdits?: unknown; waitingMessages?: unknown }) => (
+    <div
+      data-testid="chat-panel"
+      data-upload-max={String(uploadMaxBytes)}
+      data-voice-edits={JSON.stringify(waitingVoiceEdits)}
+      data-messages={JSON.stringify(waitingMessages)}
+    />
+  ),
 }));
 
 vi.mock("./components/LeftPanel", () => ({
@@ -363,6 +370,64 @@ describe("App tunables notice (#462)", () => {
   });
 });
 
+describe("App upload cap (#560)", () => {
+  const stateWith = (extra: Partial<PersonaState> = {}): PersonaState => ({
+    persona: "nell",
+    emotions: {},
+    body: null,
+    interior: { dream: null, research: null, heartbeat: null, reflex: null },
+    soul_highlight: null,
+    connection: { provider: "claude-cli", model: null, last_heartbeat_at: null },
+    mode: "live",
+    ...extra,
+  });
+
+  beforeEach(() => {
+    readAppConfig.mockReset().mockResolvedValue(baseConfig("nell"));
+    ensureBridgeRunning.mockReset().mockResolvedValue(undefined);
+    ensureBridgeCurrent.mockReset().mockResolvedValue("ok");
+    brainLoginStatus.mockReset().mockResolvedValue({ authorized: true });
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+  });
+
+  afterEach(() => {
+    cleanup();
+    vi.useRealTimers();
+  });
+
+  it("gives the chat panel the cap of the latest poll, and none for a bridge that sends none", async () => {
+    fetchPersonaState.mockReset().mockResolvedValue(stateWith({ upload_max_bytes: 1500 }));
+    render(<App />);
+    const panel = await screen.findByTestId("chat-panel");
+    await waitFor(() => expect(panel).toHaveAttribute("data-upload-max", "1500"));
+
+    // The setting was changed (or the bridge restarted with a new one): the poll that already runs carries it.
+    fetchPersonaState.mockResolvedValue(stateWith({ upload_max_bytes: 900 }));
+    await act(() => vi.advanceTimersByTimeAsync(5000));
+    await waitFor(() => expect(panel).toHaveAttribute("data-upload-max", "900"));
+
+    fetchPersonaState.mockResolvedValue(stateWith());
+    await act(() => vi.advanceTimersByTimeAsync(5000));
+    await waitFor(() => expect(panel).toHaveAttribute("data-upload-max", "undefined"));
+  });
+
+  it("gives the chat panel the voice edits waiting for an answer (#925)", async () => {
+    const edit = { audit_id: "a", body: "why", diff: null, old_text: "old", new_text: "new", cannot_apply: null };
+    fetchPersonaState.mockReset().mockResolvedValue(stateWith({ voice_edits_waiting: [edit] }));
+    render(<App />);
+    const panel = await screen.findByTestId("chat-panel");
+    await waitFor(() => expect(panel).toHaveAttribute("data-voice-edits", JSON.stringify([edit])));
+  });
+
+  it("gives the chat panel her messages waiting for an answer (#936)", async () => {
+    const message = { audit_id: "a", body: "hello", urgency: "quiet" as const, state: "read" as const, timestamp: "2026-12-25T10:00:00+00:00" };
+    fetchPersonaState.mockReset().mockResolvedValue(stateWith({ messages_waiting: [message] }));
+    render(<App />);
+    const panel = await screen.findByTestId("chat-panel");
+    await waitFor(() => expect(panel).toHaveAttribute("data-messages", JSON.stringify([message])));
+  });
+});
+
 describe("App rebuild notice (HRF)", () => {
   // Typed as PersonaState (fetchPersonaState resolves to one), as the tunables describe does, so `tsc` checks the field.
   // A local helper on purpose: the tunables describe above stays untouched.
@@ -480,6 +545,72 @@ describe("App rebuild notice (HRF)", () => {
     const el = await screen.findByTestId("rebuild-notice");
     expect(within(el).queryAllByRole("button")).toHaveLength(0);
   });
+});
+
+describe("App embedding download notice (#833)", () => {
+  const stateWith = (extra: Partial<PersonaState> = {}): PersonaState => ({
+    persona: "nell",
+    emotions: {},
+    body: null,
+    interior: { dream: null, research: null, heartbeat: null, reflex: null },
+    soul_highlight: null,
+    connection: { provider: "claude-cli", model: null, last_heartbeat_at: null },
+    mode: "live",
+    recovering: false,
+    felt_time_recovered: false,
+    ...extra,
+  });
+
+  beforeEach(() => {
+    readAppConfig.mockReset().mockResolvedValue(baseConfig("nell"));
+    writeAppConfig.mockReset().mockResolvedValue(undefined);
+    listPersonas.mockReset();
+    ensureBridgeRunning.mockReset().mockResolvedValue(undefined);
+    ensureBridgeCurrent.mockReset().mockResolvedValue("ok");
+    setAlwaysOnTop.mockReset().mockResolvedValue(undefined);
+    brainLoginStatus.mockReset().mockResolvedValue({ authorized: true });
+  });
+
+  afterEach(cleanup);
+
+  it("shows the downloading text in the notice box, with no button", async () => {
+    fetchPersonaState
+      .mockReset()
+      .mockResolvedValue(stateWith({ embedding_download_notice: { state: "downloading", size_gb: 2.24 } }));
+    render(<App />);
+
+    const el = await screen.findByTestId("embedding-download-notice");
+    expect(el).toHaveAttribute("role", "status");
+    expect(el.textContent).toBe(
+      "Downloading the memory search model (2.2 GB). Memory search uses keywords until it finishes.",
+    );
+    expect(within(el).queryAllByRole("button")).toHaveLength(0);
+  });
+
+  it("shows the failed text", async () => {
+    fetchPersonaState
+      .mockReset()
+      .mockResolvedValue(stateWith({ embedding_download_notice: { state: "failed", size_gb: null } }));
+    render(<App />);
+
+    const el = await screen.findByTestId("embedding-download-notice");
+    expect(el.textContent).toBe(
+      "The memory search model could not be downloaded. Memory search uses keywords only, and the download will be tried again.",
+    );
+  });
+
+  it.each<[PersonaState["embedding_download_notice"]]>([[null], [undefined]])(
+    "shows no notice when the field is %s",
+    async (notice) => {
+      fetchPersonaState
+        .mockReset()
+        .mockResolvedValue(stateWith(notice === undefined ? {} : { embedding_download_notice: notice }));
+      render(<App />);
+
+      await screen.findByTestId("chat-panel");
+      expect(screen.queryByTestId("embedding-download-notice")).toBeNull();
+    },
+  );
 });
 
 describe("App presence column (glass redesign)", () => {

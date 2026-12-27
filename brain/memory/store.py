@@ -20,20 +20,29 @@ import re
 import sqlite3
 import sys
 import uuid
-from collections.abc import Callable, Collection, Iterator, Sequence
+from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any, NamedTuple, Protocol
+from typing import TYPE_CHECKING, Any, NamedTuple, Protocol
 
 import numpy as np
 
 from brain import dev_constants, tunables
 from brain.memory import cost_series
 from brain.memory.floor_calibration import RETENTION_WINDOW_DAYS_DEFAULT
-from brain.utils.sqlite_open import OpenProfile, close_on_error, open_store_connection
+from brain.utils.log_throttle import warn_throttled
+from brain.utils.sqlite_open import (
+    OpenProfile,
+    PrivateTextConnection,
+    close_on_error,
+    open_store_connection,
+)
 from brain.utils.time import lenient_utc
+
+if TYPE_CHECKING:
+    from brain.emotion.vocabulary_access import FeelingsCheck
 
 logger = logging.getLogger(__name__)
 
@@ -1069,6 +1078,9 @@ def _page_rows(remaining: float, per_row: float) -> int:
 
 _WIDE_SELECT = "SELECT m.*, "
 
+# An id list as one bound JSON array: any number of ids costs one SQL variable (SQLite caps how many a statement may bind).
+_IDS_FROM_JSON = "(SELECT value FROM json_each(?))"
+
 
 def _ordering_sql(sql: str) -> str:
     """The narrow ordering statement of a wide `search_fts_scored` statement: the
@@ -1267,7 +1279,7 @@ class MemoryStore:
         connect and as a pragma, and nothing else (no integrity check, no schema, no WAL
         change). The connection is closed if the pragma raises."""
         timeout_s = dev_constants.MEMORIES_DB_BUSY_TIMEOUT_S
-        conn = sqlite3.connect(str(db_path), timeout=timeout_s)
+        conn = sqlite3.connect(str(db_path), timeout=timeout_s, factory=PrivateTextConnection)
         with close_on_error(conn):
             conn.execute(f"PRAGMA busy_timeout = {int(timeout_s * 1000)}")
         return conn
@@ -1327,17 +1339,37 @@ class MemoryStore:
                 self._conn.rollback()
             raise
 
-    def checked_emotions(self, emotions: dict[str, Any]) -> dict[str, Any]:
-        """The map of feelings checked against her vocabulary (see `checked`): the names to store, under her spellings, with their values."""
+    def checked_emotions(self, emotions: dict[str, Any], *, half_lives: Mapping[str, float | None] | None = None) -> dict[str, Any]:
+        """The map of feelings checked against her vocabulary (see `checked`): the names to store, under her spellings, with their values.
+
+        `half_lives` maps a raw name to the half-life a NEW name is added with (#784 A4 item 1); see `checked_emotions_report`."""
         if not emotions:
             return emotions
+        return self.checked_emotions_report(emotions, half_lives=half_lives).kept
+
+    def checked_emotions_report(
+        self, emotions: Mapping[str, Any], *, half_lives: Mapping[str, float | None] | None = None
+    ) -> FeelingsCheck:
+        """`checked_emotions` with the names it dropped (`vocabulary_access.check_feelings_report`). A half-life given for a name she
+        already has is ignored (her entry's stands); one that is not a finite number above 0 or null refuses the name."""
         from brain.emotion import vocabulary_access
 
         try:
             persona_dir: Path | None = self.persona_dir
         except ValueError:
             persona_dir = None
-        return vocabulary_access.check_feelings(persona_dir, emotions)
+        fields = None
+        if half_lives:
+            # A half-life finds its feeling by tidied name, so "brand-new ache" applies to "Brand New Ache".
+            from brain.emotion.vocabulary import canonical_name
+
+            by_tidied = {canonical_name(k): v for k, v in half_lives.items() if isinstance(k, str)}
+            fields = {
+                raw: {"decay_half_life_days": by_tidied[canonical_name(raw)]}
+                for raw in emotions
+                if isinstance(raw, str) and canonical_name(raw) in by_tidied
+            }
+        return vocabulary_access.check_feelings_report(persona_dir, emotions, fields)
 
     def checked(self, memory: Memory) -> Memory:
         """The memory with its feelings checked against her vocabulary (spec section 6): the one place a write runs the check.
@@ -1516,6 +1548,9 @@ class MemoryStore:
         build_embedding_matrix(self.db_path)`) so it is immediately
         recall-visible in this process without waiting for a lazy rebuild.
 
+        In the bridge it never waits for the model's download: while the model
+        is not built it raises `EmbeddingNotReadyError` at once (#833).
+
         Raises on any failure computing/persisting the embedding itself
         (provider/model error, sqlite error) — deliberately NOT fail-soft
         there. The caller decides how to handle a failed embed; e.g.
@@ -1543,7 +1578,7 @@ class MemoryStore:
         """
         from brain.memory import embeddings as embeddings_mod
 
-        provider = embeddings_mod.build_embedding_provider()
+        provider = embeddings_mod.get_ready_embedding_provider()
         vec = provider.embed(content).astype("float32")
         self.write_embedding(memory_id, vec, provider.model_id())
 
@@ -1604,9 +1639,15 @@ class MemoryStore:
         an error clearing/evicting is logged, never raised — a content
         mutation must not fail because embedding bookkeeping failed.
         """
+        from brain.memory import embeddings as embeddings_mod
+
         try:
             self.embed_row(memory_id, content)
             return
+        except embeddings_mod.EmbeddingNotReadyError:
+            # The bridge's background thread is still building the model (#833): clear the stale vector below, the
+            # idle backfill embeds the new text once the model is built.
+            logger.debug("MemoryStore._reembed_or_clear: embedding model not built yet for id=%s", memory_id)
         except Exception:  # noqa: BLE001 — degrade to clear, never raise
             logger.warning(
                 "MemoryStore._reembed_or_clear: embed failed for id=%s — "
@@ -3615,10 +3656,10 @@ class MemoryStore:
         term absent from the vocabulary gets ``df=0`` (present in the store's
         vocabulary is exactly what "absent" means here; the caller treats
         ``df=0`` as both lowest-recall-value and, in ``_build_recall_block``,
-        "not recognised"). Fail-soft: returns ``{}`` when the store is empty
-        (``N == 0``, so any IDF would be undefined) or on any sqlite error —
-        callers fall back to non-IDF, non-``in_store`` salience. Read-only:
-        no write, no recall_count bump.
+        "not recognised"). An empty store gives ``(0, 0.0)`` for every term.
+        Fail-soft: returns ``{}`` on any sqlite error — callers fall back to
+        non-IDF, non-``in_store`` salience and must not call a term absent
+        (#428). Read-only: no write, no recall_count bump.
         """
         if not terms:
             return {}
@@ -3626,7 +3667,7 @@ class MemoryStore:
         try:
             n = int(self._conn.execute("SELECT count(*) FROM memories").fetchone()[0])
             if n == 0:
-                return {}
+                return dict.fromkeys(lowered, (0, 0.0))
             placeholders = ",".join("?" * len(lowered))
             rows = self._conn.execute(
                 f"SELECT term, doc FROM memories_vocab WHERE term IN ({placeholders})",
@@ -3634,6 +3675,7 @@ class MemoryStore:
             ).fetchall()
             df_by_term = {row["term"]: int(row["doc"]) for row in rows}
         except sqlite3.Error:
+            warn_throttled(logger, "term_stats", "recall: could not look up the words of a message", exc_message=False)
             return {}
         stats: dict[str, tuple[int, float]] = {}
         for term in lowered:
@@ -3650,6 +3692,7 @@ class MemoryStore:
         *,
         bump: bool | float = True,
         memory_types: Collection[str] | None = None,
+        only_ids: Collection[str] | None = None,
     ) -> list[Memory]:
         """Case-insensitive substring search on content.
 
@@ -3672,6 +3715,9 @@ class MemoryStore:
 
         memory_types: when given, only rows of these memory types match; the filter is part of the SQL, so it applies
         before ``limit``. None (default) is every type; an empty collection matches nothing.
+
+        only_ids: when given, only rows with these ids match, applied before ``limit`` the same way (#343). None (default) is
+        every row; an empty collection matches nothing.
         """
         if query == "":
             raise ValueError("empty query passed to search_text; use list_active() instead")
@@ -3688,6 +3734,9 @@ class MemoryStore:
             types = sorted(memory_types)
             sql += f" AND memory_type IN ({','.join('?' * len(types))})"
             params.extend(types)
+        if only_ids is not None:
+            sql += f" AND id IN {_IDS_FROM_JSON}"
+            params.append(json.dumps(list(only_ids)))
         sql += " ORDER BY created_at DESC"
         if limit is not None:
             sql += " LIMIT ?"
@@ -3717,6 +3766,7 @@ class MemoryStore:
         family_types: Collection[str] = (),
         keep: Callable[[str], bool] | None = None,
         keep_budget: KeepBudget | None = None,
+        only_ids: Collection[str] | None = None,
     ) -> list[tuple[Memory, float]]:
         """FTS5/BM25 text-match search, best-match first.
 
@@ -3754,6 +3804,10 @@ class MemoryStore:
         ``keep_budget`` (name-recall fix S145, S155, S160, S170): a time budget for
         that continuation only (the first page and today's no-budget path are
         unchanged); see ``_fts_rows_kept``.
+
+        ``only_ids`` (#343): only rows with these ids match. It is part of the SQL, so it applies before ``limit``: a
+        listed row is found however many better matches are not listed. None (default): every row; an empty
+        collection matches nothing.
         """
         match = _to_fts_match(query)
         if not match:
@@ -3768,6 +3822,9 @@ class MemoryStore:
             sql += " AND m.active = 1"
         if not include_fading:
             sql += " AND m.state != 'fading'"
+        if only_ids is not None:
+            sql += f" AND m.id IN {_IDS_FROM_JSON}"
+            params.append(json.dumps(list(only_ids)))
         if family_types:
             family = sorted(family_types)
             sql += f" ORDER BY (m.memory_type IN ({','.join('?' * len(family))})) ASC, _bm25 ASC"
@@ -3919,6 +3976,24 @@ class MemoryStore:
         ).fetchall()
         return {row[0]: row[1] for row in rows}
 
+    def active_emotion_names(self) -> dict[str, list[str]]:
+        """`{id: [stored emotion name, ...]}` for every `active = 1` memory (fading ones included) that has stored emotions.
+
+        The search tool's emotion filter reads it (#343). Two columns, no values, no bump. Names come back as they are stored,
+        like `stored_emotion_names`; a row whose `emotions_json` is not a JSON object is skipped, not an error.
+        """
+        found: dict[str, list[str]] = {}
+        for memory_id, stored in self._conn.execute(
+            "SELECT id, emotions_json FROM memories WHERE active = 1 AND emotions_json != '{}'"
+        ):
+            try:
+                emotions = json.loads(stored)
+            except ValueError:
+                continue
+            if isinstance(emotions, dict) and emotions:
+                found[memory_id] = list(emotions)
+        return found
+
     def get_active_by_ids(self, ids: Sequence[str]) -> dict[str, Memory]:
         """`{id: Memory}` for those of `ids` that are still `active = 1` and in
         `state = 'active'` (a row that faded or was deactivated since the
@@ -3943,6 +4018,26 @@ class MemoryStore:
             sql += " LIMIT ?"
             params.append(limit)
         rows = self._conn.execute(sql, params).fetchall()
+        return [_row_to_memory(row) for row in rows]
+
+    def list_active_with_strong_feelings(self, min_value: float, min_count: int = 2) -> list[Memory]:
+        """Active memories holding at least `min_count` numeric stored feelings at or above `min_value`, oldest first (`created_at`, then
+        `id`, so tied times come back in one order on every platform).
+
+        The vocabulary crystallizer's read (#784 A4 item 4): the filter runs in SQL through `json_each`, so the rows that cannot form a
+        blend are never loaded. Only top-level numbers count; a row whose `emotions_json` is not a JSON object is skipped, not an error.
+        Needs SQLite 3.38 or later (`json_each` in the core); an older SQLite raises `sqlite3.OperationalError`, which the caller handles.
+        """
+        # The nested CASE keeps a damaged row away from json_type and json_each (both raise on malformed JSON): SQLite evaluates a
+        # CASE lazily, but promises no order for the terms of a WHERE.
+        sql = (
+            "SELECT * FROM memories m WHERE m.active = 1 "
+            "AND (SELECT COUNT(*) FROM json_each(CASE WHEN json_valid(m.emotions_json) THEN "
+            "CASE WHEN json_type(m.emotions_json) = 'object' THEN m.emotions_json ELSE '{}' END ELSE '{}' END) e "
+            "WHERE e.type IN ('integer', 'real') AND e.value >= ?) >= ? "
+            "ORDER BY m.created_at, m.id"
+        )
+        rows = self._conn.execute(sql, (min_value, min_count)).fetchall()
         return [_row_to_memory(row) for row in rows]
 
     @staticmethod
@@ -4095,6 +4190,16 @@ class MemoryStore:
         for row in cursor:
             meta = _safe_load_metadata(row["metadata_json"])
             if meta.get("grief_referent_id") == referent_id:
+                return True
+        return False
+
+    def arc_close_grief_exists(self, arc_id: str) -> bool:
+        """True if the close of this arc was already grieved, so a close that is tried again does not grieve twice (#953).
+
+        Read as bytes: one grief memory with a damaged text must not fail the look, and with it every close (#992)."""
+        for (raw,) in self._conn.execute("SELECT CAST(metadata_json AS BLOB) FROM memories WHERE memory_type = 'grief_event'"):
+            meta = _safe_load_metadata(raw.decode("utf-8", "replace") if raw is not None else None)
+            if meta.get("grief_subtype") == "arc_close" and meta.get("grief_referent_id") == arc_id:
                 return True
         return False
 

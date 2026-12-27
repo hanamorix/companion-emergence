@@ -25,7 +25,8 @@ the counts are biased for roughly the first 30 days; the "after day 30" counts r
 Two runs: every day active, and a fixed set of days off (rows created on an off day are dropped and no tick runs that day).
 The days off are drawn with a fixed seed.
 
-It prints, per run: a host line; tables of firing counts per reader row (each floor); the shift part alone and the range
+It prints a host line and the local time zone (days close on local time, so the counts depend on it; compare runs only
+under the same zone). It prints, per run: tables of firing counts per reader row (each floor); the shift part alone and the range
 part alone per floor; the near-zero firings (rows that fire at floor 0 and stop firing once feelings with a short average
 under 0.1 are not high); for each floor-0 firing its survival floor (the highest floor at which it would still fire) in
 buckets; how many present feelings ever reach each floor; and the floor sweep summary R(F) with the plateau rule (see "R and
@@ -37,7 +38,8 @@ R and the proposal. R(F) is the number of firings removed by floor F, summed ove
 reflex and temperature rows only (temperature: arousal, desire, belonging, love, climax, touch_hunger; reflex arcs
 loneliness_journal, defiance_burst, creative_pitch, self_check): the rows' floor-0 firings minus their firings at F. The
 proposal is the smallest candidate floor (floor 0 is the baseline, not a candidate) whose next candidate removes nothing
-more (R(next) = R(F)); with no such plateau it is the largest candidate. The proposal is a proposal: the owner decides.
+more (R(next) = R(F)); with no such plateau it is the largest candidate; with a single floor (`--floors 0`) there is no
+candidate and no proposal. The proposal is a proposal: the owner decides.
 
 On a failure it prints one line, `measure_feels_high_thresholds: FAILED at <step>: <detail>`, to stderr and exits 1.
 """
@@ -224,6 +226,23 @@ def _host_line() -> str:
     return f"host: {system}; cpu {_cpu_model()}; arch {arch}; avx2={avx2}; cores {os.cpu_count() or 'unknown'}; ram {ram}"
 
 
+def _zone_line(year: int) -> str:
+    """The local time zone, by the names and UTC offsets it has in January and July of ``year``.
+
+    Days close on local time, so the counts depend on it. Asked of each date (not ``time.tzname`` with a fixed offset), so
+    daylight saving shows on every system, Windows included (where the names are the long ones).
+    """
+    seen: list[str] = []
+    for month in (1, 7):
+        local = datetime(year, month, 15, 12).astimezone()
+        minutes = int(local.utcoffset().total_seconds()) // 60
+        sign = "-" if minutes < 0 else "+"
+        entry = f"{local.tzname()}, UTC{sign}{abs(minutes) // 60:02d}:{abs(minutes) % 60:02d}"
+        if entry not in seen:
+            seen.append(entry)
+    return f"time zone: {'; '.join(seen)} (days close on local time, so the counts depend on it)"
+
+
 def place_off_days(n_days: int) -> list[tuple[int, int]]:
     """Day-index spans (start, length): three spans of 3-10 days, then a one-day and a two-day gap.
 
@@ -256,21 +275,26 @@ def _top(e: dict[str, float]) -> str | None:
 
 
 # The reader rows: each reader condition, asking the predicate. `e` holds the short averages of present names.
-def reader_conditions(arcs: list[tuple[str, dict[str, float]]], many: int) -> dict[str, Callable[[dict[str, float], HighFn], bool]]:
+def reader_conditions(arcs: list[tuple[str, dict[str, float]]]) -> dict[str, Callable[[dict[str, float], HighFn], bool]]:
     def names(*wanted: str) -> Callable[[dict[str, float], HighFn], bool]:
         return lambda e, high: all(n in e and high(n) for n in wanted)
 
+    def research_feeling_half(e: dict[str, float], high: HighFn) -> bool:
+        # The research gate's feeling half is the engine's own function, the one `ResearchEngine.run_tick` calls: no copy
+        # of the rule lives here. Imported at call time, like the other brain imports of this script.
+        from brain.engines.research import feeling_half_passes
+
+        return feeling_half_passes(e, high)
+
     rows: dict[str, Callable[[dict[str, float], HighFn], bool]] = {
-        f"body: more than {many} feelings high": lambda e, high: sum(1 for n in e if high(n)) > many,
         "body: rest_need": names("rest_need"),
-        "body: peace": names("peace"),
         "temperature: arousal": names("arousal"),
         "temperature: desire": names("desire"),
         "temperature: belonging": names("belonging"),
         "temperature: love": names("love"),
         "temperature: climax": names("climax"),
         "temperature: touch_hunger": names("touch_hunger"),
-        "research gate: any feeling high": lambda e, high: any(high(n) for n in e),
+        "research gate: feeling half (opposing curve)": research_feeling_half,
     }
     for name, trig in arcs:
         rows[f"reflex arc {name}"] = names(*trig)
@@ -278,12 +302,6 @@ def reader_conditions(arcs: list[tuple[str, dict[str, float]]], many: int) -> di
     rows["expression arousal override"] = names("arousal", "desire")
     rows["expression intent"] = lambda e, high: (lambda t: t == "creative_hunger" and high(t))(_top(e))
     return rows
-
-
-def strain_of(body_state) -> float:
-    raw_exhaustion = float(body_state.exhaustion) / 9.0
-    raw_energy_lack = 1.0 - float(body_state.energy) / 10.0
-    return max(0.0, min(1.0, max(raw_exhaustion, raw_energy_lack)))
 
 
 @dataclass
@@ -302,23 +320,20 @@ class RunResult:
     survival: dict = field(default_factory=lambda: defaultdict(list))  # row -> survival floors of floor-0 firings after day 30
     peak_short: dict = field(default_factory=dict)  # name -> highest short over the run
     high_means: dict = field(default_factory=dict)
-    strain_means: dict = field(default_factory=dict)
     maker: dict = field(default_factory=dict)
     avg_present: float = 0.0
     quiet_days: int = 0
     invariant_failures: list = field(default_factory=list)
 
 
-def run_one(label, rows, off_dates, dates, arcs, floors, rest_threshold) -> RunResult:
+def run_one(label, rows, off_dates, dates, arcs, floors) -> RunResult:
     from brain import dev_constants
-    from brain.body.state import body_state_from_short
     from brain.emotion import engine_utils as eu
     from brain.emotion import vocabulary
     from brain.maker import charge as maker_charge
     from brain.maker import config as maker_cfg
 
-    many = dev_constants.BODY_ENERGY_HIGH_COUNT
-    reader_rows = reader_conditions(arcs, many)
+    reader_rows = reader_conditions(arcs)
     row_names = list(reader_rows)
 
     rows = [m for m in rows if m.created_at.date() not in off_dates]
@@ -356,18 +371,6 @@ def run_one(label, rows, off_dates, dates, arcs, floors, rest_threshold) -> RunR
     post_gap: list[int] = []
     day_of_tick: list = []
     first_date = dates[0]
-    strain_base = strain_of(
-        body_state_from_short(
-            {},
-            feels_high=lambda _name: False,
-            session_hours=0.0,
-            words_written=0,
-            days_since_contact=0.0,
-            now=datetime.now(UTC),
-        )
-    )
-    strain_vals: dict = defaultdict(list)
-    arms = tuple(("new", f) for f in floors)
     charge_dir = Path(tempfile.mkdtemp(prefix="measure-maker-"))
     maker_state = {"fires": 0, "last_fire": None, "max_charge": 0.0, "intensity_sum": 0.0}
     registered_sizes: list[int] = []
@@ -441,20 +444,6 @@ def run_one(label, rows, off_dates, dates, arcs, floors, rest_threshold) -> RunR
                     if is_after30 and reader_rows[name](new, base.__contains__):
                         result.survival[name].append(_survival(reader_rows[name], new, base))
 
-                for arm in arms:
-                    body = body_state_from_short(
-                        new,
-                        feels_high=highs[arm].__contains__,
-                        session_hours=0.0,
-                        words_written=0,
-                        days_since_contact=0.0,
-                        now=t,
-                    )
-                    strain = strain_of(body)
-                    strain_vals[arm].append(strain)
-                    fire[("body_strain above its empty-state value", arm)].append(int(strain > strain_base + 1e-9))
-                    fire[(f"rest gate (energy <= {rest_threshold})", arm)].append(int(body.energy <= rest_threshold))
-
                 # maker: the real accumulate (soul and dream inputs zero), then the tick's own discharge test; the maker
                 # feeds the peak short average, not a "high" test, so it does not move with the floor
                 intensity = max(new.values(), default=0.0)
@@ -497,7 +486,6 @@ def run_one(label, rows, off_dates, dates, arcs, floors, rest_threshold) -> RunR
     result.day_of_tick = day_of_tick
     result.peak_short = peak_short
     result.high_means = {k: sum(v) / max(1, n_ticks) for k, v in high_counts.items()}
-    result.strain_means = {k: sum(v) / max(1, n_ticks) for k, v in strain_vals.items()}
     result.maker = {**maker_state, "mean_intensity": maker_state["intensity_sum"] / max(1, n_ticks)}
     result.avg_present = sum(registered_sizes) / max(1, n_ticks)
     result.quiet_days = len(quiet_days)
@@ -581,7 +569,7 @@ def report(results: list[RunResult], floors: tuple[float, ...], row_names: list[
         out.append("")
         out.append("| reader row | " + " | ".join(f"floor {f:g}" for f in floors) + " |")
         out.append("|" + "---|" * (len(floors) + 1))
-        for name in row_names:  # the derived rows (body strain, rest gate) have no shift or range arm
+        for name in row_names:
             cells = [
                 f"{_after(r.fire[(name, ('shift', f))], r.after30)} / {_after(r.fire[(name, ('range', f))], r.after30)}"
                 for f in floors
@@ -609,7 +597,6 @@ def report(results: list[RunResult], floors: tuple[float, ...], row_names: list[
                    f"(of {len(r.peak_short)} that were present at some tick): "
                    + "; ".join(f"floor {f:g}: {sum(1 for v in r.peak_short.values() if v >= f)}" for f in floors))
         out.append("")
-        out.append("body_strain mean: " + ", ".join(f"floor {f:g} {r.strain_means[('new', f)]:.3f}" for f in floors))
         m = r.maker
         out.append(
             f"maker discharges: {m['fires']} over {r.n_days} simulated active days; mean peak intensity fed in "
@@ -643,7 +630,9 @@ def report(results: list[RunResult], floors: tuple[float, ...], row_names: list[
         total = base_total - removed[f]
         out.append(f"| {f:g} | {total} | {removed[f]} |")
     out.append("")
-    if plateau:
+    if not candidates:
+        out.append("No conclusion can be drawn from a single floor: give at least one floor above 0 to get a proposal.")
+    elif plateau:
         out.append(f"Proposal by the plateau rule: {proposal:g} (the next candidate removes nothing more).")
     else:
         out.append(f"No plateau through {proposal:g}: firings keep thinning as the floor rises; the plateau rule's fallback is {proposal:g}.")
@@ -669,7 +658,6 @@ def parse_floors(text: str) -> tuple[float, ...]:
 def run(db: str, floors: tuple[float, ...]) -> tuple[list[str], int]:
     started = time.perf_counter()
     source, commit = _step_source(db)
-    from brain import dev_constants
     from brain.emotion import vocabulary
     from brain.memory.store import MemoryStore, _row_to_memory
     from brain.paths import get_home
@@ -693,15 +681,13 @@ def run(db: str, floors: tuple[float, ...]) -> tuple[list[str], int]:
         first, last = rows[0].created_at.date(), rows[-1].created_at.date()
         dates = [first + timedelta(days=i) for i in range((last - first).days + 1)]
         arcs = reflex_arcs()
-        from brain.initiate import review
-
-        rest_threshold = review._REST_ENERGY_THRESHOLD  # noqa: SLF001
 
         spans = place_off_days(len(dates))
         off_dates = {dates[s + k] for s, ln in spans for k in range(ln)}
-        row_names = list(reader_conditions(arcs, dev_constants.BODY_ENERGY_HIGH_COUNT))
+        row_names = list(reader_conditions(arcs))
         lines = ["# Feels-high threshold measurement (the engine's predicate at several floors)", ""]
         lines.append(_host_line())
+        lines.append(_zone_line(last.year))
         lines.append(f"commit: {commit}")
         lines.append(f"database: sha256 {digest}; {len(rows)} active rows, {with_emotions} with emotions; {first} to {last} ({len(dates)} days)")
         lines.append(f"registered emotion names from the first vocabulary load: {registered}; vocabulary size after load {len(vocabulary.list_all())}")
@@ -711,8 +697,8 @@ def run(db: str, floors: tuple[float, ...]) -> tuple[list[str], int]:
                          f"{dates[s]} to {dates[s + ln - 1]} ({ln} day{'s' if ln > 1 else ''}, index {s})" for s, ln in spans))
         lines.append("")
         results = [
-            run_one("every day active", rows, set(), dates, arcs, floors, rest_threshold),
-            run_one("days off (the set above)", rows, off_dates, dates, arcs, floors, rest_threshold),
+            run_one("every day active", rows, set(), dates, arcs, floors),
+            run_one("days off (the set above)", rows, off_dates, dates, arcs, floors),
         ]
         body, summary = report(results, floors, row_names)
         lines += body

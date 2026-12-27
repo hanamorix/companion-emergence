@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import pytest
+
 from brain.migrator.og_vocabulary import extract_persona_vocabulary
 
 
@@ -15,7 +17,8 @@ def test_extract_subtracts_framework_baseline():
     assert result == []
 
 
-def test_extract_canonical_nell_specific():
+@pytest.mark.no_base_failure(reason="a rename of an existing test (#739): the migrator's output did not change")
+def test_extract_canonical_personal_emotion():
     """Memory with anchor_pull → canonical entry with proper description + decay."""
     memories = [{"emotions": {"anchor_pull": 6.0}}]
     result = extract_persona_vocabulary(memories, framework_baseline_names={"love"})

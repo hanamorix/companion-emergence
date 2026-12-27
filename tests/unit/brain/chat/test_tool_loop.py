@@ -48,7 +48,7 @@ def _make_messages() -> list[ChatMessage]:
 
 
 def test_build_tools_list_produces_correct_shape() -> None:
-    tools = build_tools_list()
+    tools = build_tools_list("Nell")
     assert len(tools) > 0
     for t in tools:
         assert t["type"] == "function"
@@ -58,7 +58,7 @@ def test_build_tools_list_produces_correct_shape() -> None:
 
 
 def test_build_tools_list_contains_expected_tools() -> None:
-    tools = build_tools_list()
+    tools = build_tools_list("Nell")
     names = {t["function"]["name"] for t in tools}
     expected = {
         "get_emotional_state",
@@ -79,7 +79,7 @@ def test_run_tool_loop_no_tool_calls_returns_immediately(
     """FakeProvider never produces tool calls → returns on first iteration."""
     messages = _make_messages()
     provider = FakeProvider()
-    tools = build_tools_list()
+    tools = build_tools_list("Nell")
 
     response, invocations = run_tool_loop(
         messages,
@@ -88,6 +88,7 @@ def test_run_tool_loop_no_tool_calls_returns_immediately(
         store=store,
         hebbian=hebbian,
         persona_dir=persona_dir,
+        companion_name=persona_dir.name,
     )
     assert response.content.startswith("FAKE_CHAT")
     assert invocations == []
@@ -107,6 +108,7 @@ def test_run_tool_loop_with_none_tools_returns_immediately(
         store=store,
         hebbian=hebbian,
         persona_dir=persona_dir,
+        companion_name=persona_dir.name,
     )
     assert response.content
     assert invocations == []
@@ -156,7 +158,7 @@ def test_run_tool_loop_dispatches_tool_call_and_continues(
     """Provider returns one tool call, then content. Loop runs twice."""
     messages = _make_messages()
     provider = _ProviderWithOneToolCall()
-    tools = build_tools_list()
+    tools = build_tools_list("Nell")
 
     response, invocations = run_tool_loop(
         messages,
@@ -165,6 +167,7 @@ def test_run_tool_loop_dispatches_tool_call_and_continues(
         store=store,
         hebbian=hebbian,
         persona_dir=persona_dir,
+        companion_name=persona_dir.name,
     )
     assert response.content == "Final answer after tool."
     assert len(invocations) == 1
@@ -211,10 +214,11 @@ def test_run_tool_loop_preserves_invocation_order(
     response, invocations = run_tool_loop(
         messages,
         provider=provider,
-        tools=build_tools_list(),
+        tools=build_tools_list("Nell"),
         store=store,
         hebbian=hebbian,
         persona_dir=persona_dir,
+        companion_name=persona_dir.name,
     )
     assert len(invocations) == 2
     assert invocations[0]["name"] == "get_emotional_state"
@@ -257,10 +261,11 @@ def test_run_tool_loop_tool_dispatch_error_sets_error_field(
     response, invocations = run_tool_loop(
         messages,
         provider=provider,
-        tools=build_tools_list(),
+        tools=build_tools_list("Nell"),
         store=store,
         hebbian=hebbian,
         persona_dir=persona_dir,
+        companion_name=persona_dir.name,
     )
     assert "error" in invocations[0]
     assert response.content == "Recovered."
@@ -303,10 +308,11 @@ def test_run_tool_loop_max_iterations_forces_no_tools_final_pass(
     response, invocations = run_tool_loop(
         messages,
         provider=provider,
-        tools=build_tools_list(),
+        tools=build_tools_list("Nell"),
         store=store,
         hebbian=hebbian,
         persona_dir=persona_dir,
+        companion_name=persona_dir.name,
         max_iterations=2,
     )
     # Final forced call happened
@@ -353,10 +359,11 @@ def test_run_tool_loop_surfaces_dispatched_invocations(
     response, invocations = run_tool_loop(
         messages,
         provider=provider,
-        tools=build_tools_list(),
+        tools=build_tools_list("Nell"),
         store=store,
         hebbian=hebbian,
         persona_dir=persona_dir,
+        companion_name=persona_dir.name,
     )
     assert response.content == "reply text"
     assert len(invocations) == 2
@@ -395,10 +402,11 @@ def test_run_tool_loop_threads_session_id_into_provider_options_without_chat_opt
     run_tool_loop(
         _make_messages(),
         provider=provider,
-        tools=build_tools_list(),
+        tools=build_tools_list("Nell"),
         store=store,
         hebbian=hebbian,
         persona_dir=persona_dir,
+        companion_name=persona_dir.name,
         chat_options=None,
         session_id="sess-real-42",
     )
@@ -431,10 +439,11 @@ def test_run_tool_loop_with_no_session_id_leaves_options_unset(
     run_tool_loop(
         _make_messages(),
         provider=provider,
-        tools=build_tools_list(),
+        tools=build_tools_list("Nell"),
         store=store,
         hebbian=hebbian,
         persona_dir=persona_dir,
+        companion_name=persona_dir.name,
         chat_options=None,
         session_id=None,
     )

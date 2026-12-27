@@ -132,7 +132,6 @@ MODEL_LITERAL_ALLOW: tuple[tuple[str, str, str], ...] = (
     # the job table is the DEFINITION of the code defaults, not a copy of them
     ("bridge/model_tier.py", "claude-sonnet-5", "register_default"),
     ("bridge/model_tier.py", "haiku", "register_default"),
-    ("bridge/model_tier.py", "claude-haiku-4-5", "register_default"),
     ("bridge/model_tier.py", "claude-opus-5", "opus_choice"),
     # the model grammar's three alias words
     ("bridge/model_tier.py", "sonnet", "known_models"),
@@ -151,7 +150,6 @@ MODEL_LITERAL_ALLOW: tuple[tuple[str, str, str], ...] = (
     ("initiate/adaptive.py", "sonnet", "literal_subscript"),
     ("initiate/d_call_schema.py", "haiku", "literal_subscript"),
     ("initiate/d_call_schema.py", "sonnet", "literal_subscript"),
-    ("initiate/audit.py", "haiku", "dget_default"),
     ("initiate/reflection.py", "haiku", "label_keyword"),
     ("initiate/reflection.py", "sonnet", "label_keyword"),
     ("initiate/reflection.py", "haiku", "label_param_default"),

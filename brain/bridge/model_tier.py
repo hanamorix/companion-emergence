@@ -120,10 +120,8 @@ _CLAUDE_JOBS: dict[str, tuple[str, str]] = {
         "model.self_model_articulate", "haiku",
         description="The model that puts the kindled's measured self-model into plain sentences.",
     )),
-    # The detector stays on Haiku 4.5, not the `haiku` alias (the alias moves to newer Haiku generations). The dateless id
-    # follows the newest 4.5 snapshot.
     TIER_ATTUNEMENT_DETECTOR: ("model.attunement_detector", tunables.register(
-        "model.attunement_detector", "claude-haiku-4-5",
+        "model.attunement_detector", "haiku",
         description="The model that reads recent turns to notice your current state and recurring patterns.",
     )),
 }
@@ -375,14 +373,14 @@ def unusable_setting_text(tier: str) -> str | None:
     return unsupported_display(raw)
 
 
+def jobs_on_default(model: str) -> list[str]:
+    """The jobs that ship with ``model`` and run it now. When Claude rejects ``model``, these have nothing to run (#539)."""
+    return [tier for tier in CLAUDE_TIERS if shipped_default(tier) == model and model_for_tier(tier) == model]
+
+
 def shipped_default(tier: str) -> str:
     """The job's shipped default id (the registered default, whatever the settings file holds)."""
     return _CLAUDE_JOBS[tier][1]
-
-
-def is_shipped_default(model: str) -> bool:
-    """True when ``model`` is the shipped default of at least one Claude job."""
-    return any(default == model for _key, default in _CLAUDE_JOBS.values())
 
 
 # ---------------------------------------------------------------------------
@@ -516,7 +514,13 @@ def build_tier_provider(persona_dir: Path, tier: str) -> Any:
     """
     from brain.bridge.provider import get_provider
 
-    return get_provider(_provider_kind(persona_dir), tier=tier)
+    provider = get_provider(_provider_kind(persona_dir), tier=tier)
+    try:
+        # #799: the background-call counter records this persona for the provider's calls (a passed persona_dir wins).
+        provider._usage_persona_dir = persona_dir
+    except AttributeError:  # a slotted or frozen provider (a test double) is left as it is
+        pass
+    return provider
 
 
 def model_label_for_provider(provider: Any, tier: str) -> str:

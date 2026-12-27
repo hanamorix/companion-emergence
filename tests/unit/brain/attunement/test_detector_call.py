@@ -154,6 +154,24 @@ def test_call_haiku_failure_writes_error_row(tmp_path, monkeypatch):
     assert "traceback" in row
 
 
+def test_detector_call_uses_the_providers_default_timeout(monkeypatch):
+    """The detector sets no limit of its own: the live call and the backfill both reach the CLI through
+    _call_haiku, whose provider keeps ClaudeCliProvider's default timeout."""
+    import brain.attunement.detector as det
+    from brain.bridge import provider as provider_mod
+    from brain.bridge.provider import ClaudeCliProvider
+
+    seen: list[int] = []
+
+    def _record(self, *a, **k):
+        seen.append(self._timeout)
+        return ""
+
+    monkeypatch.setattr(ClaudeCliProvider, "generate", _record)
+    det._call_haiku("sys", "usr")
+    assert seen == [provider_mod._DEFAULT_TIMEOUT_SECONDS]
+
+
 # ── companion_name parameterisation (SITE 1) ─────────────────────────────────
 
 def test_build_user_message_uses_companion_name_in_label():

@@ -24,6 +24,7 @@ features = []
 [dependencies]
 tauri = { version = "2", features = ["macos-private-api"] }
 tauri-plugin-notification = "2"
+tauri-plugin-opener = "2"
 tauri-plugin-updater = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -37,4 +38,5 @@ base64 = "0.22"
 nell_shortcut = { path = "nell-shortcut" }
 
 [dev-dependencies]
+glob = "0.3"
 tempfile = "3"

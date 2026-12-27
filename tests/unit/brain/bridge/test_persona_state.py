@@ -12,7 +12,7 @@ from brain.bridge.persona_state import build_persona_state
 def test_build_persona_state_fresh_persona_returns_safe_shape(tmp_path: Path) -> None:
     """Fresh persona dir (no DBs, no daemon_state) → 200-safe shape, never
     raises. Empty subsystems contribute empty/null values; body returns its
-    default (energy=8, days_since_contact=999) which is the correct
+    default (energy=6.5, days_since_contact=999) which is the correct
     fail-soft signal for 'no contact yet.'"""
     persona_dir = tmp_path / "fresh"
     persona_dir.mkdir()
@@ -21,7 +21,7 @@ def test_build_persona_state_fresh_persona_returns_safe_shape(tmp_path: Path) ->
     assert state["emotions"] == {}
     # body is computed even on empty stores — defaults shape it correctly
     assert state["body"] is not None
-    assert state["body"]["energy"] == 8  # baseline
+    assert state["body"]["energy"] == 6.5  # baseline (no saved level: the accessor's default)
     assert state["body"]["days_since_contact"] == 999.0  # "never contacted"
     assert state["interior"] == {
         "dream": None,
@@ -30,6 +30,7 @@ def test_build_persona_state_fresh_persona_returns_safe_shape(tmp_path: Path) ->
         "reflex": None,
     }
     assert state["soul_highlight"] is None
+    assert state["soul_strongest"] is None
     assert state["mode"] == "live"
 
 
@@ -76,13 +77,13 @@ def test_build_persona_state_body_block_when_memories_exist(tmp_path: Path) -> N
     for required in (
         "energy",
         "temperature",
-        "exhaustion",
         "session_hours",
         "days_since_contact",
         "body_emotions",
     ):
         assert required in body
-    assert isinstance(body["energy"], int)
+    assert "exhaustion" not in body
+    assert isinstance(body["energy"], float)
     assert isinstance(body["body_emotions"], dict)
 
 
@@ -163,41 +164,78 @@ def test_build_persona_state_interior_corrupt_daemon_state_fails_soft(tmp_path: 
     }
 
 
-def test_build_persona_state_soul_highlight_picks_highest_resonance(tmp_path: Path) -> None:
-    """Highlight = highest-resonance crystallization, ties broken by recency."""
+def _crystallize(persona_dir: Path, *moments: tuple[str, int, datetime]) -> None:
+    """Store one active crystallization per (moment, resonance, crystallized_at)."""
     import uuid
 
     from brain.soul.crystallization import Crystallization
     from brain.soul.store import SoulStore
 
+    store = SoulStore(persona_dir / "crystallizations.db")
+    try:
+        for moment, resonance, when in moments:
+            store.create(
+                Crystallization(
+                    id=str(uuid.uuid4()),
+                    moment=moment,
+                    love_type="belonging",
+                    why_it_matters="x",
+                    who_or_what="hana",
+                    resonance=resonance,
+                    crystallized_at=when,
+                )
+            )
+    finally:
+        store.close()
+
+
+def test_637_the_soul_highlight_is_the_newest_crystallization_and_the_strongest_is_shown_beside_it(tmp_path: Path) -> None:
+    """#637: an old resonance-10 moment kept the Soul tab on itself for good. The highlight is now the newest moment, and
+    the strongest (highest resonance, the most recent of a tie) is returned beside it."""
     persona_dir = tmp_path / "nell"
     persona_dir.mkdir()
-    store = SoulStore(persona_dir / "crystallizations.db")
-    older = datetime(2026, 1, 1, tzinfo=UTC)
-    newer = datetime(2026, 5, 5, tzinfo=UTC)
-    for moment, love_type, resonance, when in [
-        ("low resonance memory", "platonic", 7, older),
-        ("old high resonance", "romantic", 9, older),
-        ("recent high resonance — winner", "belonging", 9, newer),
-    ]:
-        store.create(
-            Crystallization(
-                id=str(uuid.uuid4()),
-                moment=moment,
-                love_type=love_type,
-                why_it_matters="x",
-                who_or_what="hana",
-                resonance=resonance,
-                crystallized_at=when,
-            )
-        )
-    store.close()
+    _crystallize(
+        persona_dir,
+        ("an earlier resonance-10 moment", 10, datetime(2026, 9, 1, tzinfo=UTC)),
+        ("the later resonance-10 moment", 10, datetime(2026, 9, 10, tzinfo=UTC)),
+        ("a newer resonance-7 moment", 7, datetime(2026, 11, 22, tzinfo=UTC)),
+        ("a resonance-8 moment in between", 8, datetime(2026, 10, 15, tzinfo=UTC)),
+    )
 
     state = build_persona_state(persona_dir)
-    highlight = state["soul_highlight"]
-    assert highlight is not None
-    assert highlight["resonance"] == 9
-    assert "winner" in highlight["moment"]
+
+    assert state["soul_highlight"]["moment"] == "a newer resonance-7 moment"
+    assert state["soul_highlight"]["resonance"] == 7
+    assert state["soul_strongest"]["moment"] == "the later resonance-10 moment"
+    assert state["soul_strongest"]["resonance"] == 10
+    assert set(state["soul_strongest"]) == set(state["soul_highlight"])
+
+
+def test_637_no_strongest_moment_when_the_newest_is_also_the_strongest(tmp_path: Path) -> None:
+    persona_dir = tmp_path / "nell"
+    persona_dir.mkdir()
+    _crystallize(
+        persona_dir,
+        ("an older moment", 6, datetime(2026, 9, 1, tzinfo=UTC)),
+        ("the newest moment, also the strongest", 9, datetime(2026, 11, 22, tzinfo=UTC)),
+    )
+
+    state = build_persona_state(persona_dir)
+
+    assert state["soul_highlight"]["moment"] == "the newest moment, also the strongest"
+    assert state["soul_strongest"] is None
+
+
+def test_637_two_moments_crystallized_at_the_same_time_show_the_stronger_one(tmp_path: Path) -> None:
+    persona_dir = tmp_path / "nell"
+    persona_dir.mkdir()
+    when = datetime(2026, 11, 22, tzinfo=UTC)
+    _crystallize(persona_dir, ("the weaker one", 6, when), ("the stronger one", 8, when))
+
+    state = build_persona_state(persona_dir)
+
+    assert state["soul_highlight"]["moment"] == "the stronger one"
+    assert state["soul_strongest"] is None
 
 
 def test_build_persona_state_does_not_raise_on_corrupt_dbs(tmp_path: Path) -> None:
@@ -212,6 +250,7 @@ def test_build_persona_state_does_not_raise_on_corrupt_dbs(tmp_path: Path) -> No
     assert "body" in state
     assert "interior" in state
     assert "soul_highlight" in state
+    assert state["soul_strongest"] is None
     assert state["mode"] == "live"
 
 
@@ -404,7 +443,7 @@ def test_persona_state_clears_felt_time_recovered_after_tick(tmp_path: Path) -> 
     persona_dir.mkdir()
     # Seed a dream log so load_or_recover triggers replay (replayed=True).
     (persona_dir / "dreams.log.jsonl").write_text(
-        '{"ts": "2026-05-17T20:00:00+00:00", "summary": "test"}\n'
+        '{"timestamp": "2026-05-17T20:00:00Z", "dream_id": "m-1"}\n'
     )
     # Construct via FeltTime (which calls load_or_recover internally).
     ft = FeltTime(persona_dir=persona_dir)
@@ -587,11 +626,11 @@ def test_build_body_omits_absent_body_emotions_and_never_shows_nan(tmp_path: Pat
     body = _build_body(tmp_path, now=datetime(2026, 11, 4, 12, 0, tzinfo=UTC))
     assert body is not None
     assert body["body_emotions"] == {"arousal": 6.0}
-    for key in ("energy", "temperature", "exhaustion", "session_hours", "days_since_contact"):
+    for key in ("energy", "temperature", "session_hours", "days_since_contact"):
         assert not math.isnan(body[key])
 
 
-def _body_numbers(tmp_path: Path, stub, readings: dict[str, float], high: set[str]) -> tuple[int, int]:
+def _body_numbers(tmp_path: Path, stub, readings: dict[str, float], high: set[str]) -> tuple[float, int]:
     from brain.bridge.persona_state import _build_body
 
     stub.high = set(high)
@@ -601,14 +640,25 @@ def _body_numbers(tmp_path: Path, stub, readings: dict[str, float], high: set[st
     return body["energy"], body["temperature"]
 
 
-def test_build_body_energy_and_temperature_follow_the_engines_predicate_not_a_level(
+def test_build_body_temperature_follows_the_engines_predicate_not_a_level_and_energy_follows_neither(
     tmp_path: Path, emotion_engine_stub
 ) -> None:
     energy, temperature = _body_numbers(tmp_path, emotion_engine_stub, {}, set())
     top = {"rest_need": 10.0, "desire": 10.0, "love": 10.0, "touch_hunger": 10.0}
     assert _body_numbers(tmp_path, emotion_engine_stub, top, set()) == (energy, temperature)
     low = {"rest_need": 0.5, "desire": 0.5, "love": 0.5, "touch_hunger": 0.5}
-    assert _body_numbers(tmp_path, emotion_engine_stub, low, set(low)) == (energy - 1, temperature + 1)
+    # desire and love warm (+2), touch_hunger cools (-1); rest_need high no longer lowers the energy.
+    assert _body_numbers(tmp_path, emotion_engine_stub, low, set(low)) == (energy, temperature + 1)
+
+
+def test_build_body_energy_is_the_saved_level_to_one_decimal(tmp_path: Path, emotion_engine_stub) -> None:
+    from brain.bridge.persona_state import _build_body
+    from brain.felt_time.state import FeltTimeState, persist
+
+    persist(FeltTimeState(energy_level=6.326923076923077), tmp_path)
+    body = _build_body(tmp_path, now=datetime(2026, 11, 4, 12, 0, tzinfo=UTC))
+    assert body is not None
+    assert body["energy"] == 6.3
 
 
 # ── the feeling names the frontend's expressions read instead of their own levels (HR1 item 4) ───

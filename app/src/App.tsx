@@ -40,6 +40,7 @@ import { PersonaPicker } from "./wizard/PersonaPicker";
 import { errString } from "./lib/errString";
 import { tunablesNoticeMessage } from "./lib/tunablesNotice";
 import { rebuildNoticeMessage } from "./lib/rebuildNotice";
+import { embeddingDownloadNoticeMessage } from "./lib/embeddingDownloadNotice";
 
 const STATE_POLL_MS = 5000;
 
@@ -583,7 +584,8 @@ function Ready({ config, setConfig, persona }: ReadyProps) {
         </div>
         <PresenceIdentity persona={persona} state={state} isSpeaking={isSpeaking} />
       </div>
-      <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+      <div className="chat-column">
+        <div className="chat-column__above">
         {pendingWrites.length > 0 && (
           <div
             className="pending-write-list"
@@ -629,11 +631,21 @@ function Ready({ config, setConfig, persona }: ReadyProps) {
         {state?.rebuild_notice && (
           <NoticeBox testId="rebuild-notice">{rebuildNoticeMessage(state.rebuild_notice, capitalize(persona))}</NoticeBox>
         )}
+        {/* The memory search model downloading (or its download failed), read from the brain's state on each poll: it goes by itself. */}
+        {state?.embedding_download_notice && (
+          <NoticeBox testId="embedding-download-notice">
+            {embeddingDownloadNoticeMessage(state.embedding_download_notice)}
+          </NoticeBox>
+        )}
+        </div>
         <ChatPanel
           persona={persona}
           onSpeakingChange={setIsSpeaking}
           recovering={state?.recovering ?? false}
           feltTimeRecovered={state?.felt_time_recovered ?? false}
+          uploadMaxBytes={state?.upload_max_bytes}
+          waitingVoiceEdits={state?.voice_edits_waiting}
+          waitingMessages={state?.messages_waiting}
           mode={stateError ? "bridge_down" : (state?.mode ?? "live")}
         />
       </div>
@@ -641,7 +653,7 @@ function Ready({ config, setConfig, persona }: ReadyProps) {
   );
 }
 
-/** One small status box above the chat, for a notice the brain keeps for the window (the tunables notice, the rebuild notice).
+/** One small status box above the chat, for a notice the brain keeps for the window (the tunables notice, the rebuild notice, the memory-model download notice).
  *  It has no state and no button: a notice shown here cannot be closed, it goes when the brain stops sending it. */
 function NoticeBox({ testId, children }: { testId: string; children: ReactNode }) {
   return (

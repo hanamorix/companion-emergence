@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+
+import pytest
 
 from brain.narrative_memory.arc import Arc, ArcMember
-from brain.narrative_memory.policy import should_close, should_open
+from brain.narrative_memory.policy import arc_to_extend, should_close
 
 
 @dataclass
@@ -67,11 +69,20 @@ def test_should_close_with_missing_lived_age_falls_back_to_false():
     assert should_close(arc, lived_age_now=None, last_extended_lived_age=412.0) is False
 
 
-def test_should_open_with_fresh_seed():
-    open_arcs: dict[str, Arc] = {"arc_existing": _arc(members_ids=("mem_a", "mem_b"))}
-    assert should_open(("mem_z",), open_arcs=open_arcs) is True
+def _open_arcs() -> dict[str, Arc]:
+    tea, rain = _arc(members_ids=("mem_a", "mem_b")), _arc(members_ids=("mem_c",))
+    return {"tea": replace(tea, id="tea", title="tea"), "rain": replace(rain, id="rain", title="rain")}
 
 
-def test_should_open_with_already_member_seed():
-    open_arcs: dict[str, Arc] = {"arc_existing": _arc(members_ids=("mem_a", "mem_b"))}
-    assert should_open(("mem_a",), open_arcs=open_arcs) is False
+@pytest.mark.parametrize(
+    ("seeds", "title", "arc_id"),
+    [
+        (("mem_z",), "snow", None),
+        (("mem_z", "mem_a"), "snow", "tea"),
+        (("mem_z",), "rain", "rain"),
+        (("mem_a",), "rain", "tea"),  # a shared memory decides before a shared title
+        (("mem_z",), "", None),
+    ],
+)
+def test_which_open_arc_a_moment_extends(seeds: tuple[str, ...], title: str, arc_id: str | None):
+    assert arc_to_extend(seeds, title, open_arcs=_open_arcs()) == arc_id

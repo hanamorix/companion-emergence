@@ -23,7 +23,7 @@ from brain.health.json_io import Recovery, read_json, read_json_result, write_js
 from brain.memory.store import Memory, MemoryStore
 from brain.utils.emotion import format_emotion_summary
 from brain.utils.memory import days_since_human
-from brain.utils.time import iso_utc, parse_iso_utc
+from brain.utils.time import iso_utc, parse_iso_utc, within_cooldown
 
 if TYPE_CHECKING:
     from brain.health.anomaly import BrainAnomaly
@@ -449,12 +449,10 @@ class ReflexEngine:
             if days_since_human < arc.days_since_human_min:
                 skipped.append(ArcSkipped(arc_name=arc.name, reason="days_since_human_too_low"))
                 continue
-            last = log.last_fire_for_arc(arc.name)
-            if last is not None:
-                hours_since = (now - last).total_seconds() / 3600.0
-                if hours_since < arc.cooldown_hours:
-                    skipped.append(ArcSkipped(arc_name=arc.name, reason="cooldown_active"))
-                    continue
+            # Every fire, not only the latest: one written while the clock ran ahead must not hide a real one (#1002).
+            if any(f.arc_name == arc.name and within_cooldown(f.fired_at, now, arc.cooldown_hours) for f in log.fires):
+                skipped.append(ArcSkipped(arc_name=arc.name, reason="cooldown_active"))
+                continue
             eligible.append(arc)
 
         return eligible, skipped

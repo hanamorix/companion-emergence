@@ -2,6 +2,9 @@
 // THE LOAD-BEARING INVARIANT: the main chat UI must render regardless of
 // brain-login auth state. This banner is an offer, never a gate.
 
+import { readFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { describe, it, expect, vi, afterEach, beforeAll, beforeEach } from "vitest";
 import { cleanup, render, screen, waitFor } from "@testing-library/react";
 import "@testing-library/jest-dom/vitest";
@@ -220,6 +223,52 @@ describe("App brain-login banner", () => {
     await waitFor(() =>
       expect(screen.getByRole("button", { name: /authorize/i })).toBeInTheDocument(),
     );
+  });
+
+  // #945: jsdom has no layout, so these pin the rules that were measured in a browser. The chat gives way first and
+  // keeps a usable height; everything above it scrolls together; the column never gets taller than the window.
+  describe("the chat column", () => {
+    let style: HTMLStyleElement;
+    beforeEach(() => {
+      style = document.createElement("style");
+      style.textContent = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "styles.css"), "utf-8");
+      document.head.append(style);
+    });
+    afterEach(() => style.remove());
+
+    const chatPanel = () => screen.getByTestId("chat-messages").closest<HTMLElement>(".chat-panel")!;
+    const textBox = () => getComputedStyle(screen.getByPlaceholderText(/^Write to/));
+
+    it("lets the chat give way to what is shown above it", async () => {
+      brainLoginStatus.mockResolvedValue({ authorized: false });
+      render(<App />);
+      const banner = await screen.findByTestId("brain-login-banner");
+      const panel = chatPanel();
+      const above = getComputedStyle(banner.parentElement!);
+      const chat = getComputedStyle(panel);
+      const column = getComputedStyle(panel.parentElement!);
+
+      expect(banner.parentElement!.nextElementSibling).toBe(panel);
+      expect([column.display, column.flexDirection]).toEqual(["flex", "column"]);
+      expect(column.maxHeight).toBe("calc(100% - 16px)");
+      expect(column.width).toBe(chat.width);
+      expect(Number(chat.flexShrink)).toBeGreaterThan(100 * Number(above.flexShrink));
+      expect(chat.minHeight).toBe("310px");
+      expect([above.display, above.flexDirection]).toEqual(["flex", "column"]);
+      expect([above.flexShrink, above.minHeight, above.overflowY]).toEqual(["1", "0px", "auto"]);
+      expect(getComputedStyle(banner).flexShrink).toBe("0");
+      expect(textBox().maxHeight).toBe("130px");
+    });
+
+    it("takes no room above the chat when there is nothing to show", async () => {
+      brainLoginStatus.mockResolvedValue({ authorized: true });
+      render(<App />);
+      await waitFor(() => expect(brainLoginStatus).toHaveBeenCalled());
+      const above = (await screen.findByTestId("chat-messages")).closest(".chat-panel")!.previousElementSibling!;
+      expect(above.childNodes).toHaveLength(0);
+      expect(getComputedStyle(above).display).toBe("none");
+      expect(textBox().maxHeight).toBe("192px");
+    });
   });
 
   it("does not show the authorize offer when already authorized", async () => {

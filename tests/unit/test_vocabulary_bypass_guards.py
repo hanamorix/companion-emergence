@@ -189,11 +189,6 @@ PINNED_USES: dict[tuple[str, str], tuple[int, str]] = {
         1,
         "the rebuild step's removal of core entries: the shared writer's own function (spec section 9)",
     ),
-    ("emotion/engine.py", "refresh(vocabulary_file.vocabulary_path(self.persona_dir))"): (
-        1,
-        "builds the path for `persona_loader.refresh_if_changed`, which does not exist, so `_refresh_vocabulary` is a no-op that reads nothing "
-        "(BYCATCH medium, step 15: the dead hook can go)",
-    ),
     ("emotion/vocabulary_access.py", "persona_loader.adopt_copy(vocabulary_file.vocabulary_path(persona_dir))"): (
         1,
         "the no-bridge read-only path: the loader adopts the copy of her file",
@@ -237,6 +232,11 @@ PINNED_USES: dict[tuple[str, str], tuple[int, str]] = {
         "json_io (known, behaviour unchanged here; recorded in step17-decisions.md for Planning)",
     ),
     ("recovery/engine.py", "from brain.emotion.vocabulary import VOCABULARY_FILENAME"): (1, _IMPORT),
+    ("self_model/reconcile.py", 'VOCABULARY_FILENAME: f"the file that holds your list of emotion names ({VOCABULARY_FILENAME})",'): (
+        2,
+        "the reconcile tool's text for a lock that stayed busy names the file for her (the name in a sentence only, nothing is opened through it here)",
+    ),
+    ("self_model/reconcile.py", "from brain.emotion.vocabulary import VOCABULARY_FILENAME"): (1, _IMPORT),
 }
 
 

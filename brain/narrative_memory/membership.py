@@ -1,21 +1,16 @@
-"""Hebbian-OR-embedding membership test (spec §4).
+"""Which memories belong to an arc: those with a strong stored connection to one of its members.
 
-Pure functions. Two duck-typed protocol views (`HebbianView`,
-`EmbeddingsView`) keep this module test-friendly without depending on
-the real HebbianMatrix / EmbeddingIndex classes.
+Similar meaning does not count (#952): the embedding model gives any two memories of one persona much the same score, so
+no fixed limit on it tells a related memory from an unrelated one.
 
-`centroid_for` is memoised per pass via a caller-supplied cache dict
-keyed on arc.id, thrown away after the pass.
+The duck-typed `HebbianView` keeps this module testable without the real HebbianMatrix.
 """
 
 from __future__ import annotations
 
 from typing import Protocol
 
-import numpy as np
-
 from brain import dev_constants
-from brain.memory.embeddings import cosine_similarity
 from brain.narrative_memory.arc import Arc
 
 
@@ -23,73 +18,10 @@ class HebbianView(Protocol):
     def weight(self, a: str, b: str) -> float: ...
 
 
-class EmbeddingsView(Protocol):
-    def get(self, memory_id: str) -> np.ndarray | None: ...
-
-
 class _MemoryLike(Protocol):
     id: str
 
 
-def is_candidate(
-    memory: _MemoryLike,
-    arc: Arc,
-    *,
-    hebbian: HebbianView,
-    embeddings: EmbeddingsView,
-    centroid_cache: dict[str, np.ndarray | None],
-) -> tuple[bool, str | None]:
-    """Return (True, via) if memory should join arc; (False, None) otherwise.
-
-    Hebbian path runs first (cheap pairwise lookup). On miss, embedding
-    path computes cosine to arc centroid (cached per pass).
-    """
-    # Hebbian path
-    for member in arc.members:
-        if hebbian.weight(memory.id, member.memory_id) >= dev_constants.MEMBER_HEBBIAN_THRESHOLD:
-            return True, "hebbian"
-
-    # Embedding path
-    centroid = centroid_for(arc, embeddings=embeddings, cache=centroid_cache)
-    if centroid is None:
-        return False, None
-    vec = embeddings.get(memory.id)
-    if vec is None:
-        return False, None
-    if cosine_similarity(vec, centroid) >= dev_constants.MEMBER_EMBEDDING_THRESHOLD:
-        return True, "embedding"
-    return False, None
-
-
-def centroid_for(
-    arc: Arc,
-    *,
-    embeddings: EmbeddingsView,
-    cache: dict[str, np.ndarray | None],
-) -> np.ndarray | None:
-    """Mean of arc-member embedding vectors, cached per arc per pass.
-
-    Members with missing vectors are skipped from the mean. If ALL
-    members are missing, returns None (caller falls back to hebbian-only).
-    Single-member arcs return the seed memory's vector directly.
-    """
-    if arc.id in cache:
-        return cache[arc.id]
-
-    vectors: list[np.ndarray] = []
-    for member in arc.members:
-        vec = embeddings.get(member.memory_id)
-        if vec is not None:
-            vectors.append(vec)
-
-    if not vectors:
-        cache[arc.id] = None
-        return None
-
-    if len(vectors) == 1:
-        cache[arc.id] = vectors[0]
-        return vectors[0]
-
-    centroid = np.mean(np.stack(vectors), axis=0)
-    cache[arc.id] = centroid
-    return centroid
+def is_candidate(memory: _MemoryLike, arc: Arc, *, hebbian: HebbianView) -> bool:
+    """Whether `memory` has a connection of at least `MEMBER_HEBBIAN_THRESHOLD` to a member of `arc`."""
+    return any(hebbian.weight(memory.id, m.memory_id) >= dev_constants.MEMBER_HEBBIAN_THRESHOLD for m in arc.members)

@@ -64,7 +64,7 @@ def _patch_integrity_check_execute(
             return super().execute(sql, *args, **kwargs)
 
     def _connect(*args, **kwargs):
-        kwargs.setdefault("factory", _FlakyIntegrityCheckConnection)
+        kwargs["factory"] = _FlakyIntegrityCheckConnection
         return real_connect(*args, **kwargs)
 
     monkeypatch.setattr(target, _connect)

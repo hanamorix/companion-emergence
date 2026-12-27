@@ -44,7 +44,7 @@ export function BrainUpdateRow({
   mode: PersonaState["mode"];
   checkToken: number;
 }) {
-  const { state, overlay, check, apply, useReleaseBrain } = useBrainUpdate(persona, mode);
+  const { state, overlay, build, check, apply, useReleaseBrain } = useBrainUpdate(persona, mode);
 
   useEffect(() => {
     if (checkToken > 0) void check();
@@ -130,11 +130,12 @@ export function BrainUpdateRow({
       break;
   }
 
-  if (!running && !status) return null;
+  if (!running && !status && !build) return null;
   return (
     <div>
       <div aria-live="polite">{status}</div>
       {running}
+      {build && <div style={{ ...muted, wordBreak: "break-word" }}>Brain build: {build}</div>}
     </div>
   );
 }

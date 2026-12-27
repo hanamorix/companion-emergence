@@ -111,7 +111,8 @@ def read_recent_calibration_rows(
     *,
     limit: int,
 ) -> Iterator[CalibrationRow]:
-    """Yield the most-recent `limit` calibration rows, newest first.
+    """Yield the most-recent `limit` calibration rows, newest first, one per candidate: a message answered after it was
+    closed has a second row, and the later one counts (#999).
 
     Tolerant of missing file (yields nothing) and corrupt rows (skipped).
     """
@@ -121,8 +122,10 @@ def read_recent_calibration_rows(
             rows.append(CalibrationRow.from_dict(rec))
         except KeyError:
             continue
-    rows.reverse()
-    yield from rows[:limit]
+    newest: dict[str, CalibrationRow] = {}
+    for row in reversed(rows):
+        newest.setdefault(row.candidate_id, row)
+    yield from list(newest.values())[:limit]
 
 
 # Text externalized to prompt_strings.toml [initiate.adaptive] (issue #129 stage 1).
@@ -161,6 +164,7 @@ def build_calibration_block(persona_dir: Path, *, user_name: str) -> str:
         n_replied=n_replied,
         n_acknowledged=n_acknowledged,
         n_dismissed=n_dismissed,
+        n_unanswered=sum(1 for r in rows if r.decision == "promote" and r.promoted_to_state == "unanswered"),
         n_pending=n_pending,
         n_stayed_silent=n_stayed_silent,
         n_recurred=n_recurred,
@@ -192,13 +196,23 @@ def _read_all_d_calls(persona_dir: Path) -> list:
     return rows
 
 
+# Failure types of a D call that made no decision: its row's promote rate is 0 only because nothing was decided (#841).
+# A both_low_confidence call did decide (every unsure candidate was forced to filter), so its row counts.
+_NO_DECISION_FAILURES = frozenset({"timeout", "rate_limit", "provider_error", "malformed_json"})
+
+
+def _rows_that_decided(rows: list) -> list:
+    """The D-call rows whose call made a decision: every row except those of the no-decision failure types."""
+    return [r for r in rows if r.failure_type not in _NO_DECISION_FAILURES]
+
+
 def detect_drift(persona_dir: Path) -> DriftAlert | None:
     """Compare recent D promote-rate against historical median.
 
     Returns a DriftAlert when |delta| > 2 * historical_stdev_via_MAD.
     Returns None when history is insufficient or flat.
     """
-    rows = _read_all_d_calls(persona_dir)
+    rows = _rows_that_decided(_read_all_d_calls(persona_dir))
     if len(rows) < 100:
         return None  # bootstrap floor
 

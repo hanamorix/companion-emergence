@@ -13,7 +13,7 @@ const NO_FUSE_TEXT =
 const installNellCliSymlink = vi.fn();
 // #456 (C58 d): the install runs inside the stop flow; here the flow just records itself and runs the install.
 const { platformBox, order } = vi.hoisted(() => ({
-  platformBox: { value: "linux" as "linux" | "macos" },
+  platformBox: { value: "linux" as "linux" | "macos", output: "" },
   order: [] as string[],
 }));
 vi.mock("../hooks/useRestartBridge", () => ({
@@ -75,7 +75,12 @@ vi.mock("./steps/StepRecover", () => ({ StepRecover: () => <div /> }));
 vi.mock("./steps/StepReview", () => ({
   StepReview: (p: { onInstall: () => void }) => <button onClick={p.onInstall}>review-install</button>,
 }));
-vi.mock("./steps/StepInstalling", () => ({ StepInstalling: () => <div>installing</div> }));
+vi.mock("./steps/StepInstalling", () => ({
+  StepInstalling: (p: { result: { output: string } | null }) => {
+    if (p.result) platformBox.output = p.result.output;
+    return <div>installing</div>;
+  },
+}));
 
 import { Wizard } from "./Wizard";
 
@@ -98,6 +103,15 @@ describe("Wizard: the nell-shortcut explanation survives the install step", () =
   afterEach(() => {
     cleanup();
     vi.useRealTimers();
+  });
+
+  // One Linux sentence for every install: in an AppImage the panel has no service button.
+  it("does not promise a service install on Linux that the panel may not offer (#924)", async () => {
+    installNellCliSymlink.mockResolvedValue({ success: true, stdout: "linked", stderr: "", exit_code: 0 });
+    await driveToInstall(vi.fn());
+    expect(platformBox.output).toMatch(/the app starts the brain itself/i);
+    expect(platformBox.output).toMatch(/Connection panel offers a service install where one can work/i);
+    expect(platformBox.output).not.toMatch(/is available from the Connection panel/i);
   });
 
   it("no-FUSE AppImage: the full message stays on the final step and the wizard waits for Continue", async () => {

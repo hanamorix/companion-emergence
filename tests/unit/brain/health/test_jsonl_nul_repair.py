@@ -270,18 +270,26 @@ def test_the_file_mode_is_kept(tmp_path):
     assert stat.S_IMODE((tmp_path / "x.jsonl.pre-618").stat().st_mode) == 0o600
 
 
-def test_many_short_runs_are_repaired_quickly(tmp_path):
+@pytest.mark.no_base_failure(reason="the repair was never slow; replaces a test with a clock limit that a busy runner missed (#995)")
+def test_a_long_file_costs_no_more_than_its_parts(tmp_path):
+    """The same 200,000 runs in one file and in eight. A repair that copies the rest of the file at every run costs about
+    four times as much for the one file."""
     import time
 
-    p = _write(tmp_path, "x.jsonl", b"a\0" * 100_000)  # 200 KB of alternating byte and NUL
+    def cost(files: int, runs: int) -> float:
+        took = []
+        for attempt in range(2):
+            folder = tmp_path / f"{files}-{attempt}"
+            folder.mkdir()
+            paths = [_write(folder, f"x{i}.jsonl", b"a\0" * runs) for i in range(files)]  # alternating byte and NUL
+            start = time.thread_time()  # this test's own work: not the disk, nor other tests on a busy machine
+            report = run_jsonl_nul_repair(folder)
+            took.append(time.thread_time() - start)
+            assert [r.runs for r in report.repaired.values()] == [runs] * files
+            assert all(p.read_bytes() == b"a\n" * runs for p in paths)
+        return min(took)
 
-    start = time.perf_counter()
-    report = run_jsonl_nul_repair(tmp_path)
-    elapsed = time.perf_counter() - start
-
-    assert report.repaired["x.jsonl"].runs == 100_000
-    assert p.read_bytes() == b"a\n" * 100_000
-    assert elapsed < 2.0
+    assert cost(1, 200_000) < 2 * cost(8, 25_000)
 
 
 def test_supervisor_startup_repairs_a_damaged_file(tmp_path):

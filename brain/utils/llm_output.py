@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import json
 import re
+from typing import Any
 
 _JSON_FENCE = re.compile(r"```(?:json)?\s*(\{.*?\})\s*```", re.DOTALL)
 _JSON_LOOSE = re.compile(r"(\{.*\})", re.DOTALL)
@@ -33,6 +34,31 @@ def extract_json_object(raw: str) -> str:
     return loose.group(1)
 
 
+def whole_text(text: str) -> str:
+    """``text`` with "?" for half an emoji (a lone surrogate, which a model's JSON escape can leave): no text file, database
+    or answer to the app can hold one, so it would cost the whole message (#1001)."""
+    return text.encode("utf-8", "replace").decode("utf-8")
+
+
+def _whole_texts(value: Any) -> Any:
+    """Parsed JSON with :func:`whole_text` applied to every text in it, however deep."""
+    if isinstance(value, str):
+        return whole_text(value)
+    if isinstance(value, list):
+        return [_whole_texts(v) for v in value]
+    if isinstance(value, dict):
+        return {whole_text(k): _whole_texts(v) for k, v in value.items()}
+    return value
+
+
+def _loads_whole(text: str) -> Any:
+    """``text`` as JSON, its texts whole. ValueError for anything unusable, an answer nested too deep included."""
+    try:
+        return _whole_texts(json.loads(text))
+    except RecursionError:  # from either step, depending on the platform
+        raise ValueError("the JSON object is nested too deep") from None
+
+
 def loads_json_object_ex(raw: str) -> tuple[dict, bool]:
     """Like :func:`loads_json_object`, plus whether the object was found INSIDE PROSE.
 
@@ -41,7 +67,7 @@ def loads_json_object_ex(raw: str) -> tuple[dict, bool]:
     one), but an unrelated object found in a sentence is not.
     """
     try:
-        data = json.loads(raw.strip())
+        data = _loads_whole(raw.strip())
         in_prose = False
     except ValueError:
         fenced = _JSON_FENCE.search(raw)
@@ -52,7 +78,7 @@ def loads_json_object_ex(raw: str) -> tuple[dict, bool]:
             if loose is None:
                 raise ValueError("no JSON object found in response") from None
             matched, text = loose.group(1), loose.group(1)
-        data = json.loads(text)
+        data = _loads_whole(text)
         in_prose = bool(raw.replace(matched, "", 1).strip())
     if not isinstance(data, dict):
         raise ValueError(f"expected a JSON object, got {type(data).__name__}")

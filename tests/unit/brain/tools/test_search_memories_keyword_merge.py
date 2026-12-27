@@ -434,51 +434,6 @@ def test_the_semantic_hit_stays_in_the_result_when_the_query_holds_a_short_word(
     assert _ids(res2)[0] == sem.id, "the newest result is a semantic one and it is in the results"
 
 
-def test_the_emotion_boost_applies_to_the_whole_merged_list(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    """Round-5 finding 1, emotion half, and the base tail: the boost partitions the
-    merged list, so an emotion-matching KEYWORD hit moves ahead of the semantic
-    result, and an emotion-matching semantic result ahead of the keyword hits."""
-    ctx = _ctx(tmp_path)
-    store = ctx["store"]
-    sem = _mem(store, "deep breathing is easy and calming")
-    joyful_kw = Memory.create_new(
-        content=f"{_LONG} (joyful)", memory_type="event", domain="d", importance=1.0, emotions={"joy": 8.0}
-    )
-    store.create(joyful_kw)
-    kw = [_mem(store, f"{_LONG} (variant {i})") for i in range(3)]
-    _semantic_setup(monkeypatch, store, "quokka is", [(sem, 6.0)])
-    ids = _ids(dispatch("search_memories", {"query": "quokka is", "limit": 5, "emotion": "joy"}, **ctx))
-    assert ids[0] == joyful_kw.id, "the boost lifts the joyful keyword hit over the semantic result"
-    assert ids[1] == sem.id
-    assert set(ids[2:]) == {m.id for m in kw}
-
-
-def test_lexical_emotion_boost_moves_matching_hits_first_and_keeps_the_rest_in_order(
-    tmp_path: Path,
-) -> None:
-    ctx = _ctx(tmp_path)
-    store = ctx["store"]
-    emotions = ["joy", "grief", "calm", "awe"]
-    by_emotion: dict[str, str] = {}
-    for i, emotion in enumerate(emotions):
-        m = Memory.create_new(
-            content=f"{_LONG} (entry {i})", memory_type="event", domain="d", importance=5.0, emotions={emotion: 1.0}
-        )
-        store.create(m)
-        by_emotion[emotion] = m.id
-    base = _ids(dispatch("search_memories", {"query": "quokka", "mode": "lexical", "limit": 8}, **ctx))
-    assert len(base) == 4
-    last = base[-1]  # whichever ranks last without the boost
-    target = next(e for e, mid in by_emotion.items() if mid == last)
-    ids = _ids(
-        dispatch("search_memories", {"query": "quokka", "mode": "lexical", "limit": 8, "emotion": target}, **ctx)
-    )
-    assert ids[0] == last, "the emotion-matching hit moves first"
-    assert ids[1:] == base[:-1], "the rest keep their relevance order"
-
-
 def test_order_age_sorts_the_whole_candidate_pool_not_the_first_few(tmp_path: Path) -> None:
     """`order="age"` widens the lexical fetch to CANDIDATE_POOL (today's rule): the
     newest match wins even when it is the least relevant of 15."""

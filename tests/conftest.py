@@ -30,11 +30,12 @@ pytest_plugins = ["pytester", "tests.shard"]
 
 
 def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:
-    """Refuse a ``no_base_failure`` or ``slow`` mark that gives no reason or sits on a module or class (tests/no_base_failure.py)."""
+    """Refuse a ``no_base_failure``, ``slow``, ``reads_source`` or rebuild mark that gives no reason or sits on a module or class (tests/no_base_failure.py)."""
     from tests.no_base_failure import marker_problems
 
     problems = marker_problems(items) + marker_problems(items, "slow")
     problems += marker_problems(items, "real_rebuild_step") + marker_problems(items, "real_rebuild_child")
+    problems += marker_problems(items, "reads_source")
     if problems:
         raise pytest.UsageError("\n".join(problems))
 
@@ -64,6 +65,21 @@ def pytest_sessionstart(session: pytest.Session) -> None:
 
     source_tree.brain_trees()
     source_tree.brain_sources()
+
+
+def pytest_collection_finish() -> None:
+    """Where the slow-test budget is on, take all that is loaded by now out of the garbage collector's scans (#1003).
+
+    A full collection scans every object of the process, here more than a million from the libraries, the source trees and
+    the test modules, and it lands on whichever test is running: on a busy runner that alone took a test over the budget.
+    """
+    from tests import slow_budget
+
+    if slow_budget.enabled():
+        import gc
+
+        gc.collect()  # garbage that is frozen would stay
+        gc.freeze()
 
 
 _CALL_CPU = pytest.StashKey[float]()
@@ -1110,6 +1126,8 @@ def _floor_bootstrap_background_off_by_default(
     monkeypatch.setattr(floor_startup, "_marker_provider", floor_startup._no_marker)  # noqa: SLF001
     monkeypatch.setattr(floor_startup, "_ram_figure_persona_dir", None)  # noqa: SLF001
     monkeypatch.setattr(floor_startup, "_ram_figure_requested", False)  # noqa: SLF001
+    # raising=False: the new-tests-fail-on-base check runs this conftest against the base product code, which has no such name.
+    monkeypatch.setattr(floor_startup, "_background_build_persona_dir", None, raising=False)  # noqa: SLF001
     floor_startup._inflight.clear()  # noqa: SLF001
     yield
     floor_startup._inflight.clear()  # noqa: SLF001
@@ -1337,6 +1355,7 @@ def held_lock() -> Callable[[Path], AbstractContextManager[None]]:
     releases until the block ends. Only a test about the lock crossing a process boundary needs ``wedged_lock``.
     """
     from brain.utils.file_lock import file_lock
+    from tests.thread_support import HOLD_S
 
     @contextmanager
     def _hold(path: Path) -> Iterator[None]:
@@ -1348,7 +1367,7 @@ def held_lock() -> Callable[[Path], AbstractContextManager[None]]:
             try:
                 with file_lock(path):
                     held.set()
-                    release.wait(60)
+                    release.wait(HOLD_S)
             except BaseException as exc:  # reported by the test thread below, not lost on a daemon thread
                 failure.append(exc)
                 held.set()

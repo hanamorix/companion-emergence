@@ -70,9 +70,7 @@ from brain.emotion import (
     engine_files,
     engine_rebuild,
     nudge_scale_fix,
-    persona_loader,
     vocabulary,
-    vocabulary_file,
 )
 from brain.emotion.engine_files import VocabularyHalfLives
 from brain.emotion.engine_utils import (
@@ -86,9 +84,12 @@ from brain.emotion.engine_utils import (
     feels_high_from,
     fold_event,
     fold_guarded,
+    half_life_of,
     larger_rowid,
     memory_feelings,
     resolve_emotions,
+    rewind_due,
+    rewind_future_day,
     shift_for,
     source_modifier,
 )
@@ -167,19 +168,24 @@ class HookOutcome:
     `queued` is True only when the change reached the queue (the append that makes it reach her emotions). When it is
     False, `failure` says why, and only then: it is `LockTimeoutError` (the engine lock wait ran out), `OSError` (the
     engine's folder or a file refused us, or the queue append returned False) or `Exception` (a bug in the hook). `failure`
-    None with `queued` False is a change dropped whole because none of its names can be held; nothing failed.
+    None with `queued` False is a change dropped whole because none of its names was kept by the name check (a name the gate
+    refuses, or a new name with no bridge to add it); nothing failed.
 
     `failure` is the class that picks the caller's reason row. `error` and `file` are the detail for the caller's log line,
     and only ever accompany a `failure`: `error` is the exception the guard swallowed (its class, text, filename and
     traceback); `file` is the file a queue append that RETURNED False was appending to (the append swallows its own error
     and says only "False"; the cause is in the engine's own log line, which can be throttled). Neither takes part in
     equality, so two outcomes are equal when `queued` and `failure` are.
+
+    `dropped_names` is how many of the change's names the name check discarded (a count, never a name; #426). It takes no part in
+    equality either, and is 0 after a swallowed failure: then the whole change is lost and `failure` says so.
     """
 
     queued: bool
     failure: type[BaseException] | None = None
     error: BaseException | None = field(default=None, compare=False)
     file: Path | None = field(default=None, compare=False)
+    dropped_names: int = field(default=0, compare=False)
 
 
 def _never_raises(hook: Callable[..., Any]) -> Callable[..., Any]:
@@ -192,8 +198,8 @@ def _never_raises(hook: Callable[..., Any]) -> Callable[..., Any]:
     bug in the hook: one error line with the traceback, every time.
 
     The guard returns what the hook returned, and after a swallowed failure a `HookOutcome(False, <the class of the
-    outcome above>, <the exception>)`: `LockTimeoutError`, `OSError` or `Exception`. Only `fold_change` has a caller that reads it
-    (`reconcile_self_read`); the other three hooks and the extractor's call ignore it.
+    outcome above>, <the exception>)`: `LockTimeoutError`, `OSError` or `Exception`. Only `fold_change` has callers that read
+    its outcome: `reconcile_self_read`, and the extractor for `dropped_names`. The other three hooks' callers ignore it.
     """
 
     @functools.wraps(hook)
@@ -248,7 +254,6 @@ class EmotionEngine:
         self._failure_logged_days: dict[str, str | None] = {}  # failure kind -> the local day it was last logged for (once per active day, per kind)
         self._last_queue_key: object = _UNSET  # the queue file's stat key as this instance's last clean drain left it
         self._warned_names: set[str] = set()  # unregistered emotion names `read()` already named, once per name
-        self._refresh_logged: set[str] = set()  # distinct refresh failures `read()` already logged
         self._batch = threading.local()  # `events` is a list while this thread is inside `batch()`, else absent or None
 
     # --- hooks the memory store and the extractor call ------------------------------------------------
@@ -304,17 +309,20 @@ class EmotionEngine:
     def fold_change(self, emotions: Mapping[str, float], at: datetime | None, source: str) -> HookOutcome:
         """Queue a signed chat change and say whether it reached the queue (`HookOutcome`); never raises (`_never_raises`).
 
-        A change with no name her vocabulary can hold is dropped whole: `HookOutcome(False)`, nothing failed. A queue append
+        Names go through `vocabulary_access.names_used`: in the bridge a name she does not have is added as a placeholder entry and
+        folded; with no bridge (a command process) it is dropped. A change left with no name is dropped whole: `HookOutcome(False)`, nothing failed. A queue append
         that returned False is `HookOutcome(False, OSError, file=<the queue file>)` (the append logged why). A failure the
-        guard swallows is its outcome, carrying the exception itself. The kindled-facing tool (`reconcile_self_read`) reads this; the extractor's call ignores it.
+        guard swallows is its outcome, carrying the exception itself. The kindled-facing tool (`reconcile_self_read`) reads this; the
+        extractor reads only `dropped_names`.
         """
-        amounts = resolve_emotions(emotions, signed=True, check=self.persona_dir)
+        dropped: list[str] = []
+        amounts = resolve_emotions(emotions, signed=True, check=self.persona_dir, dropped=dropped)
         if not amounts:  # an empty change folds nothing
-            return HookOutcome(False)
+            return HookOutcome(False, dropped_names=len(dropped))
         queued = self._queue(Event(kind="change", at=at if at is not None else self._now(), emotions=amounts, source=source))
         if queued:
-            return HookOutcome(True)
-        return HookOutcome(False, OSError, file=engine_files.queue_path(self.persona_dir))
+            return HookOutcome(True, dropped_names=len(dropped))
+        return HookOutcome(False, OSError, file=engine_files.queue_path(self.persona_dir), dropped_names=len(dropped))
 
     @_never_raises
     def on_memory_shown(self, memory: Memory, at: datetime | None) -> None:
@@ -604,7 +612,10 @@ class EmotionEngine:
         Planning B31 SW4), the first rebuild at the next start deciding from the database's x10 record. A direct apply passes `events` (its own, with
         `drain=False`) and writes no queue and reads none except the catch-up's one read. `now` is held to the loaded
         `saved_at` for the whole step, so a clock read before a wait for the lock cannot rewind the state, and `saved_at`
-        never moves backwards (a clock set back does not drag it back, by design).
+        never moves backwards (a clock set back does not drag it back, by design), with one exception: a clock set forward
+        and then corrected (#660). The step first runs `rewind_future_day` with a clock read under the lock; when it changes the
+        state, the step runs at that clock (so `saved_at` comes back), the rewind counts as no day close (it prunes nothing),
+        and the state is saved.
         """
         persona = self.persona_dir
         when = lenient_utc(now)
@@ -618,6 +629,7 @@ class EmotionEngine:
         skip_ids: frozenset[str] = frozenset()
         queue_read: engine_files.QueueRead | None = None
         caught_up = False
+        rewound = False
         pre_day = state.active_day if state is not None else None  # the active day as it stood BEFORE this step's own closes
         if state is None:
             if self._switched(loaded):
@@ -634,7 +646,15 @@ class EmotionEngine:
                 return
             state = EngineState()
         else:
-            if state.saved_at is not None:
+            # A clock set forward and then corrected left the open day and `saved_at` in the future: bring them back, from a
+            # clock read here, under the lock (#660). Otherwise `now` is held to `saved_at` as before.
+            clock = lenient_utc(self._now()) or now
+            clock = max(now, clock)
+            rewound = rewind_future_day(state, clock)
+            if rewound:
+                now = clock
+                pre_day = state.active_day  # a rewind is not a day close: it prunes no change-log file
+            elif state.saved_at is not None:
                 now = max(now, state.saved_at)
             if loaded.source == "main":
                 self._catch_up_failed = False  # a readable main state ends a failure (a state repaired outside the engine)
@@ -696,7 +716,7 @@ class EmotionEngine:
         # A stored position over an empty queue is stale (the queue was emptied and the save of position 0 did not follow):
         # save it as 0 so the next reply's lines are not skipped (the maintainer's narrowing of S22, see `_empty_and_remember`).
         stale_position = drain and queue_read.end_line == 0 and state.queue_line > 0  # type: ignore[union-attr]
-        if not (lines_read or day_closed or caught_up or stale_position or (not drain and applied)):
+        if not (lines_read or day_closed or caught_up or rewound or stale_position or (not drain and applied)):
             if drain and queue_read is not None and queue_read.end_line > 0:
                 self._empty_and_remember(state)  # a retry of an emptying that failed before
             elif drain:
@@ -783,7 +803,8 @@ class EmotionEngine:
         state = loaded.state
         if state is None or loaded.source != "main" or state.active_day is None:
             return False
-        return day_of(now) <= state.active_day
+        # A due rewind of a corrected clock (#660) is decided under the lock, so it is never skipped here.
+        return day_of(now) <= state.active_day and not rewind_due(state, now)
 
     # --- reads: change nothing, take no lock ---------------------------------------------------------
 
@@ -791,14 +812,13 @@ class EmotionEngine:
         """Each present emotion's `Reading(short, long, difference, shift)`; `{}` when nothing can be read.
 
         Present: its long average has weight. Only names in the vocabulary registry appear (an unregistered name is logged
-        once per name per engine instance; the stored state keeps it, and registering it later makes it appear). `difference`
-        is `short - long`. The shift is worked out from the snapshot and the start gate once per state load and kept with the
+        once per name per engine instance; the stored state keeps it, and registering it later makes it appear). The registry
+        follows her vocabulary file, so a name another process adds there is seen. `difference` is `short - long`. The shift is worked out from the snapshot and the start gate once per state load and kept with the
         cached state. Empty while the state is missing or unreadable, while a catch-up failed (the flag), and when the read
         itself fails. A state loaded from a backup copy is read as it is (its values are older). Never writes, never recovers,
         never takes the lock.
         """
         try:
-            self._refresh_vocabulary()
             if self._catch_up_failed:
                 return {}
             loaded = self._state_cache.get()
@@ -824,23 +844,6 @@ class EmotionEngine:
         except Exception:
             warn_throttled(logger, f"engine:read:{self.persona_dir}", "emotion engine: read() failed; nothing is returned")
             return {}
-
-    def _refresh_vocabulary(self) -> None:
-        """Ask the persona loader to re-read the vocabulary file if another process changed it, so a word registered there is seen.
-
-        Its own `try`: a refresh that raises, takes another argument list, or does not exist yet is logged (once per distinct
-        failure) and `read()` goes on with the registry as it is, never with `{}`.
-        """
-        refresh = getattr(persona_loader, "refresh_if_changed", None)
-        if refresh is None:
-            return
-        try:
-            refresh(vocabulary_file.vocabulary_path(self.persona_dir))
-        except Exception as exc:
-            failure = f"{type(exc).__name__}: {exc}"
-            if failure not in self._refresh_logged:
-                self._refresh_logged.add(failure)
-                logger.warning("emotion engine: the vocabulary refresh failed (%s); read() goes on with the registry as it is", failure, exc_info=True)
 
     def status(self) -> EngineStatus:
         """`EngineStatus(caught_up, reset_at)`: False while the state is a backup copy or a catch-up failed, `reset_at` from the state.
@@ -956,12 +959,7 @@ class EmotionEngine:
     @staticmethod
     def _half_life_of(name: str, persona: float | None) -> float:
         """The order of `half_life` once her vocabulary has answered: that number, else the table, else the default."""
-        if persona is not None:
-            return persona
-        table = dev_constants.EMOTION_HALF_LIFE_DAYS.get(name)
-        if table is not None:
-            return table
-        return dev_constants.EMOTION_DEFAULT_HALF_LIFE_DAYS
+        return half_life_of(name, persona)
 
     def _half_lives_for(self, memory: Memory) -> Callable[[str], float]:
         """The half-life lookup for ONE memory's feelings: her vocabulary is asked once, for every name the memory holds.
