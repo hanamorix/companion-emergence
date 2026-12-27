@@ -86,7 +86,7 @@ class PersonaConfig:
     mcp_audit_log_level: str = DEFAULT_MCP_AUDIT_LOG_LEVEL
     user_name: str | None = None
     last_opened_at: str | None = None  # ISO8601 with Z suffix; written by bridge on startup
-    user_pronouns: dict | None = None  # expanded PronounSet dict; None → she/her at use-time
+    user_pronouns: dict | None = None  # expanded PronounSet dict; None → they/them at use-time
     notes_enabled: bool = False
     notes_folder: str | None = None  # resolved cross-platform path, set on enable
     kindled_link_enabled: bool = False

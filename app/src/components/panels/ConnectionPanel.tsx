@@ -461,7 +461,7 @@ export function ConnectionPanel({
         >
           Currently{" "}
           <span style={{ color: "var(--text)", fontWeight: 500 }}>
-            {displayPronouns ?? "she/her (default)"}
+            {displayPronouns ?? "they/them (default)"}
           </span>
           .{" "}
           <button
@@ -483,7 +483,7 @@ export function ConnectionPanel({
         </div>
       ) : (
         <PronounPicker
-          current={displayPronouns ?? "she/her"}
+          current={displayPronouns ?? "they/them"}
           persona={persona}
           onClose={(next) => {
             if (next) setLocalPronouns(next);
