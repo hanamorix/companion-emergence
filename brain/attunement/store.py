@@ -504,7 +504,7 @@ def _move_old_file(persona_dir: Path, conn: sqlite3.Connection) -> None:
                 if conn.execute("INSERT OR IGNORE INTO imported_files VALUES (?)", (digest,)).rowcount:
                     _copy_in(conn, _old_records(data, path))
             stamp = _filename_safe_timestamp(datetime.now(UTC))
-            target = persona_dir / "damaged_files" / stamp / _ATTUNEMENT_DIR / path.name
+            target = persona_dir / dev_constants.DAMAGED_FILES_DIRNAME / stamp / _ATTUNEMENT_DIR / path.name
             taken = 0
             while stat_path(target) is not None:  # replace_file overwrites
                 taken += 1

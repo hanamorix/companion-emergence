@@ -165,6 +165,8 @@ REBUILD_NOTICE_FILENAME: str = "rebuild_notice.json"
 # the PERSONA directory, written at the command's start and removed at its exit, so a start can find and end a command that
 # runs (`engine_files.register_command_run`, `live_command_runs`, `kill.kill_command`).
 COMMAND_RUNS_DIRNAME: str = "command_runs"
+# The rubbish folder of the PERSONA directory: a copied-in pattern file is moved there (#854). #838 defines the same name.
+DAMAGED_FILES_DIRNAME: str = "damaged_files"
 
 # --- the one-time x10 fix of small feelings (emotion rework, Engine 6, #584) ------------------------------------------
 # Three memory types hold feelings stored below 1, not on the 0-10 scale: reach-outs and notes (`initiate_outbound`, small
