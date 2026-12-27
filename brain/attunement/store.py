@@ -22,10 +22,12 @@ from brain.attunement.schemas import (
 )
 from brain.health.anomaly import BrainIntegrityError
 from brain.health.attempt_heal import _filename_safe_timestamp
-from brain.health.json_io import Recovery, append_jsonl, parse_jsonl, read_json, write_json
+from brain.health.json_io import Recovery, append_jsonl, iter_jsonl_raw, read_json, write_json
 from brain.state_compat import from_known_fields
 from brain.utils.file_lock import file_lock
 from brain.utils.file_ops import make_dirs, read_bytes_stat, replace_file, stat_path
+from brain.utils.llm_output import whole_texts
+from brain.utils.log_throttle import warn_throttled
 from brain.utils.sqlite_open import open_store_connection
 
 log = logging.getLogger(__name__)
@@ -437,16 +439,17 @@ def merge_patterns(persona_dir: Path, first_id: str, second_id: str) -> bool:
     return True
 
 
-def _old_records(data: bytes, path: Path) -> list[tuple[LearnedPattern, str]]:
+def _old_records(path: Path) -> list[tuple[LearnedPattern, str]]:
     """The old file's patterns, in the order their ids first appear: every field from the id's last valid record, with
     every quote of all its valid records (older ones hold quotes the old cap pushed out), and the first's description.
-    A record that cannot be built is left out, as the old reader left it out."""
+    A record that cannot be built is left out, as the old reader left it out; a line that cannot be loaded is skipped
+    alone. Half an emoji, which the database refuses, becomes "?"."""
     latest: dict[str, LearnedPattern] = {}
     first: dict[str, str] = {}
     quotes: dict[str, list[str]] = {}
-    for row in parse_jsonl(data, source=path):
+    for _, row in iter_jsonl_raw(path, recover=Recovery.RAISE):  # RAISE: a read fault must not move a part of the file
         try:
-            pattern = from_known_fields(LearnedPattern, row)
+            pattern = from_known_fields(LearnedPattern, whole_texts(row))
         except (TypeError, ValueError):
             continue
         quotes[pattern.id] = _add_quotes(quotes.get(pattern.id, []), pattern.examples)
@@ -455,8 +458,16 @@ def _old_records(data: bytes, path: Path) -> list[tuple[LearnedPattern, str]]:
     return [(replace(p, examples=quotes[pid]), first[pid]) for pid, p in latest.items()]
 
 
+# What one record of the old file can fail with. A failing database or disk (OperationalError) is not among them.
+_BAD_RECORD = (
+    sqlite3.IntegrityError, sqlite3.InterfaceError, sqlite3.ProgrammingError, sqlite3.DataError,
+    KeyError, OverflowError, TypeError, ValueError,
+)
+
+
 def _copy_in(conn: sqlite3.Connection, records: list[tuple[LearnedPattern, str]]) -> None:
     """Add the old file's records inside the open transaction, then read them back. Raises if anything is not there.
+    A record that cannot be stored is logged and left out, of the check too.
 
     An unknown id is inserted as it is. A known one adds its count, quotes and dates to the entry it stands for now; a
     record folded in the file does not add its count (its survivor's record holds it)."""
@@ -466,16 +477,20 @@ def _copy_in(conn: sqlite3.Connection, records: list[tuple[LearnedPattern, str]]
     inserted: list[tuple[LearnedPattern, str]] = []
     added: dict[str, list[LearnedPattern]] = {}  # by the entry they are added to
     for pattern, first_description in records:
-        if pattern.id not in stored:
-            _save(conn, pattern)
-            conn.execute("UPDATE patterns SET first_description = ? WHERE id = ?", (first_description, pattern.id))
-            inserted.append((pattern, first_description))
-            continue
-        target = _follow_merged(entries, pattern.id)  # KeyError for a row that cannot be built: nothing is written
-        other = pattern if pattern.merged_into is None else replace(pattern, evidence_count=0)
-        entries[target.id] = _combine(target, other)
-        added.setdefault(target.id, []).append(pattern)
-        _save(conn, entries[target.id])
+        try:
+            if pattern.id not in stored:
+                _save(conn, pattern)
+                conn.execute("UPDATE patterns SET first_description = ? WHERE id = ?", (first_description, pattern.id))
+                inserted.append((pattern, first_description))
+                continue
+            target = _follow_merged(entries, pattern.id)  # KeyError for a row that cannot be built
+            other = pattern if pattern.merged_into is None else replace(pattern, evidence_count=0)
+            combined = _combine(target, other)
+            _save(conn, combined)
+            entries[target.id] = combined
+            added.setdefault(target.id, []).append(pattern)
+        except _BAD_RECORD as exc:
+            log.warning("attunement: pattern %s of the old file is left out: %s", pattern.id, type(exc).__name__)
 
     after = _select(conn)
     for pattern, first_description in inserted:
@@ -517,7 +532,7 @@ def _move_old_file(persona_dir: Path, conn: sqlite3.Connection) -> None:
                 conn.execute("BEGIN IMMEDIATE")
                 digest = hashlib.sha256(data).hexdigest()
                 if conn.execute("INSERT OR IGNORE INTO imported_files VALUES (?)", (digest,)).rowcount:
-                    _copy_in(conn, _old_records(data, path))
+                    _copy_in(conn, _old_records(path))  # the lock keeps the file as `data` was read
             stamp = _filename_safe_timestamp(datetime.now(UTC))
             target = persona_dir / dev_constants.DAMAGED_FILES_DIRNAME / stamp / _ATTUNEMENT_DIR / path.name
             taken = 0
@@ -527,7 +542,7 @@ def _move_old_file(persona_dir: Path, conn: sqlite3.Connection) -> None:
             make_dirs(target.parent)
             replace_file(path, target)  # atomic-write: ok -- moves the copied-in pattern file to damaged_files/, a rename of a finished file, not a write
     except Exception:  # noqa: BLE001 - nothing here may reach the chat
-        log.warning("attunement: the old pattern file is not moved; it is tried again", exc_info=True)
+        warn_throttled(log, "attunement:old_file", "attunement: the old pattern file is not moved; it is tried again")
 
 
 def validate_grounded(

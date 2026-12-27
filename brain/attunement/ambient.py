@@ -87,9 +87,7 @@ def build_attunement_block(persona_dir: Path) -> str:
             if p.maturity == "known":
                 lines.append(f"- {p.description}")
             else:
-                lines.append(
-                    f"- {pr.cap(pr.subject)} {pr.v('seems', 'seem')} to {p.description.lower()}"
-                )
+                lines.append(f"- A hunch so far: {p.description}")
         lines.append("")
         lines.append("If a pattern feels load-bearing for this turn, you can name it. Don't force it.")
 

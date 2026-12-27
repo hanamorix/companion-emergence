@@ -85,6 +85,26 @@ def test_a_later_file_adds_to_the_entries_it_stands_for(tmp_path: Path) -> None:
     assert len(_rubbish(tmp_path)) == 2
 
 
+def test_one_bad_record_does_not_keep_the_rest_out(tmp_path: Path, caplog) -> None:
+    """A line that cannot be loaded, a record the database refuses and one for a newer version's row are left out; half
+    an emoji is cleaned and kept."""
+    store._append_pattern(tmp_path, _pattern("newer"))
+    with store.patterns_db(tmp_path, write=True) as conn:
+        conn.execute("UPDATE patterns SET category = 'a later one' WHERE id = 'newer'")
+    _write(
+        tmp_path,
+        _pattern("half", description="Bob \ud83d"),
+        _pattern("none", description=None),
+        _pattern("newer"),
+        _pattern("z"),
+        extra='{"n": ' + "1" * 5000 + "}\n",
+    )
+
+    assert _read(tmp_path) == {"half": (3, "Bob ?", ["Bob half"]), "z": (3, "desc z", ["Bob z"])}
+    assert not store._learned_patterns_path(tmp_path).exists()
+    assert sum("is left out" in r.getMessage() for r in caplog.records) == 2
+
+
 @pytest.mark.parametrize("fault", ["check", "unreadable"])
 def test_a_file_that_cannot_be_copied_stays_and_nothing_is_raised(tmp_path: Path, monkeypatch, fault: str) -> None:
     store._append_pattern(tmp_path, _pattern("a"))
@@ -92,7 +112,8 @@ def test_a_file_that_cannot_be_copied_stays_and_nothing_is_raised(tmp_path: Path
         monkeypatch.setattr(store, "_combine", lambda survivor, other: replace(survivor, evidence_count=0))
         data = _write(tmp_path, _pattern("a"), _pattern("b"))
     else:
-        data = _write(tmp_path, _pattern("b"), extra='{"n": ' + "1" * 5000 + "}\n")
+        data = _write(tmp_path, _pattern("b"))
+        monkeypatch.setattr(store, "read_bytes_stat", lambda _: (_ for _ in ()).throw(OSError("no read")))
 
     assert _read(tmp_path) == {"a": (3, "desc a", ["Bob a"])}
     assert store._learned_patterns_path(tmp_path).read_bytes() == data

@@ -130,9 +130,21 @@ def _call_haiku(
 _DETECTOR_KEYS = frozenset({"current_read", "pattern_candidates", "addressed_pattern_ids"})
 
 
+def _list_part(part: dict, key: str, dropped: list[str], *, of: type = object) -> list:
+    """The list at *key*. What is no list, and an item that is not an *of*, is left out and noted in *dropped*."""
+    value = part.get(key, [])
+    if not isinstance(value, list):
+        dropped.append(f"{key} is not a list")
+        return []
+    kept = [item for item in value if isinstance(item, of)]
+    if len(kept) != len(value):
+        dropped.append(f"{key}: an item is not an object")
+    return kept
+
+
 def _parse_output(raw: str, source_turn_id: str, persona_dir: Path | None = None) -> DetectorOutput:
-    """Parse Haiku's JSON output into DetectorOutput. Drops invalid candidates.
-    A reply that can't be read is kept in the parse-failure log (#364)."""
+    """Parse Haiku's JSON output into DetectorOutput. A bad part is left out and the rest is kept (#854).
+    A reply that can't be read, and every part left out, is kept in the parse-failure log (#364)."""
     # One tolerance rule for every reply that should be one JSON object (#479): the whole reply, a fenced block, or an object with
     # prose before/after it (ClaudeCliProvider returns raw text, but some models wrap or chatter).
     try:
@@ -145,6 +157,7 @@ def _parse_output(raw: str, source_turn_id: str, persona_dir: Path | None = None
         record_parse_failure(persona_dir, site="attunement", raw=raw, error=f"non-JSON: {exc}")
         return _decline_output(source_turn_id)
 
+    rejections: list[str] = []
     try:
         cr = payload.get("current_read", {})
         current_read = CurrentRead(
@@ -160,32 +173,38 @@ def _parse_output(raw: str, source_turn_id: str, persona_dir: Path | None = None
             schema_version=dev_constants.ATTUNEMENT_SCHEMA_VERSION,
         )
     except (AttributeError, TypeError, ValueError) as exc:
-        record_parse_failure(persona_dir, site="attunement", raw=raw, error=f"current_read shape: {exc}")
-        return _decline_output(source_turn_id)
+        # Saved as "unknown", so an older read is not shown as "right now"; the patterns below are still read.
+        rejections.append(f"current_read shape: {exc}")
+        current_read = _decline_output(source_turn_id).current_read
 
     candidates: list[PatternCandidate] = []
-    rejections: list[str] = []
-    for raw_cand in payload.get("pattern_candidates", []):
+    for raw_cand in _list_part(payload, "pattern_candidates", rejections, of=dict):
         try:
             evidence = [
                 Evidence(quote=str(e.get("quote", "")), turn_id=str(e.get("turn_id", "")))
-                for e in raw_cand.get("evidence", [])
+                for e in _list_part(raw_cand, "evidence", rejections, of=dict)
             ]
             candidates.append(
                 PatternCandidate(
                     category=str(raw_cand.get("category", "")),
-                    canonical_key=str(raw_cand.get("canonical_key", "")),
-                    description=str(raw_cand.get("description", "")),
+                    canonical_key=str(raw_cand.get("canonical_key") or ""),
+                    description=str(raw_cand.get("description") or ""),
                     evidence=evidence,
                 )
             )
         except (TypeError, ValueError) as exc:
             rejections.append(f"invalid candidate: {exc}")
 
+    addressed = [str(i) for i in _list_part(payload, "addressed_pattern_ids", rejections)]
+    if rejections:
+        record_parse_failure(
+            persona_dir, site="attunement", raw=raw, error="; ".join(rejections),
+            what="part of the model reply was dropped",
+        )
     return DetectorOutput(
         current_read=current_read,
         pattern_candidates=candidates,
-        addressed_pattern_ids=[str(i) for i in payload.get("addressed_pattern_ids", [])],
+        addressed_pattern_ids=addressed,
         rejection_notes=rejections,
     )
 
@@ -245,10 +264,10 @@ def run_detector(
     - buffer_slice is empty
     - the CLI call fails (non-zero exit, timeout)
     - the response is malformed JSON
-    - current_read shape is invalid
 
-    Invalid pattern candidates are dropped into rejection_notes; valid
-    candidates still flow through. Hallucinated quotes are caught downstream
+    A bad part (the current read, a list, a candidate, an evidence item) is left
+    out and noted in rejection_notes; the rest is kept, a bad current read as
+    unknown. Hallucinated quotes are caught downstream
     by validate_grounded at the store layer (defence-in-depth).
     """
     if not buffer_slice:

@@ -115,7 +115,7 @@ def test_new_pattern_examples_contains_evidence_quote(tmp_path: Path) -> None:
     assert patterns[0].examples == ["hello"]
 
 
-def test_a_repeat_updates_the_stored_pattern(tmp_path: Path) -> None:
+def test_last_entry_per_id_wins_on_read(tmp_path: Path) -> None:
     buffer = [_turn("t1", "hello")]
     merge_into_learned(
         tmp_path,

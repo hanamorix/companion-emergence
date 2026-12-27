@@ -185,6 +185,7 @@ Storage is UTC everywhere; local time is for display only.
 | `extract_json_object` | brain/utils/llm_output.py:22 | Return the JSON object substring inside a model reply; raises ValueError if none can be found. |
 | `loads_json_object_ex` | brain/utils/llm_output.py:36 | Parse a reply that should be one JSON object and also say whether the object was found inside prose. |
 | `loads_json_object` | brain/utils/llm_output.py:62 | Parse a reply that should be one JSON object: whole reply first, then the tolerant scrape; raises ValueError. |
+| `whole_texts` | brain/utils/llm_output.py:43 | Parsed JSON with "?" for half an emoji (a lone surrogate) in every text, so it can be stored. |
 | `find_json_object_block` | brain/utils/llm_output.py:176 | Find the JSON object that is the model's answer in text, tolerant of preamble and braces in strings, optionally preferring an object with a given key. |
 
 ### `brain/utils/emotion.py`
