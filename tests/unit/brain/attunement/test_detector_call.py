@@ -9,6 +9,7 @@ The Claude CLI call is mocked; we verify:
 """
 from __future__ import annotations
 
+from dataclasses import asdict
 from unittest.mock import patch
 
 import pytest
@@ -265,6 +266,12 @@ _GOOD = {"category": "tone", "canonical_key": "k", "description": "d", "evidence
         pytest.param({"pattern_candidates": [{**_GOOD, "description": None}]}, "warm", [], ["p1"], id="description-null"),
         pytest.param({"addressed_pattern_ids": None}, "warm", ["k"], [], id="addressed-null"),
         pytest.param({"current_read": None}, "unknown", ["k"], ["p1"], id="read-null"),
+        pytest.param({"current_read": {"mood_valence": 10**400}}, "unknown", ["k"], ["p1"], id="mood-too-large"),
+        pytest.param({"pattern_candidates": [{**_GOOD, "evidence": [{**_QUOTE, "quote": None}]}, _GOOD]}, "warm", ["k"], ["p1"], id="quote-null"),
+        pytest.param(
+            {"current_read": dict.fromkeys(["tone_label", "tone_justification", "cadence_label", "cadence_justification", "predicted_arc_shape"]), "addressed_pattern_ids": None},
+            "unknown", ["k"], [], id="read-fields-null",
+        ),
     ],
 )
 def test_a_bad_part_of_a_reply_is_left_out_logged_and_the_rest_kept(buffer, tmp_path, part, tone, keys, addressed):
@@ -277,6 +284,7 @@ def test_a_bad_part_of_a_reply_is_left_out_logged_and_the_rest_kept(buffer, tmp_
         output = run_detector(buffer_slice=buffer, reply_text="x", persona_dir=tmp_path)
 
     assert output.current_read.tone_label == tone
+    assert "None" not in asdict(output.current_read).values()
     assert [c.canonical_key for c in output.pattern_candidates] == keys
     assert output.addressed_pattern_ids == addressed
     assert len((tmp_path / PARSE_FAILURE_LOG).read_text(encoding="utf-8").splitlines()) == 1

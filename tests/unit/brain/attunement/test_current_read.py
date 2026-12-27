@@ -1,6 +1,7 @@
 """Tests for current_read.json read/write in store.py."""
 from __future__ import annotations
 
+from dataclasses import replace
 from pathlib import Path
 
 from brain import dev_constants
@@ -28,6 +29,11 @@ def test_write_then_read_round_trips(tmp_path: Path) -> None:
     write_current_read(tmp_path, read)
     loaded = read_current_read(tmp_path)
     assert loaded == read
+
+
+def test_a_mood_number_that_is_not_finite_is_stored_as_zero(tmp_path: Path) -> None:
+    write_current_read(tmp_path, replace(_make_read(), mood_valence=float("inf"), mood_intensity=float("nan")))
+    assert read_current_read(tmp_path) == replace(_make_read(), mood_valence=0.0, mood_intensity=0.0)
 
 
 def test_read_returns_none_when_file_missing(tmp_path: Path) -> None:

@@ -163,16 +163,16 @@ def _parse_output(raw: str, source_turn_id: str, persona_dir: Path | None = None
         current_read = CurrentRead(
             ts=_now_iso(),
             source_turn_id=source_turn_id,
-            tone_label=str(cr.get("tone_label", "unknown")),
-            tone_justification=str(cr.get("tone_justification", "")),
-            cadence_label=str(cr.get("cadence_label", "unknown")),
-            cadence_justification=str(cr.get("cadence_justification", "")),
+            tone_label=str(cr.get("tone_label") or "unknown"),  # `or`: a JSON null is not the text "None"
+            tone_justification=str(cr.get("tone_justification") or ""),
+            cadence_label=str(cr.get("cadence_label") or "unknown"),
+            cadence_justification=str(cr.get("cadence_justification") or ""),
             mood_valence=float(cr.get("mood_valence", 0.0)),
             mood_intensity=float(cr.get("mood_intensity", 0.0)),
-            predicted_arc_shape=str(cr.get("predicted_arc_shape", "")),
+            predicted_arc_shape=str(cr.get("predicted_arc_shape") or ""),
             schema_version=dev_constants.ATTUNEMENT_SCHEMA_VERSION,
         )
-    except (AttributeError, TypeError, ValueError) as exc:
+    except (AttributeError, TypeError, ValueError, OverflowError) as exc:
         # Saved as "unknown", so an older read is not shown as "right now"; the patterns below are still read.
         rejections.append(f"current_read shape: {exc}")
         current_read = _decline_output(source_turn_id).current_read
@@ -181,7 +181,7 @@ def _parse_output(raw: str, source_turn_id: str, persona_dir: Path | None = None
     for raw_cand in _list_part(payload, "pattern_candidates", rejections, of=dict):
         try:
             evidence = [
-                Evidence(quote=str(e.get("quote", "")), turn_id=str(e.get("turn_id", "")))
+                Evidence(quote=str(e.get("quote") or ""), turn_id=str(e.get("turn_id", "")))
                 for e in _list_part(raw_cand, "evidence", rejections, of=dict)
             ]
             candidates.append(

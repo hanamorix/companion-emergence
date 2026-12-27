@@ -26,6 +26,7 @@ from brain.health.json_io import Recovery, append_jsonl, iter_jsonl_raw, read_js
 from brain.state_compat import from_known_fields
 from brain.utils.file_lock import file_lock
 from brain.utils.file_ops import make_dirs, read_bytes_stat, replace_file, stat_path
+from brain.utils.finite import clamp_nonfinite
 from brain.utils.llm_output import whole_texts
 from brain.utils.log_throttle import warn_throttled
 from brain.utils.sqlite_open import open_store_connection
@@ -46,7 +47,8 @@ def _current_read_path(persona_dir: Path) -> Path:
 
 def write_current_read(persona_dir: Path, read: CurrentRead) -> None:
     """Overwrite the current-read snapshot file. Atomic via .tmp + rename."""
-    write_json(_current_read_path(persona_dir), asdict(read), indent=2, sort_keys=True, fsync=False)
+    data = clamp_nonfinite(asdict(read), where="attunement current_read")  # a model's mood can be NaN or 1e999
+    write_json(_current_read_path(persona_dir), data, indent=2, sort_keys=True, fsync=False)
 
 
 def read_current_read(persona_dir: Path) -> CurrentRead | None:
@@ -450,12 +452,14 @@ def _old_records(path: Path) -> list[tuple[LearnedPattern, str]]:
     for _, row in iter_jsonl_raw(path, recover=Recovery.RAISE):  # RAISE: a read fault must not move a part of the file
         try:
             pattern = from_known_fields(LearnedPattern, whole_texts(row))
-        except (TypeError, ValueError):
+            quotes[pattern.id] = _add_quotes(quotes.get(pattern.id, []), pattern.examples)
+        except (TypeError, ValueError, RecursionError) as exc:
+            log.warning("attunement: pattern %s of the old file is left out: %s", row.get("id"), type(exc).__name__)
             continue
-        quotes[pattern.id] = _add_quotes(quotes.get(pattern.id, []), pattern.examples)
-        first.setdefault(pattern.id, pattern.description)
+        if isinstance(pattern.description, str):  # a null one cannot be stored as the first description
+            first.setdefault(pattern.id, pattern.description)
         latest[pattern.id] = pattern
-    return [(replace(p, examples=quotes[pid]), first[pid]) for pid, p in latest.items()]
+    return [(replace(p, examples=quotes[pid]), first.get(pid, p.description)) for pid, p in latest.items()]
 
 
 # What one record of the old file can fail with. A failing database or disk (OperationalError) is not among them.

@@ -96,13 +96,16 @@ def test_one_bad_record_does_not_keep_the_rest_out(tmp_path: Path, caplog) -> No
         _pattern("half", description="Bob \ud83d"),
         _pattern("none", description=None),
         _pattern("newer"),
+        _pattern("z", description=None),  # a later good record of the same id: stored, and not reported as left out
         _pattern("z"),
-        extra='{"n": ' + "1" * 5000 + "}\n",
+        _pattern("null", examples=None),
+        _pattern("object", examples=[{}]),
+        extra='{"n": ' + "1" * 5000 + "}\n" + '{"n": ' + "[" * 1500 + "]" * 1500 + "}\n",
     )
 
     assert _read(tmp_path) == {"half": (3, "Bob ?", ["Bob half"]), "z": (3, "desc z", ["Bob z"])}
     assert not store._learned_patterns_path(tmp_path).exists()
-    assert sum("is left out" in r.getMessage() for r in caplog.records) == 2
+    assert sum("is left out" in r.getMessage() for r in caplog.records) == 5
 
 
 @pytest.mark.parametrize("fault", ["check", "unreadable"])
