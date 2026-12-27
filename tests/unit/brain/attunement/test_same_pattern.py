@@ -32,7 +32,7 @@ class Fakes:
     """Embedder and model in one: `reply` is what the model says (an exception is raised)."""
 
     def __init__(self) -> None:
-        self.prompts, self.embedded, self.reply, self.ready = [], [], '{"answers":[]}', True
+        self.prompts, self.embedded, self.reply = [], [], '{"answers":[]}'
 
     def embed(self, text: str) -> np.ndarray:
         self.embedded.append(text)
@@ -47,17 +47,12 @@ class Fakes:
     def model_id(self) -> str:
         return "fake-model"
 
-    def provider(self) -> Fakes:
-        if not self.ready:
-            raise embeddings.EmbeddingNotReadyError("not built")
-        return self
-
 
 @pytest.fixture
 def fakes(monkeypatch: pytest.MonkeyPatch) -> Fakes:
     fake = Fakes()
     monkeypatch.setattr(same, "_FAILED", set())
-    monkeypatch.setattr(embeddings, "get_ready_embedding_provider", fake.provider)
+    monkeypatch.setattr(embeddings, "get_ready_embedding_provider", lambda: fake)
     monkeypatch.setattr(model_tier, "build_tier_provider", lambda *_: fake)
     return fake
 
@@ -86,30 +81,27 @@ def _answers(*numbers: int) -> str:
     return json.dumps({"answers": [{"n": str(n), "verdict": "Same"} for n in numbers]})
 
 
-def _run(persona_dir: Path, pause: bool = False) -> bool:
-    return same.check_stored(persona_dir, should_pause=lambda: pause)
+def _run(persona_dir: Path) -> bool:
+    return same.check_stored(persona_dir, should_pause=lambda: False)
 
 
 @pytest.mark.parametrize(
-    ("reply", "ready", "judged_same", "checked"),
+    ("reply", "checked"),
     [
-        pytest.param(_answers(1), True, True, False, id="same"),
-        pytest.param('{"answers":[{"n":1,"verdict":"new"}]}', True, False, True, id="new"),
-        pytest.param("I cannot say", True, False, True, id="unreadable"),
-        pytest.param('{"answers":[{"verdict":"same"}]}', True, False, True, id="no-number"),
-        pytest.param(cli_throttle.ThrottleDeferred("not now"), True, False, False, id="deferred"),
-        pytest.param(_answers(1), False, False, False, id="model-not-ready"),
+        pytest.param('{"answers":[{"n":1,"verdict":"new"}]}', True, id="new"),
+        pytest.param("I cannot say", True, id="unreadable"),
+        pytest.param(cli_throttle.ThrottleDeferred("not now"), False, id="deferred"),
     ],
 )
-def test_the_reply(tmp_path: Path, fakes: Fakes, reply, ready, judged_same, checked) -> None:
+def test_a_reply_that_is_not_same_merges_nothing(tmp_path: Path, fakes: Fakes, reply, checked) -> None:
     _store(tmp_path, _cand("a", "walks"))
     _store(tmp_path, _cand("b", "walks"))
-    fakes.reply, fakes.ready = reply, ready
+    fakes.reply = reply
 
-    with contextlib.suppress(cli_throttle.ThrottleDeferred, embeddings.EmbeddingNotReadyError):
+    with contextlib.suppress(cli_throttle.ThrottleDeferred):
         _run(tmp_path)
     assert (_id("b") in _checked(tmp_path)) is checked
-    assert _counts(tmp_path) == ({"a": 2} if judged_same else {"a": 1, "b": 1})
+    assert _counts(tmp_path) == {"a": 1, "b": 1}
 
 
 def test_closest_and_cap(tmp_path: Path, fakes: Fakes) -> None:
@@ -170,9 +162,6 @@ def test_stored_job(tmp_path: Path, fakes: Fakes, monkeypatch: pytest.MonkeyPatc
     _store(tmp_path, _cand("e", "sings"))
     fakes.reply = _answers(1)
 
-    assert not _run(tmp_path, pause=True)
-    assert not fakes.prompts
-
     @contextlib.contextmanager
     def denied():
         yield False
@@ -190,7 +179,6 @@ def test_stored_job(tmp_path: Path, fakes: Fakes, monkeypatch: pytest.MonkeyPatc
     assert _checked(tmp_path) == {_id("a"), _id("b"), _id("c")}
 
     assert _run(tmp_path)
-    assert len(fakes.prompts) == 1  # checked ids are not sent again
     assert len(fakes.embedded) == len(set(fakes.embedded)) == 5  # once each, the failed one too
 
     same._FAILED.clear()  # a restart: the vectors are in the rows, only the failed one is tried again

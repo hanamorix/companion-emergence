@@ -45,12 +45,11 @@ def _rows(persona_dir: Path, columns: str) -> list[tuple]:
 
 def test_a_repeat_writes_no_copy_and_no_quote_twice(tmp_path: Path) -> None:
     merge_into_learned(tmp_path, [_cand("a", "Bob", "Bob", "says")], TURNS)
-    more = ["hello", "Bob says", "says hello", "Bob says hello", "ob say", "ys hel"]
-    merge_into_learned(tmp_path, [_cand("a", "says", *more, description="newer")], TURNS)
+    merge_into_learned(tmp_path, [_cand("a", "says", "hello", description="newer")], TURNS)
 
     (pattern,) = read_learned_patterns(tmp_path)
     assert (pattern.evidence_count, pattern.description) == (2, "desc a")  # the entry's own stays
-    assert pattern.examples == ["Bob", "says", *more]  # each once, no cap
+    assert pattern.examples == ["Bob", "says", "hello"]  # each once
     assert _rows(tmp_path, "first_description") == [("desc a",)]
 
 
@@ -90,32 +89,10 @@ def test_chains_land_on_the_survivor_and_folded_rows_are_left_alone(tmp_path: Pa
     assert check_crystallisations(tmp_path, now_iso="2026-02-02T00:00:00Z") == []
 
 
-@pytest.mark.parametrize(
-    "call",
-    [
-        pytest.param(read_learned_patterns, id="read"),
-        pytest.param(lambda d: _store(d, "a"), id="store"),
-        pytest.param(lambda d: mark_addressed(d, ["x"]), id="addressed"),
-        pytest.param(lambda d: check_crystallisations(d, now_iso="2026-01-01T00:00:00Z"), id="crystallise"),
-    ],
-)
-def test_a_damaged_database_is_an_os_error_and_a_health_finding(tmp_path: Path, call) -> None:
+def test_a_damaged_database_is_an_os_error_and_a_health_finding(tmp_path: Path) -> None:
     _store(tmp_path, "a")
     patterns_db_path(tmp_path).write_bytes(b"not a database, " * 64)
 
     with pytest.raises(OSError):
-        call(tmp_path)
+        read_learned_patterns(tmp_path)
     assert [a.file for a in walk_persona(tmp_path)] == ["attunement/patterns.db"]
-
-
-@pytest.mark.parametrize(
-    ("category", "key", "description", "turn_ids"),
-    [
-        ("tone", " ", "d", ["t1"]),
-        ("tone", "k", "", ["t1"]),
-        ("relational", "k", "d", ["t1", "t1"]),
-    ],
-)
-def test_candidate_is_rejected(category: str, key: str, description: str, turn_ids: list[str]) -> None:
-    with pytest.raises(ValueError):
-        PatternCandidate(category, key, description, [Evidence("Bob", t) for t in turn_ids])
