@@ -489,6 +489,11 @@ ATTUNEMENT_MATURITY_FALSIFIED_MAX = 3
 
 ATTUNEMENT_ADDRESS_COOLDOWN_HOURS = 6.0
 ATTUNEMENT_DAILY_BUDGET_DEFAULT = 150
+# Patterns that mean the same (#854, `brain.attunement.same`): the cosine a pair needs before the model is asked, the
+# most pairs one call holds (the size measured), and the interval of the job over the stored patterns.
+ATTUNEMENT_SAME_PATTERN_CUT = 0.88
+ATTUNEMENT_SAME_PATTERN_PAIRS = 8
+ATTUNEMENT_SAME_PATTERN_INTERVAL_S = 900
 
 # --- kindled peer link caps and disclosure budget (moved here, #531) ---------
 # Shared by `brain.kindled_link` (privacy_gate.py, session_engine.py, store.py, relationship.py, transport.py). This
