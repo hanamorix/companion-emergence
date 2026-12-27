@@ -65,6 +65,7 @@ from brain.attunement.backfill import (
 from brain.attunement.backfill import (
     should_run_supplementary_backfill as _attunement_should_run_supplementary_backfill,
 )
+from brain.attunement.same import check_stored as _attunement_check_stored
 from brain.bridge import central_cadence, cli_throttle, persisted_cadence, provider_auth
 from brain.bridge.central_cadence import GatedJob, JobOutcome
 from brain.bridge.events import EventBus
@@ -1041,7 +1042,8 @@ def _build_gated_jobs(
     rerank one is never due just because the process started), chat has
     happened since the failed attempt, and none is already in flight.
     Self-model articulation keeps its own cadence (S29). Every other job is an
-    interval job whose cadence file the central function owns.
+    interval job whose cadence file the central function owns. The merge of learned
+    patterns that mean the same (#854) has a fixed interval and is always in the table.
 
     Each ``run`` closure looks its tick function up by module-global name at
     call time (so tests can monkeypatch them) and returns
@@ -1625,6 +1627,24 @@ def _build_gated_jobs(
                 interval_s=initiate_review_interval_s,
             )
         )
+
+    # 15. learned patterns that mean the same are merged (#854). The check takes the background slot itself, around its
+    # one call; a denied slot, a failed call or any other error is left to the central function (asked again later).
+    def _same_pattern_run() -> JobOutcome:
+        if embeddings.embedding_provider_not_ready():  # as the embedding backfill (#833)
+            floor_startup.request_embedding_build()
+            return JobOutcome.SKIPPED
+        done = _attunement_check_stored(persona_dir, should_pause=_between_items)
+        return JobOutcome.COMPLETED if done else JobOutcome.PAUSED
+
+    jobs.append(
+        GatedJob(
+            "attunement_same_pattern",
+            run=_same_pattern_run,
+            cadence_file="attunement_same_pattern_cadence.json",
+            interval_s=dev_constants.ATTUNEMENT_SAME_PATTERN_INTERVAL_S,
+        )
+    )
 
     return central_cadence.order_jobs(jobs)
 

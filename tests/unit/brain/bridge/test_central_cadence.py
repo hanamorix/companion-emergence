@@ -45,6 +45,7 @@ INTERVAL_JOBS: dict[str, tuple[str, float]] = {
     "weekly_selftune": (dev_constants.JUDGE_TUNE_CADENCE_FILE, 7 * 86400.0),
     "finalize": ("finalize_cadence.json", 3600.0),
     "initiate_review": ("initiate_review_cadence.json", 900.0),
+    "attunement_same_pattern": ("attunement_same_pattern_cadence.json", dev_constants.ATTUNEMENT_SAME_PATTERN_INTERVAL_S),
 }
 NO_INTERVAL_JOBS = (
     "emotion_recovery_rebuild",
@@ -266,6 +267,7 @@ def stubs(monkeypatch):
     monkeypatch.setattr(supervisor, "_run_judge_selftune_tick", rec("weekly_selftune"))
     monkeypatch.setattr(supervisor, "_run_finalize_tick", rec("finalize"))
     monkeypatch.setattr(supervisor, "_run_initiate_review_tick", rec("initiate_review"))
+    monkeypatch.setattr(supervisor, "_attunement_check_stored", rec("attunement_same_pattern", True))
     # #523: the extraction backfill job stays real down to its one-chunk leaf.
     monkeypatch.setattr(supervisor.extraction_backfill, "has_work", lambda _pd: work["extraction_backfill"])
     monkeypatch.setattr(supervisor.extraction_backfill, "load_state", lambda _pd: {"status": "armed"})
@@ -297,13 +299,13 @@ def _fake_jobs(names, log, *, due=True):
 # ---------------------------------------------------------------------------
 
 
-def test_job_table_is_the_21_gated_jobs_in_the_s55_order(tmp_path):
+def test_job_table_is_the_22_gated_jobs_in_the_s55_order(tmp_path):
     names = [j.name for j in _real_jobs(_persona(tmp_path))]
     assert names == list(GATED_JOB_ORDER)
     # #523: the extraction backfill joined after the recall diagnostics flush; #591: the research recovery after the session
     # snapshot/prune; Engine 6 (#584): the emotion recovery rebuild runs first; #747: the emotion backfill job is gone;
     # #650 finding 5: pass 2 is not a job (its own short-lived thread per reply)
-    assert len(names) == 21
+    assert len(names) == 22
     assert names[0] == "emotion_recovery_rebuild"
     # S85 (revised): the two floor-bootstrap RETRY jobs follow embedding backfill;
     # name-recall fix S100: the stuck-width re-measure follows them, and S164's
@@ -754,6 +756,7 @@ _RAISING_TARGETS = {
     "weekly_selftune": "_run_judge_selftune_tick",
     "finalize": "_run_finalize_tick",
     "initiate_review": "_run_initiate_review_tick",
+    "attunement_same_pattern": "_attunement_check_stored",
 }
 
 
@@ -999,6 +1002,7 @@ _GATED_CALLS = {
     "_run_clustering_tick",
     "_run_finalize_tick",
     "_run_initiate_review_tick",
+    "_attunement_check_stored",
     "_run_self_model_tick",
     "_run_judge_selftune_tick",
     "_embedding_backfill_run_tick",

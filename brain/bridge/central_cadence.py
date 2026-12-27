@@ -105,6 +105,7 @@ GATED_JOB_ORDER: tuple[str, ...] = (
     "weekly_selftune",
     "finalize",
     "initiate_review",
+    "attunement_same_pattern",  # last: learned patterns that mean the same are merged, a few at a time (#854)
 )
 
 

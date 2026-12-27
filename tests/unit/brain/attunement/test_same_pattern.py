@@ -12,8 +12,9 @@ import pytest
 from brain.attunement import same
 from brain.attunement.schemas import Evidence, PatternCandidate, pattern_id
 from brain.attunement.store import BufferTurn, merge_into_learned, read_learned_patterns
-from brain.bridge import cli_throttle, job_progress, model_tier
-from brain.memory import embeddings
+from brain.bridge import cli_throttle, job_progress, model_tier, supervisor
+from brain.bridge.central_cadence import JobOutcome
+from brain.memory import embeddings, floor_startup
 
 TURNS = [BufferTurn(id="t1", content="Bob says hello")]
 # The last word of a description picks its vector: "strolls" is close to "walks" (0.95), the others are far.
@@ -121,6 +122,30 @@ def test_candidates_closest_cap_and_twins(tmp_path: Path, fakes: Fakes) -> None:
     # Only the first of the twins is checked; the other category had nothing close.
     assert _checked(tmp_path) == {_id("c0"), _id("other", "cadence")}
     assert same.check_candidates(tmp_path, [_cand("near", "walks")]) == {} and len(fakes.prompts) == 1  # not new
+
+
+def test_the_gated_job(tmp_path: Path, fakes: Fakes, monkeypatch: pytest.MonkeyPatch) -> None:
+    _store(tmp_path, _cand("a", "walks"), _cand("b", "walks"))
+    ready, pause, built = [False], [True], []
+    monkeypatch.setattr(embeddings, "embedding_provider_not_ready", lambda: not ready[0])
+    monkeypatch.setattr(floor_startup, "request_embedding_build", lambda: built.append(True))
+    intervals = dict.fromkeys(
+        f"{name}_interval_s"
+        for name in "finalize initiate_review maintenance self_model compaction calibration "
+        "interest_sweep judge_selftune clustering".split()
+    )
+    jobs = supervisor._build_gated_jobs(
+        persona_dir=tmp_path, provider=fakes, event_bus=None, is_session_busy=None, finalize_after_hours=1,
+        intensity_drivers=lambda: None, tick_stats={}, between_items=lambda: pause[0], **intervals,
+    )  # fmt: skip
+    job = next(j for j in jobs if j.name == "attunement_same_pattern")
+
+    assert job.run() is JobOutcome.SKIPPED and built == [True] and not fakes.embedded
+    ready[0] = True
+    assert job.run() is JobOutcome.PAUSED and not fakes.prompts
+    pause[0] = False
+    assert job.run() is JobOutcome.COMPLETED and len(fakes.prompts) == 1
+    assert job.run() is JobOutcome.COMPLETED and len(fakes.prompts) == 1  # judged "new": not sent again
 
 
 def test_stored_job(tmp_path: Path, fakes: Fakes, monkeypatch: pytest.MonkeyPatch) -> None:
