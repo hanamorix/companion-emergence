@@ -1,6 +1,7 @@
 """Persistence + grounding gate for the attunement subsystem."""
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import re
@@ -9,6 +10,7 @@ import unicodedata
 from collections.abc import Iterable, Iterator
 from contextlib import closing, contextmanager
 from dataclasses import asdict, dataclass, fields, replace
+from datetime import UTC, datetime
 from pathlib import Path
 
 from brain import dev_constants
@@ -19,10 +21,11 @@ from brain.attunement.schemas import (
     pattern_id,
 )
 from brain.health.anomaly import BrainIntegrityError
-from brain.health.json_io import Recovery, append_jsonl, read_json, write_json
+from brain.health.attempt_heal import _filename_safe_timestamp
+from brain.health.json_io import Recovery, append_jsonl, parse_jsonl, read_json, write_json
 from brain.state_compat import from_known_fields
 from brain.utils.file_lock import file_lock
-from brain.utils.file_ops import make_dirs
+from brain.utils.file_ops import make_dirs, read_bytes_stat, replace_file, stat_path
 from brain.utils.sqlite_open import open_store_connection
 
 log = logging.getLogger(__name__)
@@ -141,8 +144,6 @@ def _rejections_path(persona_dir: Path) -> Path:
 
 
 def _now_iso() -> str:
-    from datetime import UTC, datetime
-
     return datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
@@ -168,13 +169,14 @@ def patterns_db(persona_dir: Path, *, write: bool = False) -> Iterator[sqlite3.C
     """A fresh connection to the patterns database for one call, integrity-checked, committed on a normal exit.
 
     ``write`` takes the write lock before the first read (``BEGIN IMMEDIATE``), so a read-then-write is one transaction.
-    Never held across a model call. A database that cannot be used raises ``OSError``, what callers of the old pattern
-    file handle."""
+    An old pattern file that is still there is moved in first. Never held across a model call. A database that cannot
+    be used raises ``OSError``, what callers of the old pattern file handle."""
     path = patterns_db_path(persona_dir)
     try:
         make_dirs(path.parent)
         conn = open_store_connection(path, caller="attunement", integrity_check=True, setup=_setup_patterns_db)
         with closing(conn), conn:
+            _move_old_file(persona_dir, conn)
             if write:
                 conn.execute("BEGIN IMMEDIATE")
             yield conn
@@ -387,6 +389,23 @@ def mark_checked(persona_dir: Path, ids: Iterable[str]) -> None:
         conn.executemany("UPDATE patterns SET checked = 1 WHERE id = ?", [(i,) for i in ids])
 
 
+def _combine(survivor: LearnedPattern, other: LearnedPattern) -> LearnedPattern:
+    """``survivor`` with the counts, quotes and dates of ``other`` added; its wording stays (the merge rules, #854)."""
+    count = survivor.evidence_count + other.evidence_count
+    return replace(
+        survivor,
+        evidence_count=count,
+        maturity=_maturity_for_count(count),
+        first_seen_at=min(survivor.first_seen_at, other.first_seen_at),
+        last_confirmed_at=max(survivor.last_confirmed_at, other.last_confirmed_at),
+        last_addressed_at=max(filter(None, (survivor.last_addressed_at, other.last_addressed_at)), default=None),
+        crystallised_at=min(filter(None, (survivor.crystallised_at, other.crystallised_at)), default=None),
+        falsified_at=None,
+        examples=_add_quotes(survivor.examples, other.examples),
+        schema_version=dev_constants.ATTUNEMENT_SCHEMA_VERSION,
+    )
+
+
 def merge_patterns(persona_dir: Path, first_id: str, second_id: str) -> bool:
     """Merge two stored patterns judged the same (#854); the one that appeared first survives.
 
@@ -398,24 +417,102 @@ def merge_patterns(persona_dir: Path, first_id: str, second_id: str) -> bool:
         if len(pair) != 2:
             return False
         survivor, absorbed = pair
-        count = survivor.evidence_count + absorbed.evidence_count
-        merged = replace(
-            survivor,
-            evidence_count=count,
-            maturity=_maturity_for_count(count),
-            first_seen_at=min(survivor.first_seen_at, absorbed.first_seen_at),
-            last_confirmed_at=max(survivor.last_confirmed_at, absorbed.last_confirmed_at),
-            last_addressed_at=max(
-                filter(None, (survivor.last_addressed_at, absorbed.last_addressed_at)), default=None
-            ),
-            crystallised_at=min(filter(None, (survivor.crystallised_at, absorbed.crystallised_at)), default=None),
-            falsified_at=None,
-            examples=_add_quotes(survivor.examples, absorbed.examples),
-            schema_version=dev_constants.ATTUNEMENT_SCHEMA_VERSION,
-        )
         _save(conn, replace(absorbed, merged_into=survivor.id))
-        _save(conn, merged)
+        _save(conn, _combine(survivor, absorbed))
     return True
+
+
+def _old_records(data: bytes, path: Path) -> list[tuple[LearnedPattern, str]]:
+    """The old file's patterns, in the order their ids first appear: every field from the id's last valid record, with
+    every quote of all its valid records (older ones hold quotes the old cap pushed out), and the first's description.
+    A record that cannot be built is left out, as the old reader left it out."""
+    latest: dict[str, LearnedPattern] = {}
+    first: dict[str, str] = {}
+    quotes: dict[str, list[str]] = {}
+    for row in parse_jsonl(data, source=path):
+        try:
+            pattern = from_known_fields(LearnedPattern, row)
+        except (TypeError, ValueError):
+            continue
+        quotes[pattern.id] = _add_quotes(quotes.get(pattern.id, []), pattern.examples)
+        first.setdefault(pattern.id, pattern.description)
+        latest[pattern.id] = pattern
+    return [(replace(p, examples=quotes[pid]), first[pid]) for pid, p in latest.items()]
+
+
+def _copy_in(conn: sqlite3.Connection, records: list[tuple[LearnedPattern, str]]) -> None:
+    """Add the old file's records inside the open transaction, then read them back. Raises if anything is not there.
+
+    An unknown id is inserted as it is. A known one adds its count, quotes and dates to the entry it stands for now; a
+    record folded in the file does not add its count (its survivor's record holds it)."""
+    before = _select(conn)
+    stored = {row["id"] for row in conn.execute("SELECT id FROM patterns")}  # also rows this version cannot build
+    entries = dict(before)
+    inserted: list[tuple[LearnedPattern, str]] = []
+    added: dict[str, list[LearnedPattern]] = {}  # by the entry they are added to
+    for pattern, first_description in records:
+        if pattern.id not in stored:
+            _save(conn, pattern)
+            conn.execute("UPDATE patterns SET first_description = ? WHERE id = ?", (first_description, pattern.id))
+            inserted.append((pattern, first_description))
+            continue
+        target = _follow_merged(entries, pattern.id)  # KeyError for a row that cannot be built: nothing is written
+        other = pattern if pattern.merged_into is None else replace(pattern, evidence_count=0)
+        entries[target.id] = _combine(target, other)
+        added.setdefault(target.id, []).append(pattern)
+        _save(conn, entries[target.id])
+
+    after = _select(conn)
+    for pattern, first_description in inserted:
+        first = conn.execute("SELECT first_description FROM patterns WHERE id = ?", (pattern.id,)).fetchone()[0]
+        if after.get(pattern.id) != pattern or first != first_description:
+            raise ValueError(f"pattern {pattern.id} was not inserted as it is in the file")
+    for pid, others in added.items():
+        got, parts = after[pid], [before[pid], *others]
+        count = before[pid].evidence_count + sum(p.evidence_count for p in others if p.merged_into is None)
+        dates = (("first_seen_at", min), ("last_confirmed_at", max), ("last_addressed_at", max), ("crystallised_at", min))
+        if (
+            got.evidence_count != count
+            or not {q for p in parts for q in p.examples} <= set(got.examples)
+            or any(
+                getattr(got, name) != pick(filter(None, (getattr(p, name) for p in parts)), default=None)
+                for name, pick in dates
+            )
+        ):
+            raise ValueError(f"pattern {pid} does not hold what the file adds to it")
+
+
+def _move_old_file(persona_dir: Path, conn: sqlite3.Connection) -> None:
+    """Copy ``learned_patterns.jsonl`` into the database, check it, commit, and only then move the file to the rubbish
+    folder ``damaged_files/`` (#854). Never raises: what fails is logged and tried again at the next open.
+
+    The file's hash is recorded in the same transaction, so a stop between commit and move adds nothing twice. An older
+    app run after the move writes a new file, which is added the same way. Accepted: if that older app had also lost its
+    backfill state it recounts history and counts are added twice; so is a file changed between a failed or killed move
+    and the next open."""
+    path = _learned_patterns_path(persona_dir)
+    try:
+        if stat_path(path) is None:
+            return
+        with learned_patterns_lock(persona_dir):
+            if stat_path(path) is None:  # another open moved it while this one waited
+                return
+            data, _ = read_bytes_stat(path)
+            with conn:
+                conn.execute("BEGIN IMMEDIATE")
+                digest = hashlib.sha256(data).hexdigest()
+                if conn.execute("INSERT OR IGNORE INTO imported_files VALUES (?)", (digest,)).rowcount:
+                    _copy_in(conn, _old_records(data, path))
+            stamp = _filename_safe_timestamp(datetime.now(UTC))
+            target = persona_dir / "damaged_files" / stamp / _ATTUNEMENT_DIR / path.name
+            taken = 0
+            while stat_path(target) is not None:  # replace_file overwrites
+                taken += 1
+                target = target.with_name(f"{path.name}-{taken}")
+            make_dirs(target.parent)
+            replace_file(path, target)  # atomic-write: ok -- moves the copied-in pattern file to damaged_files/, a rename of a finished file, not a write
+    except Exception:  # noqa: BLE001 - nothing here may reach the chat
+        log.warning("attunement: the old pattern file is not moved; it is tried again", exc_info=True)
 
 
 def validate_grounded(
