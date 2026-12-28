@@ -154,6 +154,7 @@ from brain.utils.sqlite_open import (
     look_before_connect,
     lost_changes,
     mark_repair_process,
+    may_pass,
     mended_words,
     move_database_aside,
     open_copy_source,
@@ -790,8 +791,9 @@ def _count_the_days(persona_dir: Path, aside: _KeptAside) -> None:
 def _still_damaged(persona_dir: Path, group: list[str]) -> bool:
     """Whether what the note names is still damaged, by the finders' own tests and with nothing changed but the mend of an
     index that they make (spec 8.5, build answer B55): missing or empty with a copy there, the integrity check, and the
-    counter against the change log and the pair record. A database that cannot be read does not pass; one that another
-    program holds raises, a failed attempt. For the pair the note's ``older`` then says what the look found."""
+    counter against the change log and the pair record. A database that cannot be read does not pass. One that another program
+    holds, or a fault that may pass (`may_pass`), raises: a failed attempt, so that it is looked at again, with the note kept.
+    For the pair the note's ``older`` then says what the look found."""
     damaged = False
     compared, lost = set(), []
     for name in group:  # both members of a pair are looked at
@@ -802,14 +804,16 @@ def _still_damaged(persona_dir: Path, group: list[str]) -> bool:
                 damaged = True
                 continue
         except (OSError, BrainIntegrityError, *integrity_retry.DATABASE_FAULTS) as exc:
-            if database_is_held(db, exc):
+            if database_is_held(db, exc) or may_pass(db, exc):
                 raise
             damaged = True
             continue
         try:
-            finding = lost_changes(db, database_is_held)  # an ``OSError`` (the pair record) is a failed attempt
+            # an ``OSError`` (the pair record) is a failed attempt; so is a passing fault at the log, which would else count
+            # as no log, and the database as sound
+            finding = lost_changes(db, lambda path, fault: database_is_held(path, fault) or may_pass(path, fault))
         except integrity_retry.DATABASE_FAULTS as exc:
-            if database_is_held(db, exc):
+            if database_is_held(db, exc) or may_pass(db, exc):
                 raise
             damaged = True
             continue

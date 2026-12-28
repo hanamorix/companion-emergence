@@ -2237,6 +2237,24 @@ def is_not_the_files_fault(exc: sqlite3.Error) -> bool:
     return isinstance(code, int) and code & 0xFF in _NOT_THE_FILES_FAULT
 
 
+def may_pass(path: Path, exc: BaseException) -> bool:
+    """True when ``exc``, met while ``path`` (a database or its change log) was looked at, is a fault from outside that a later
+    look may not meet: `is_not_the_files_fault` of the error or of an integrity check's cause, or too little memory for the
+    check. A disk error and "cannot open" can also come from a file that stays unreadable, so for those the file is read once
+    more (`brain.health.unreadable.read_fault`): one that does not read then is not a passing fault (#838 spec 8.7, B55)."""
+    from brain.health.anomaly import BrainIntegrityError
+    from brain.health.unreadable import read_fault
+
+    cause = exc.__cause__ if isinstance(exc, BrainIntegrityError) else exc
+    if isinstance(cause, MemoryError):
+        return True
+    if not is_not_the_files_fault(cause):
+        return False
+    if cause.sqlite_errorcode & 0xFF not in (sqlite3.SQLITE_IOERR, sqlite3.SQLITE_CANTOPEN):
+        return True
+    return read_fault(path) is None
+
+
 def replay_change_log(conn: sqlite3.Connection, db_path: str | Path, damaged: int | None) -> None:
     """Apply to ``conn``, a copy of ``db_path`` opened without recording, every change the database's log holds after the copy, in
     one transaction LEFT OPEN for the caller to commit (the pair is committed together or not at all).
@@ -2308,22 +2326,21 @@ def _check_log(log_path: Path, db_path: Path) -> None:
     is always mended). A held log propagates, and so does a mend's full or read-only disk; a log that cannot be opened is one
     that cannot be read (spec 8.7 (b))."""
     from brain.health.anomaly import BrainIntegrityError
+    from brain.health.unreadable import database_is_held
 
     found = stat_path(log_path)
     if found is None or found.size == 0:  # an empty file is no log, and a connect would delete the ``-wal`` beside it
         raise ReplayImpossibleError("the record of changes is missing")
     try:
         check_database_file(log_path, caller="replay", mends=db_path)
-    except BrainIntegrityError as exc:
-        if isinstance(exc.__cause__, sqlite3.Error) and is_lock_error(exc.__cause__):
-            raise exc.__cause__ from None
-        raise ReplayImpossibleError(f"the record of changes cannot be read: {exc.detail}") from exc
-    except integrity_retry.DATABASE_FAULTS as exc:
-        code = getattr(exc, "sqlite_errorcode", None)
-        cannot_open = isinstance(code, int) and code & 0xFF == sqlite3.SQLITE_CANTOPEN
-        if is_lock_error(exc) or (is_not_the_files_fault(exc) and not cannot_open):
-            raise
-        raise ReplayImpossibleError(f"the record of changes cannot be read: {exc}") from exc
+    except (BrainIntegrityError, *integrity_retry.DATABASE_FAULTS) as exc:
+        fault = exc.__cause__ if isinstance(exc, BrainIntegrityError) else exc  # the check raises SQLite's error as its cause
+        code = getattr(fault, "sqlite_errorcode", None)
+        cannot_open = isinstance(code, int) and code & 0xFF == sqlite3.SQLITE_CANTOPEN  # a folder where the log belongs, say
+        if database_is_held(log_path, exc) or (may_pass(log_path, exc) and not cannot_open):
+            raise fault from None
+        why = exc.detail if isinstance(exc, BrainIntegrityError) else exc
+        raise ReplayImpossibleError(f"the record of changes cannot be read: {why}") from exc
 
 
 def _replay_statements(

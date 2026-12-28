@@ -928,6 +928,114 @@ def test_a_start_without_entries_is_told(persona, starts, _no_real_stop, make, n
         assert str(kept) in info[kept.name[:-4]] and "Do this before " in info[kept.name[:-4]]
 
 
+def _sqlite_fault(code: int) -> sqlite3.OperationalError:
+    fault = sqlite3.OperationalError("injected")
+    fault.sqlite_errorcode = code
+    return fault
+
+
+def _refused_check(cause: int | Exception) -> BrainIntegrityError:
+    """As the integrity check raises it: the SQLite error, or the lack of memory, is the cause."""
+    refused = BrainIntegrityError("db", "injected")
+    refused.__cause__ = _sqlite_fault(cause) if isinstance(cause, int) else cause
+    return refused
+
+
+def _stays_unreadable(monkeypatch, path: Path) -> None:
+    """The plain read of ``path`` fails too: a fault that does not pass."""
+    real = unreadable.read_fault
+    monkeypatch.setattr(unreadable, "read_fault", lambda at: OSError(errno.EIO, "injected") if at == path else real(at))
+
+
+@pytest.mark.parametrize(
+    ("exc", "lasting"),
+    [
+        pytest.param(_refused_check(sqlite3.SQLITE_IOERR), False, id="ioerr"),
+        pytest.param(_sqlite_fault(sqlite3.SQLITE_FULL), False, id="full"),
+        pytest.param(_refused_check(MemoryError()), False, id="no-memory"),
+        pytest.param(_refused_check(sqlite3.SQLITE_IOERR), True, id="ioerr-unreadable"),
+    ],
+)
+def test_only_a_fault_that_stays_restores(persona, starts, _no_real_stop, monkeypatch, exc, lasting):
+    """#838 B55: a database that cannot be read is restored; a fault that may pass keeps the note and is looked at again."""
+    path = persona / "crystallizations.db"
+    _make_db(path)
+    assert db_copy.copy_databases(persona)
+    with closing(sqlite3.connect(path)) as conn, conn:
+        conn.execute("INSERT INTO t VALUES ('since the copy')")
+    _write_note(persona, [path.name])
+    real, left = db_repair.check_database_file, [1]
+
+    def faulty(looked_at, *args, **kwargs):
+        if Path(looked_at) == path and left[0]:  # the live file only, never a temp
+            left[0] -= 1
+            raise exc
+        return real(looked_at, *args, **kwargs)
+
+    monkeypatch.setattr(db_repair, "check_database_file", faulty)
+    if lasting:
+        _stays_unreadable(monkeypatch, path)
+    seen: list = []
+
+    db_repair.run_repair(persona, sleep=lambda _: seen.append(_note(persona)["state"]))
+
+    assert seen == ([] if lasting else ["failed"])
+    assert _old_rows(path) == ([("old",)] if lasting else [("old",), ("since the copy",)])
+    assert _note(persona) is None and len(starts) == 1
+
+
+def test_a_passing_fault_at_the_log_does_not_pass_an_older_database(persona, starts, _no_real_stop, monkeypatch):
+    """The compare takes a log it cannot read for no log: the database would then pass, and the note go."""
+    _remember(persona, "old")
+    assert db_copy.copy_databases(persona)
+    older = (persona / "memories.db").read_bytes()
+    _remember(persona, "newer")
+    _put_in_place(persona / "memories.db", older)
+    _new_process()
+    _write_note(persona)
+    real, left = sqlite_open._log_high_water, [1]
+
+    def faulty(conn, log):
+        if left[0]:
+            left[0] -= 1
+            raise _sqlite_fault(sqlite3.SQLITE_IOERR)
+        return real(conn, log)
+
+    monkeypatch.setattr(sqlite_open, "_log_high_water", faulty)
+    seen: list = []
+
+    db_repair.run_repair(persona, sleep=seen.append)
+
+    assert seen == [30.0]
+    assert _contents(persona) == ["newer", "old"]
+
+
+@pytest.mark.parametrize("lasting", [False, True], ids=["passing", "unreadable"])
+def test_a_fault_at_the_log_check_replays_the_log_unless_the_log_stays_unreadable(
+    persona, starts, _no_real_stop, monkeypatch, lasting
+):
+    _copied_persona(persona)
+    _damage(persona / "memories.db")
+    _write_note(persona)
+    real, left = sqlite_open.check_database_file, [1]
+
+    def faulty(looked_at, *args, **kwargs):
+        if Path(looked_at).name == "memories_changes.db" and kwargs.get("caller") == "replay" and left[0]:
+            left[0] -= 1
+            raise _refused_check(sqlite3.SQLITE_IOERR)
+        return real(looked_at, *args, **kwargs)
+
+    monkeypatch.setattr(sqlite_open, "check_database_file", faulty)
+    if lasting:
+        _stays_unreadable(monkeypatch, persona / dev_constants.CHANGE_LOG_DIRNAME / "memories_changes.db")
+    seen: list = []
+
+    db_repair.run_repair(persona, sleep=seen.append)
+
+    assert seen == ([] if lasting else [30.0])
+    assert _contents(persona) == (["old"] if lasting else ["newer", "old"])
+
+
 @pytest.mark.parametrize(
     ("module", "name", "exc", "notices", "noted"),
     [
