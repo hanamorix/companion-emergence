@@ -221,7 +221,10 @@ def _short(exc: object) -> str:
 
 
 def _report(path: Path, kind: str, exc: object, action: str) -> None:
-    """One WARNING per (path, kind) per throttle interval (#429's helper), DEBUG between; with traceback."""
+    """One WARNING per (path, kind) per throttle interval (#429's helper), DEBUG between; with traceback.
+
+    Here and in the lock warnings below the traceback shows no messages (#1049): the caller may be handling another error,
+    whose message can quote private text. This error's own message is in the line."""
     warn_throttled(
         logger,
         f"json_io:{path}:{kind}",
@@ -231,6 +234,7 @@ def _report(path: Path, kind: str, exc: object, action: str) -> None:
         _short(exc),
         action,
         exc_info=isinstance(exc, BaseException),
+        exc_message=False,
     )
 
 
@@ -401,6 +405,7 @@ def _heal_guard(path: Path) -> Iterator[bool]:
             "could not take the lock for %s (%s); continuing without it",
             path,
             _short(exc),
+            exc_message=False,
         )
     with stack:
         yield locked
@@ -876,8 +881,8 @@ def _verify(path: Path, text: str, has_backups: bool, after_save) -> bool:
                 path, bak1.read_bytes().decode("utf-8"), keep_backups=False, newline="\n"
             )
             logger.error("restored %s from %s", path, bak1.name)
-        except (OSError, UnicodeDecodeError):
-            logger.exception("could not restore %s from %s", path, bak1.name)
+        except (OSError, UnicodeDecodeError) as exc:  # no traceback: see _report (#1049)
+            logger.error("could not restore %s from %s (%s)", path, bak1.name, _short(exc))
     return False
 
 
@@ -1324,6 +1329,7 @@ def _append_payload(
                     "could not take the lock for %s (%s); continuing without it",
                     path,
                     _short(exc),
+                    exc_message=False,
                 )
                 acquired = True
         with stack:
