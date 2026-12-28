@@ -19,12 +19,13 @@ import subprocess
 import sys
 from collections.abc import Callable, Iterator
 from contextlib import closing
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from functools import partial
 from pathlib import Path
 from unittest.mock import Mock
 
 import pytest
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 from brain import dev_constants
 from brain.bridge import daemon, db_repair, stop_everything
@@ -33,7 +34,12 @@ from brain.forgetting import graveyard
 from brain.forgetting.salience import SalienceInputs
 from brain.health import damage_note, db_copy, question_notice
 from brain.health.anomaly import BrainIntegrityError
+from brain.kindled_link.gate import GateDecision
+from brain.kindled_link.identity import KindledIdentity
+from brain.kindled_link.protocol import sign_envelope
+from brain.kindled_link.session import complete_session, on_session_open, open_session
 from brain.kindled_link.store import KindledLinkStore
+from brain.kindled_link.tick import run_kindled_link_tick
 from brain.memory import db_health, known_names
 from brain.memory.clustering import run_clustering_pass
 from brain.memory.embeddings import resolve_embedding_model_id
@@ -2726,3 +2732,62 @@ def test_a_copy_that_offers_nothing_asks_nothing_and_stops_nothing(persona, star
     log = (persona / dev_constants.HEARTBEAT_LOG_NAME).read_text(encoding="utf-8")
     rows = {"nothing-new": 0, "damaged": 2, "unreadable": 1, "uncomparable": 2}[copies]
     assert log.count("the app cannot tell what it holds") == rows
+
+
+@pytest.mark.parametrize("way", ["restore", "salvage"])
+def test_a_repair_of_the_links_sends_nothing_until_a_link_is_resumed(persona, starts, _no_real_stop, monkeypatch, way):
+    """#838 B103. The relay ignores every ack: it serves an old reply leg and an undated opening at each fetch."""
+    db = persona / "kindled_link" / "kindled_link.db"
+    db.parent.mkdir()
+    me, her = (KindledIdentity(Ed25519PrivateKey.generate()) for _ in range(2))
+    then = datetime.now(UTC) - timedelta(minutes=10)
+    with closing(KindledLinkStore(db)) as mine, closing(KindledLinkStore(":memory:")) as hers:
+        for store, peer, state in [(hers, me, "paired"), (mine, her, "paired")] + [
+            (mine, KindledIdentity(Ed25519PrivateKey.generate()), s) for s in ("pending_remote", "revoked", "blocked")
+        ]:
+            store.upsert_peer(peer_id=peer.key_id, identity_pub_hex=peer.public_bytes.hex(), fingerprint=state,
+                              consent_state=state, relay_url="r", relay_mailbox="m", now=then)  # fmt: skip
+        reply = on_session_open(hers, her, envelope=open_session(mine, me, peer_id=her.key_id, now=then), now=then)
+        complete_session(mine, me, reply_envelope=reply, now=then)
+        undated = open_session(hers, her, peer_id=me.key_id, now=then) | {"created_at": "soon"}
+        undated["signature"] = sign_envelope(undated, her)
+        mine.save_draft(peer_id=her.key_id, session_id=reply["session_id"], payload_json='{"body": "b"}', now=then)
+        mine.queue_rotation_notice(her.key_id, '{"expires_at": "2999-01-01T00:00:00Z"}', then)
+    _new_process()
+    if way == "restore":
+        assert db_copy.copy_databases(persona)
+        db.write_bytes(GARBAGE)
+    else:
+        _bad_index(db, "sqlite_autoindex_transcript_1")
+    damaged, hold, unchanged = db.read_bytes(), KindledLinkStore.hold_links, []
+
+    def fails_once(store, now):
+        if not unchanged:
+            raise OSError("injected")
+        return hold(store, now)
+
+    monkeypatch.setattr(KindledLinkStore, "hold_links", fails_once)
+    _write_note(persona, ["kindled_link/kindled_link.db"])
+    waits = [lambda: _press(persona, "yes", 1)] if way == "salvage" else []
+
+    db_repair.run_repair(persona, sleep=_user(*waits, lambda: unchanged.append(db.read_bytes() == damaged)))
+
+    assert unchanged == [True] and _note(persona) is None
+    _new_process()
+    pushed: list[dict] = []
+    relay = Mock(push=pushed.append, fetch=lambda: [{"id": "1", "envelope": reply}, {"id": "2", "envelope": undated}])
+    with closing(KindledLinkStore(db)) as mine:
+        tick = partial(run_kindled_link_tick, persona, store=mine, identity=me, relay_client=relay, provider=Mock(),
+                       config=Mock(kindled_link_enabled=True), throttle=Mock(should_yield=lambda: False),
+                       gate=Mock(review=lambda *a, **k: GateDecision(action="send")))  # fmt: skip
+        tick(now=datetime.now(UTC))
+        states = dict(_query(db, "SELECT fingerprint, consent_state FROM peers"))
+        assert states == {"paired": "paused", "pending_remote": "revoked", "revoked": "revoked", "blocked": "blocked"}
+        assert pushed == [] and not mine.get_pending_drafts()
+        mine.set_consent(her.key_id, "paired", datetime.now(UTC))
+        tick(now=datetime.now(UTC) + timedelta(hours=1))
+        assert _query(db, "SELECT COUNT(*) FROM session_keys") == [(0,)], "neither handshake was taken for an opening"
+    notice, opening = pushed
+    assert "session_open" not in notice and opening["session_id"] not in (reply["session_id"], undated["session_id"])
+    (told,) = question_notice.read(persona)["info"]
+    assert ("put back as they were on" if way == "restore" else "rebuilt from a damaged file") in told["why"]

@@ -30,6 +30,7 @@ from brain.kindled_link.protocol import (
     parse_session_open,
 )
 from brain.kindled_link.store import KindledLinkStore
+from brain.utils.time import lenient_utc
 
 # Default TTL for session_open envelopes (7 days, matching the spec examples).
 _SESSION_OPEN_TTL = timedelta(days=7)
@@ -100,7 +101,8 @@ def on_session_open(
 
     Verify the initiator's leg-1 envelope, derive the session key, persist it,
     create the sessions row, and return the leg-2 reply envelope.
-    Returns None on any reject (unknown peer, bad signature, already established).
+    Returns None on any reject (unknown peer, bad signature, no readable time or one before the last repair, already
+    established).
     """
     initiator_peer_id = envelope.get("sender_key_id")
     session_id = envelope.get("session_id")
@@ -114,6 +116,12 @@ def on_session_open(
     parsed, reason = parse_session_open(envelope, sender_pub=sender_pub, now=now)
     if reason is not None:
         return None  # Reject (bad sig / expired / malformed)
+
+    # From before a repair put this database back (#838 B103), or with no readable signed time: refused. An old reply leg
+    # comes here too, because the repair deleted its pending handshake.
+    signed, held = lenient_utc(envelope.get("created_at")), lenient_utc(store.links_held_at())
+    if signed is None or (held is not None and signed < held):
+        return None
 
     # Clobber guard: if already established, return None (idempotent ignore).
     if store.get_session_key(initiator_peer_id, session_id) is not None:

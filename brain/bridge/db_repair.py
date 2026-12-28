@@ -103,9 +103,11 @@ from brain.health.db_copy import record_entry
 from brain.health.json_io import JsonFileError, Recovery, read_json, write_json
 from brain.health.report import report_anomaly, report_io_fault
 from brain.health.unreadable import database_is_held
+from brain.kindled_link.store import KindledLinkStore
 from brain.memory.hebbian import HebbianMatrix
 from brain.memory.store import MemoryStore
 from brain.paths import kindled_name
+from brain.persona_config import PersonaConfig
 from brain.recovery import engine as recovery
 from brain.utils.atomic_write import copy_synced, fsync_dir
 from brain.utils.damaged_files import (
@@ -181,6 +183,8 @@ from brain.utils.time import (
 logger = logging.getLogger(__name__)
 
 _TEMP_SUFFIX = ".restore.tmp"  # ends in neither .db nor .db.bak1, so the walk of the databases skips it
+_LINK_DATABASE = "kindled_link/kindled_link.db"
+_LINKS_HELD = "; every link in it that could send is paused before it is put in place"  # the row's words (#838 B103)
 
 
 class _NoVerifiedCopyError(Exception):
@@ -1149,11 +1153,16 @@ def _salvage(
         # The kept files are dated from the swap, not from the start of a repair that may have waited for days: the 14 days
         # they are kept (spec 5.3) go by the folder's name.
         stamp = _filename_safe_timestamp(datetime.now(UTC))
+        for _, found, _, _ in ready:  # before the first swap: a failure swaps nothing
+            if _LINK_DATABASE in found:
+                _hold_links(found[_LINK_DATABASE])
         for group, found, _, _ in ready:
             damage_note.set_begun(persona_dir, group)
             if group == list(PAIR_DATABASES):
                 offer.from_copy(found, stamp)
             _swap_salvaged(persona_dir, group, found, stamp, offer.aside)
+            if _LINK_DATABASE in found:
+                _tell_of_links(persona_dir)
             restored.update(group)  # done: a retry of a later step does not salvage it again
             _leave_the_note(persona_dir, group)
         for path, _ in _salvage_answers(persona_dir):
@@ -1552,6 +1561,8 @@ def _ask_to_salvage(
         if answer == "yes" or (answer == "no" and no_goes_on):
             for name in names if answer == "yes" else ():
                 detail = "you agreed to use what can be read in place of the damaged database"
+                if name == _LINK_DATABASE:
+                    detail += _LINKS_HELD
                 _report(persona_dir, name, "salvage_agreed", detail)
             damage_note.set_state(persona_dir, "restoring")  # the answer is taken (spec 8.5)
             return answer
@@ -1759,6 +1770,7 @@ def _restore(
         for name, db in zip(names, databases, strict=True)
     }
     found = None
+    links = _hold_links(temps[0]) if names == [_LINK_DATABASE] else None  # before anything is moved: a failure swaps nothing
     stamp = aside.folder(persona_dir, databases) or stamp
     if offer is not None:
         if pair and lost is None:
@@ -1791,7 +1803,11 @@ def _restore(
             if where_kept is not None and stat_path(where_kept) is not None:
                 kept = where_kept.relative_to(persona_dir).as_posix()
                 detail += f"; the damaged file is kept at {kept}{until_words(kept)}"
+        if links is not None:
+            detail += _LINKS_HELD
         _report(persona_dir, name, action or usual, detail)
+        if links is not None:
+            _tell_of_links(persona_dir, links, copied)
         if name == older:
             _tell_of_older(persona_dir, name, where, copied, lost)  # before the logs go and before the note does
     if lost is not None:
@@ -1927,6 +1943,48 @@ def _tell_of_older(persona_dir: Path, name: str, where: str, copied: str, lost: 
         question_notice.add_info(persona_dir, name, why, repaired=True, found_at=found_at)
     except (OSError, ValueError) as exc:  # json-io: ok -- #838 spec 6.5: the notice does not hold up the repair
         logger.warning("could not tell the user that %s of %s was older (%s)", name, persona_dir.name, exc)
+
+
+def _hold_links(temp: Path) -> int:
+    """Make ``temp``, a copy or a salvage of the peer-link database, safe to put in place: nothing in it can be sent on until the
+    user resumes a link (#838 B103). Returns how many links it holds. Any failure is the attempt's."""
+    with closing(KindledLinkStore(temp, integrity_check=False)) as store:  # its layout step adds what an older file lacks
+        return store.hold_links(datetime.now(UTC))
+
+
+def _tell_of_links(persona_dir: Path, links: int = 0, copied: str | None = None) -> None:
+    """The window's information notice after the peer-link database was put back (#838 B103): from the copy of ``copied``, or
+    with None from a salvage. After a restore without a link only while the settings show use, so that links made after the copy
+    do not vanish without a word. A notice that cannot be written is logged: the repair goes on."""
+    try:
+        if copied is not None and not links:
+            try:
+                config = PersonaConfig.load(persona_dir / "persona_config.json", persona_dir=persona_dir)
+                if not (config.kindled_link_enabled or config.kindled_relay_url):
+                    return
+            except (OSError, ValueError):  # json-io: ok -- #838 B103: a file that cannot be read counts as use
+                pass  # accepted (P4): a damaged one with no backup reads as the defaults, so as no use
+        whose = f"{kindled_name(persona_dir)}'s links to other kindled were"
+        paused = (
+            "Every link that could send is now paused: nothing is sent to it, and messages from it are not kept. Open Kindled "
+            "Links, resume each link you still want and block the rest."
+        )
+        if copied is not None:
+            why = (
+                f"{whose} put back as they were on {local_display(copied)}. Anything you changed after that is gone, so a link "
+                f"you have since blocked or revoked may show only as paused. {paused} A link made after that time, or still "
+                "being set up then, has to be made again."
+            )
+        else:
+            why = (
+                f"{whose} rebuilt from a damaged file and may be missing recent changes, so a link you have blocked or revoked "
+                f"may show only as paused. {paused} A link that could not be read, or was still being set up, has to be made "
+                "again."
+            )
+        found_at = damage_note.noted_field(persona_dir, "found_at")
+        question_notice.add_info(persona_dir, _LINK_DATABASE, why, repaired=True, found_at=found_at)
+    except (OSError, ValueError) as exc:  # json-io: ok -- #838 spec 6.5: the notice does not hold up the repair
+        logger.warning("could not tell the user about the links of %s (%s)", persona_dir.name, exc)
 
 
 def _logs_there(databases: list[Path]) -> list[Path]:

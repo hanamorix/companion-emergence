@@ -31,6 +31,7 @@ from brain.health.anomaly import BrainIntegrityError
 from brain.memory import db_health
 from brain.memory.hebbian import HebbianMatrix
 from brain.memory.store import Memory, MemoryStore
+from brain.persona_config import PersonaConfig
 from brain.utils import log_throttle, sqlite_open
 from brain.works.store import WorksStore
 from tests.dry_run_support import bad_error_text
@@ -263,9 +264,12 @@ def test_another_database_is_restored_alone(persona, starts, _no_real_stop, name
     assert db_copy.copy_databases(persona)
     _damage(path)
     _write_note(persona, [name])
+    PersonaConfig(kindled_relay_url="r").save(persona / "persona_config.json")
 
     db_repair.run_repair(persona, sleep=_no_sleep)
 
+    told = [entry["file"] for entry in question_notice.read(persona)["info"]]
+    assert told == [name] * name.startswith("kindled_link/"), "links are in use, so a copy without one is told (B103)"
     with closing(sqlite3.connect(path)) as conn:
         assert conn.execute("SELECT x FROM t").fetchall() == [("old",)]
     assert [kept.read_bytes() for kept in _kept(persona, name)] == [GARBAGE]

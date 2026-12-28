@@ -14,7 +14,7 @@ from pathlib import Path
 
 from brain import dev_constants
 from brain.utils.sqlite_open import open_store_connection
-from brain.utils.time import lenient_utc
+from brain.utils.time import iso_utc, lenient_utc
 
 
 def kindled_db_path(persona_dir) -> Path:
@@ -660,6 +660,43 @@ class KindledLinkStore:
         )
         self._conn.commit()
         return mbx
+
+    # --- a copy or a salvage that is about to be put back (#838 B103) ---
+    def hold_links(self, now: datetime) -> int:
+        """Cut every link of this database off until the user resumes it, and return how many it holds. For the repair, on the
+        file it is about to put in place: a block made since may be missing in it, and its session keys come with sequence
+        numbers that may be used up. In one transaction: the session keys, unended sessions, half-done handshakes and pending
+        drafts go; a paired peer is paused, and any other that is not paused, revoked or blocked is revoked. The time stays,
+        so that a handshake signed before it opens no session (`session.on_session_open`).
+
+        Accepted edges (#838 B103, P4). In the first two, messages with that peer are lost until a new session opens, which may
+        not happen by itself; no key or number is used again and nothing is disclosed:
+        - a handshake from before, from a peer whose clock is ahead by more than its age here, gets in when a relay serves it again;
+        - a peer that answers only now an opening of ours from before: its answer reads as an opening of its own;
+        - a peer whose clock is behind has its openings refused for that long, and with our clock ahead now, every peer's until
+          that time; ours still work;
+        - a link has to be made again when the peer's notice of its new key came while it was paused, when our key changes
+          while it is paused, or when a queued notice of ours runs out (7 days)."""
+        with self._conn as conn:
+            conn.execute("DELETE FROM session_keys")
+            conn.execute("DELETE FROM pending_handshakes")
+            conn.execute("DELETE FROM sessions WHERE state <> 'ended'")
+            conn.execute("DELETE FROM outbound_drafts WHERE status = 'pending'")
+            conn.execute(
+                "UPDATE peers SET updated_at = ?, "
+                "consent_state = CASE consent_state WHEN 'paired' THEN 'paused' ELSE 'revoked' END "
+                "WHERE consent_state NOT IN ('paused', 'revoked', 'blocked')",
+                (now.isoformat(),),
+            )
+            conn.execute(
+                "INSERT OR REPLACE INTO local_identity (key, value) VALUES ('links_held_at', ?)", (iso_utc(now),)
+            )
+        return self._conn.execute("SELECT COUNT(*) FROM peers").fetchone()[0]
+
+    def links_held_at(self) -> str | None:
+        """When a repair last held the links (:meth:`hold_links`), or None."""
+        row = self._conn.execute("SELECT value FROM local_identity WHERE key = 'links_held_at'").fetchone()
+        return row["value"] if row else None
 
     # --- pending_handshakes (Phase 7a T2.5 — 3-leg session handshake) ---
 
