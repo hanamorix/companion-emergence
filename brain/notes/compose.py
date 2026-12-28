@@ -35,6 +35,8 @@ def build_note_prompt(*, persona_name: str, user_name: str, dreams_summary: str,
 
 
 def parse_note(raw: str) -> Note:
+    # Accepted rare cases of the shared reader (#1058): it refuses a note sent inside an array or cut by a fence quoted in
+    # its body, and of two fenced objects it takes the first.
     try:
         data = loads_json_object(raw)
     except ValueError as exc:

@@ -537,7 +537,7 @@ class ResearchEngine:
             return eligible[0], ""
         try:
             data = json.loads(extract_json_object(raw), strict=False)
-            why =str(data.get("why", "")).strip()[:280]
+            why = str(data.get("why", "")).strip()[:280]
             choice = data.get("choice")
             if choice is None:
                 return None, why
