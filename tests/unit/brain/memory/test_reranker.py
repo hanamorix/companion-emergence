@@ -2672,6 +2672,7 @@ def _rerank_call_sites(root=None) -> dict[tuple[str, str], int]:
     return found
 
 
+@pytest.mark.reads_source(reason="walks the AST of all of brain/ for the rerank call sites")
 def test_the_rerank_call_sites_are_exactly_the_audited_set() -> None:
     found = _rerank_call_sites()
     assert found == _RERANK_CALL_SITES, (
