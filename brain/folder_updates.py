@@ -57,6 +57,11 @@ def run_due_updates(persona_dir: Path) -> None:
     path = persona_dir / "persona_config.json"
     try:
         folder_number = PersonaConfig.load(path).last_main_number
+        from brain.cli import _run_model_migration  # in the function: brain.cli imports this module
+
+        # Before any save: a save gives the file a new modified time, which the decision may go by.
+        if _run_model_migration():
+            raise RuntimeError("the model migration's decision is still owed")
         for update in _due(folder_number):
             update(persona_dir)
         if stat_path(path) is not None:

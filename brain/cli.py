@@ -2964,28 +2964,35 @@ def _model_show_handler(args: argparse.Namespace) -> int:
     if (get_home() / LEGACY_FILE_NAME).exists():
         print(
             f"note: an old {LEGACY_FILE_NAME} is still in the data folder; it is folded into tunables.toml the next time a "
-            "bridge starts or `nell model set`, `set-tier`, `clear-tier` or `init` runs"
+            "bridge starts or `nell model set`, `set-tier`, `clear-tier` or `init` runs, or `nell dream`, `heartbeat`, "
+            "`reflex`, `research`, `soul review` or `chat --no-bridge` runs for a persona whose bridge has not started "
+            "since an app update"
         )
     if pending_legacy():
         print(
             "note: a persona still holds a model from before this setting was shared; it is moved into the "
             "shared setting (where the setting still equals the shipped default) the next time `nell model set`, "
-            "`set-tier`, `clear-tier` or `init` runs, or that persona's bridge starts"
+            "`set-tier`, `clear-tier` or `init` runs, or that persona's bridge starts, or `nell dream`, `heartbeat`, "
+            "`reflex`, `research`, `soul review` or `chat --no-bridge` runs for a persona whose bridge has not started "
+            "since an app update"
         )
     return 0
 
 
-def _run_model_migration() -> None:
-    """Bring older settings forward before a write command changes anything (each step is a no-op once done): the old
-    JSON settings file, if there is one, is folded into tunables.toml (all-or-nothing from here: this command registers only the keys it
-    imported, so the bridge finishes a fold this command cannot), then a persona's saved model moves into the
-    install-wide setting."""
+def _run_model_migration() -> bool:
+    """Bring older settings forward before a write command or the one-time updates step (#594) changes anything (each
+    step is a no-op once done): the old JSON settings file, if there is one, is folded into tunables.toml (all-or-nothing
+    from here: this command registers only the keys it imported, so the bridge finishes a fold this command cannot), the
+    settings file is synced, then a persona's saved model moves into the install-wide setting. True while the decision on
+    that move is still owed."""
     from brain.model_migration import migrate_persona_models
     from brain.paths import get_home
+    from brain.tunables import sync_file
     from brain.tunables_migration import migrate_legacy_json
 
     migrate_legacy_json(get_home(), complete_registry=False)
-    migrate_persona_models(get_home(), None)
+    sync_file()  # a model setting nobody changed is at today's default when the decision compares it
+    return migrate_persona_models(get_home(), None)
 
 
 def _model_write(updates: dict[str, str | None]) -> dict[str, str] | None:

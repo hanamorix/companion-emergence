@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import json
+import os
 
 import pytest
 
-from brain import folder_updates
+from brain import folder_updates, paths, tunables
+from brain.bridge.model_tier import model_for_tier
+from brain.model_migration import migrate_persona_models
 
 
 @pytest.mark.parametrize(
@@ -57,3 +60,31 @@ def test_run_due_updates(tmp_path, monkeypatch, caplog, app, config, updates, ra
         assert path.read_bytes() == before  # nothing written
     failed = "fail" in updates or config == "unreadable"
     assert ("did not finish" in caplog.text) == failed
+
+
+@pytest.mark.parametrize("settings", [None, "not [ toml"], ids=["started-wins", "settings-unreadable"])
+def test_the_model_migration_decides_before_the_step_writes(monkeypatch, caplog, settings) -> None:
+    """The step's save gives a file a new modified time, which the decision goes by when there is no last_opened_at."""
+
+    def persona(name, **config):
+        persona_dir = paths.get_persona_dir(name)
+        persona_dir.mkdir(parents=True)
+        (persona_dir / "persona_config.json").write_text(json.dumps({"provider": "claude-cli", **config}))
+        return persona_dir
+
+    persona("started", model="claude-sonnet-4-6", last_opened_at="2026-01-01T00:00:00Z")
+    never = persona("never-started", model="opus")
+    os.utime(never / "persona_config.json", (1_600_000_000, 1_600_000_000))  # older than the other's last start
+    if settings is not None:
+        tunables._file_path().write_text(settings)
+    monkeypatch.setattr(folder_updates, "APP_NUMBER", 9)
+
+    folder_updates.run_due_updates(never)
+    migrate_persona_models(paths.get_home(), never)  # a brain start comes after the step
+
+    number = json.loads((never / "persona_config.json").read_text()).get("last_main_number")
+    if settings is None:
+        assert (model_for_tier("interactive-chat"), number) == ("claude-sonnet-4-6", 9)
+    else:
+        assert number is None
+        assert "did not finish" in caplog.text
