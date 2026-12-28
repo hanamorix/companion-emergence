@@ -410,12 +410,13 @@ def _rebuild_progress_line(record: dict | None) -> str | None:
 @contextmanager
 def _runtime_log(persona_dir: Path) -> Iterator[None]:
     """Let the log lines written inside the ``with`` reach the runtime log (HS4, HS5 of #633, B59 HQD (iii)): the one place a start
-    attaches and detaches the transient handler. Used by the rebuild step, the need check's failure line and the failed-stop line.
+    attaches and detaches the transient handler. Used by the rebuild step, the one-time updates (#594), the failure lines of
+    both need checks and the failed-stop line.
 
     The transient handler (no file held open) is attached only when no persistent handler for the log is attached, and removed
-    again on the way out, an exception included. ``runner`` is imported here, not at module level, so a start with no rebuild never
-    loads the bridge stack. The lines are best effort: when the import (or the attach) fails nothing is attached, the lines go
-    unlogged and the body runs as if the log were not there.
+    again on the way out, an exception included. ``runner`` is imported here, not at module level, so a start with nothing to
+    rebuild or update never loads the bridge stack. The lines are best effort: when the import (or the attach) fails
+    nothing is attached, the lines go unlogged and the body runs as if the log were not there.
     """
     try:
         from brain.bridge import runner
@@ -736,7 +737,8 @@ def run_update_step(persona_dir: Path) -> int | None:
 
     Accepted limits: a brain that is already running reads main's number only at its next start, so until then these
     commands run with the new files; a command typed while a brain is starting can be refused and is typed again, and a
-    start made while a command runs its updates finds the lock held in the same way.
+    start made while a command runs its updates finds the lock held in the same way. Also accepted until #388: the
+    other typed commands, and a brain start's own running-brain and rebuild checks, run before the updates do.
     """
     if state_file.is_running(persona_dir) or not _update_needed(persona_dir):
         return None
