@@ -1,7 +1,8 @@
-"""#838 step 36 (spec 8.13, S73, acceptance A-61): the graveyard guard.
+"""#838 step 36 (spec 8.13, S73, acceptance A-61), narrowed by B108: the graveyard guard.
 
-A memory that returns after a restore (the replay could not run) and is forgotten again gets no second line in
-``forgotten_memories.jsonl``; the first line stays as it is; the graveyard's ids are read once per forgetting pass.
+A memory that returns after a restore (the replay could not run) and is forgotten again gets a second line in
+``forgotten_memories.jsonl`` only if its text differs, and only the newest line is read; the graveyard is read once per
+forgetting pass.
 """
 
 from __future__ import annotations
@@ -96,7 +97,7 @@ def count_reads(monkeypatch):
     return calls
 
 
-def test_c1_a_returned_memory_forgotten_again_gets_no_second_line(tmp_path, count_reads):
+def test_c1_a_returned_memory_forgotten_again_with_another_text_is_shown_once_with_the_newer(tmp_path, count_reads):
     persona = _persona(tmp_path, ["mem_a", "mem_b"])
     assert _append(persona, "mem_a") is True  # the line from its first forgetting, before the restore
     before = _lines(persona)
@@ -108,8 +109,9 @@ def test_c1_a_returned_memory_forgotten_again_gets_no_second_line(tmp_path, coun
     assert summary["lost"] == 2
     after = _lines(persona)
     assert after[0] == before[0]  # the first line is untouched
-    assert _ids(persona) == ["mem_a", "mem_b"]  # one line for mem_a, one for the newly forgotten mem_b (C3)
-    assert _remaining(persona) == set()  # the delete happens whether or not a line was written
+    assert _ids(persona) == ["mem_a", "mem_a", "mem_b"]  # "faded" is not the text of mem_a's first line
+    assert [(e["memory_id"], e["summary"]) for e in graveyard.read_all(persona)] == [("mem_a", "faded"), ("mem_b", "faded")]
+    assert _remaining(persona) == set()
 
 
 @pytest.mark.no_base_failure(reason="control arm: a first forgetting wrote its line before the guard too; the guard must not remove it")
@@ -148,14 +150,26 @@ def test_c4_append_writes_no_line_for_a_held_id_and_returns_false(tmp_path):
     assert _lines(tmp_path) == first
 
 
-def test_c4_a_supplied_set_is_used_without_a_read_and_a_written_id_joins_it(tmp_path, count_reads):
-    held: set[str] = set()
+def test_c4_a_supplied_map_is_used_without_a_read_and_a_written_text_joins_it(tmp_path, count_reads):
+    held: dict[str, str] = {}
     assert _append(tmp_path, "mem_a", held=held) is True
-    assert held == {"mem_a"}
+    assert held == {"mem_a": "body of mem_a"}
     assert _append(tmp_path, "mem_a", held=held) is False
-    assert _append(tmp_path, "mem_z", held={"mem_z"}) is False  # a held id in the supplied set is not written
     assert count_reads == []
     assert _ids(tmp_path) == ["mem_a"]
+
+
+def test_only_the_last_line_of_an_id_is_read_and_searched(tmp_path):
+    lines = [
+        {"memory_id": "mem_a", "summary": "walrus", "forgotten_at_iso": "2026-02-02"},
+        {"memory_id": "mem_a", "summary": "otter", "forgotten_at_iso": "2026-01-01"},  # last in the file, dated earlier
+        {"summary": "no id"},
+        {"memory_id": 7, "summary": "not text"},
+        {"memory_id": 7, "summary": "not text"},
+    ]
+    (tmp_path / GRAVEYARD_FILENAME).write_text("".join(json.dumps(line) + "\n" for line in lines), encoding="utf-8")
+    assert graveyard.read_all(tmp_path) == lines[1:]
+    assert graveyard.search(tmp_path, "walrus otter") == [lines[1]]
 
 
 def test_c5_a_graveyard_that_cannot_be_read_skips_the_guard_and_reports_once(tmp_path, count_reads):

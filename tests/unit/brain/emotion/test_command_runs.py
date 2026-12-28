@@ -5,7 +5,7 @@ when the record names this process; a failed write is logged and the command goe
 records of other commands that may be alive: only `<pid>.json` names count (digits that parse as a pid), a record named for this
 process is left out by its name before it is read, a readable record with a dead writer is deleted, a record that cannot be read
 (an I/O fault, not a JSON object, no usable pid) is decided by the pid in its file name (dead: deleted; alive or undecidable: kept
-and returned marked unreadable with pid and path), a failed delete is logged and that record skipped, and an unlistable folder
+and returned marked unreadable with pid and path; an empty file is deleted either way), a failed delete is logged and that record skipped, and an unlistable folder
 raises (B58 HQB Q1). Nothing calls `register_command_run` in production yet (a later step). Synthetic personas only.
 """
 
@@ -207,11 +207,19 @@ def test_an_unreadable_record_or_one_with_no_usable_pid_of_a_dead_writer_is_dele
     assert not path.exists()
 
 
+def test_an_empty_record_whose_file_name_pid_is_alive_is_deleted(
+    persona: Path, live_other: subprocess.Popen, caplog: pytest.LogCaptureFixture
+) -> None:
+    path = _put(persona, live_other.pid, "")
+    assert engine_files.live_command_runs(persona) == []
+    assert not path.exists()
+    assert len(_logged(caplog, "empty command run record")) == 1
+
+
 @pytest.mark.parametrize(
     "content",
     [
         "this is not json {",
-        "",
         "[1, 2, 3]",
         '"a string"',
         {"version": 1, "pid_token": "t", "persona": "nell"},

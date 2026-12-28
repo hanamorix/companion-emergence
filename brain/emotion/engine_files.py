@@ -474,7 +474,7 @@ def _notice_failed(persona_dir: Path, stage: str, exc: BaseException) -> None:
 # ends each command named there (``kill.kill_command``), because no other mechanism finds a running command. Like the progress
 # record these are outside the engine lock and are not memory: a failed write or delete is logged and the step goes on. A record that
 # cannot be read is never dropped while the pid in its file name may be alive: the reader returns it marked ``UNREADABLE_RUN_KEY``
-# and the start fails naming its path (B58 HQB Q1).
+# and the start fails naming its path (B58 HQB Q1). An empty file is the exception: no running command leaves one, so it is deleted.
 
 _COMMAND_RUN_FORMAT_VERSION = 1
 
@@ -508,7 +508,8 @@ def register_command_run(persona_dir: Path) -> None:
         pid=process_identity.own_pid(), pid_token=process_identity.own_token(), persona=persona_dir.name
     )
     try:
-        write_json(command_run_path(persona_dir, record["pid"]), record, indent=2, sort_keys=True, fsync=False, mode=0o600)
+        # fsync, so that a power cut does not leave the record empty
+        write_json(command_run_path(persona_dir, record["pid"]), record, indent=2, sort_keys=True, fsync=True, mode=0o600)
     except Exception as exc:  # noqa: BLE001 - a run record must never fail the command it describes
         warn_throttled(
             logger,
@@ -566,14 +567,14 @@ def _unreadable_run(pid: int, path: Path) -> dict[str, Any]:
 
 
 def _delete_dead_run(path: Path) -> None:
-    """Delete the record of a dead writer; a delete that fails is logged and the record skipped (it names nothing alive)."""
+    """Delete an empty record or a dead writer's; a delete that fails is logged and the record skipped (it names nothing alive)."""
     try:
         file_ops.delete_file(path)
     except Exception as exc:  # noqa: BLE001 - one record that cannot be deleted must not stop the others
         warn_throttled(
             logger,
             f"command-run:delete:{path}",
-            "emotion engine: could not delete the command run record %s of a command that has ended (%s: %s); skipped",
+            "emotion engine: could not delete the command run record %s, which names no running command (%s: %s); skipped",
             path,
             type(exc).__name__,
             exc,
@@ -585,7 +586,9 @@ def live_command_runs(persona_dir: Path) -> list[dict[str, Any]]:
     """The run records of the other commands that may be alive, in file-name order.
 
     Only names of the form ``<pid>.json`` are records. A record named for this process's own pid is left out by its name, before
-    it is read, so a command never refuses against its own record. A record that reads as a JSON object with a usable pid is
+    it is read, so a command never refuses against its own record. A regular file of no bytes is deleted, with a log line, also
+    before it is read (the read would rewrite it to ``{}``): a record is written whole and then put in place, so no running
+    command leaves one. A record that reads as a JSON object with a usable pid is
     decided by that pid: a dead writer (``holder_alive``) has the record deleted, a live one is returned as written (this process's
     own identity is left out here too). Any other record, one that cannot be read (an I/O fault, a folder with the name), is not a JSON
     object, or has no usable pid, is decided by the pid in its FILE NAME: dead, it is deleted; alive, or undecidable, it is kept
@@ -598,7 +601,9 @@ def live_command_runs(persona_dir: Path) -> list[dict[str, Any]]:
 
     Accepted edge (P4, B58 HQB Q1, B60 HQT): an unreadable record, or a readable one with no token (a command that could not read
     its own identity), whose pid was reused by an unrelated live process blocks starts until that process exits or the user removes
-    the file the caller's line names.
+    the file the caller's line names. That covers an empty record already rewritten to ``{}``, not one still empty.
+
+    Accepted edge (P4, B108): a new command given the same pid could write its record between the size look and the delete.
 
     Accepted edge (P4, B58 HQB Q2): a person runs one of the six commands by hand inside a shell spawned from another registered
     command. The step's ``kill.kill_command`` then suspends every descendant of the outer command, the inner command included, so
@@ -616,6 +621,16 @@ def live_command_runs(persona_dir: Path) -> list[dict[str, Any]]:
         if name_pid is None or name_pid == own_pid:
             continue
         path = folder / name
+        try:
+            look = file_ops.stat_path(path)
+        except Exception:  # noqa: BLE001 - a look that fails leaves the record to be handled as below
+            look = None
+        if look is not None and look.is_file and look.size == 0:
+            warn_throttled(
+                logger, f"command-run:empty:{path}", "emotion engine: deleting the empty command run record %s", path, exc_info=False
+            )
+            _delete_dead_run(path)
+            continue
         try:
             record = _read_command_run(path, persona_dir=persona_dir)
         except Exception as exc:  # noqa: BLE001 - an I/O fault: the record may name a live command, so the name pid decides

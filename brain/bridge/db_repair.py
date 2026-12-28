@@ -382,8 +382,8 @@ class _HeldOffer:
       comparison leaves out what was deleted, by the records that forgetting and the dedup sweep write before they delete.
       After a replay that could not run such a memory can come back (S26): one forgotten after the hourly copy, and one
       deleted in that ``-wal`` when the first copy's time was not set (cut off, or killed before its time was copied). As
-      elsewhere, a memory forgotten a second time, and one in a list of deleted memories that cannot be read, are not left
-      out;
+      elsewhere, a memory forgotten a second time with the same text, and one in a list of deleted memories that cannot be
+      read, are not left out;
     - when one attempt could not replay the log and a later one could, the words say more than was lost, and a deleted memory
       can come back with the yes, as after any replay that could not run (S26)."""
 

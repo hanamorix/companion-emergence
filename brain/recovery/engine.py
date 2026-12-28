@@ -201,8 +201,8 @@ def _leave_out_deleted(persona_dir: Path, plan: RestorePlan, tally: RowTally | N
     deleted with any line. A date that cannot be read, on either side, counts as not deleted; so does a list that cannot be
     read.
 
-    Accepted edge (P4): a memory forgotten a second time has only its first line in the list (`graveyard.append`), and is then
-    offered."""
+    Accepted edge (P4): a memory forgotten a second time with the same text gets no second line in the list
+    (`graveyard.append`), so it is dated by the first, and is then offered."""
     from brain.engines.dedup_sweep import removed_lines  # loads the consolidation engine
 
     deleted: dict[str, datetime] = {}
