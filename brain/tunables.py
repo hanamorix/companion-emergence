@@ -810,7 +810,8 @@ def sync_file(*, startup_copy: bool = False) -> None:
     (``brain.bridge.model_tier``) trusts a rejection record only while it is newer than this file, and a rewrite at every
     boot would un-trust every other running bridge's records each time one more bridge started.
 
-    A damaged file (one that does not parse, or has no settings in it while the startup copy has some) is NEVER repaired,
+    A damaged file (one that does not parse, or has no settings in it while the startup copy has some or is there and cannot
+    be read) is NEVER repaired,
     reset or set aside (owner ruling E9): the pass records the ``unreadable`` notice (with the failing line and column for one
     that does not parse, AFTER the lock is released) and returns.
 

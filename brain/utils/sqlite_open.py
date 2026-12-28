@@ -2345,8 +2345,8 @@ def look_again_at_unread[T](look: Callable[[], T]) -> T:
 
 def _check_log(log_path: Path, db_path: Path) -> None:
     """``ReplayImpossibleError`` unless the change log of ``db_path`` is there and passes the integrity check (a short index in it
-    is always mended). A held log and a fault that may pass (`may_pass`: a mend's full or read-only disk among them) propagate;
-    a log that cannot be opened is one that cannot be read (spec 8.7 (b))."""
+    is always mended). A held log and a fault that may pass (`may_pass`: a mend's full or read-only disk among them, and
+    "cannot open" for a log that reads right after) propagate; any other fault is a log that cannot be read (spec 8.7 (b))."""
     from brain.health.anomaly import BrainIntegrityError
     from brain.health.unreadable import database_is_held
 
@@ -2357,9 +2357,8 @@ def _check_log(log_path: Path, db_path: Path) -> None:
         look_again_at_unread(partial(check_database_file, log_path, caller="replay", mends=db_path))
     except (BrainIntegrityError, *integrity_retry.DATABASE_FAULTS) as exc:
         fault = exc.__cause__ if isinstance(exc, BrainIntegrityError) else exc  # the check raises SQLite's error as its cause
-        code = getattr(fault, "sqlite_errorcode", None)
-        cannot_open = isinstance(code, int) and code & 0xFF == sqlite3.SQLITE_CANTOPEN  # a folder where the log belongs, say
-        if database_is_held(log_path, exc) or (may_pass(log_path, exc) and not cannot_open):
+        # Accepted edge (B105, P4): a "cannot open" met every time while the read right after succeeds is tried without end.
+        if database_is_held(log_path, exc) or may_pass(log_path, exc):
             raise fault from None
         why = exc.detail if isinstance(exc, BrainIntegrityError) else exc
         raise ReplayImpossibleError(f"the record of changes cannot be read: {why}") from exc
