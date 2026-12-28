@@ -99,6 +99,8 @@ The app keeps two backups of each database in the kindled's folder, beside the d
 4. Copy (do not rename) each `.bak2` to the database's own name. For example, copy `memories.db.bak2` to `memories.db`.
 5. Start the app. If it does not start, a repair that failed may still be waiting to try again. Wait 10 minutes and start it again.
 
+Do not copy a `.bak2` back for `kindled_link.db`. The app does not notice that the file is old, so a link you have since blocked can work again, and a message number can be used twice.
+
 After putting back memories and links, the health report (`nell health show`) has a line for each of the two change logs, marked `alarmed_unrecoverable`. That is expected.
 
 What was saved since the older backup is only in the files you moved out. If `db_pair_copy.json`, `change_log` and the `.bak1` files stay where they are, the app takes the older file for damaged and puts the newer backup back over it.
