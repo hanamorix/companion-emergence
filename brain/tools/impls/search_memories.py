@@ -471,11 +471,12 @@ def search_memories(
     _reinforce_corecall(hebbian, candidates[: _CORECALL_FANOUT + 1])
     results = [_snippet_result(m, persona_dir) for m in candidates[:limit]]
 
+    # mode and count lead: the tool log keeps only the start of a result (#1060).
     return {
-        "query": query,
         "mode": resolved_mode,
+        "count": len(results),
+        "query": query,
         "resolved_order": resolved_order,
         "emotion_filter": emotion if only_ids is not None else None,
-        "count": len(results),
         "memories": results,
     }

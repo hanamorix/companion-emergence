@@ -406,3 +406,12 @@ def test_semantic_falls_back_to_lexical_when_query_embed_raises(
     assert res["mode"] == "lexical"
     ids = {mm["id"] for mm in res["memories"]}
     assert m.id in ids
+
+
+def test_result_starts_with_the_kind_and_the_number(tmp_path: Path) -> None:
+    ctx = _ctx(tmp_path)
+    _seed(ctx["store"], "orchard apples")
+
+    res = dispatch("search_memories", {"query": "orchard", "mode": "lexical"}, **ctx)
+
+    assert list(res)[:2] == ["mode", "count"]

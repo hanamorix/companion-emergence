@@ -125,7 +125,7 @@ def log_invocation(
         Args the LLM passed in. Will be JSON-serialised; non-JSON values
         fall through to ``default=str``.
     result_summary:
-        Compact preview of the result. Truncated to 140 chars + "…" if longer.
+        The whole result. Truncated here, after redaction, to 140 chars + "…".
     error:
         ``None`` on success; ``str(exc)`` on dispatch failure.
     outcome:
