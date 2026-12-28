@@ -261,6 +261,34 @@ jobs:
           base="$(git merge-base HEAD "origin/${BASE_REF}")"
           uv run python scripts/new_tests_fail_on_base.py --base "$base" --head HEAD --workers auto
 
+  # #966: release.yml makes latest.json with the python3 of its runner image, 3.10 on ubuntu-22.04, which no test above
+  # runs on. An error there would show only after a release is out, and installed apps would be offered nothing.
+  release-manifest:
+    name: release manifest (release runner's python3)
+    timeout-minutes: 5
+    runs-on: ubuntu-22.04  # the same as publish-update-manifest in release.yml
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Make latest.json from stand-in files
+        run: |
+          python3 --version
+          cd "$RUNNER_TEMP"
+          make_fragments() {
+            label="$1"; shift
+            mkdir "$label"
+            for f in "$@"; do echo app > "$label/$f"; echo signature > "$label/$f.sig"; done
+            python3 "$GITHUB_WORKSPACE/scripts/release_updater.py" fragments --label "$label" --assets "$label" \
+              --tag v9.9.9 --out fragments
+          }
+          make_fragments macos-arm64 App.app.tar.gz
+          make_fragments linux-x86_64 App.AppImage
+          make_fragments windows-x86_64 App-setup.exe App.msi
+          cd "$GITHUB_WORKSPACE"
+          python3 scripts/release_updater.py manifest --fragments "$RUNNER_TEMP/fragments" --tag v9.9.9 \
+            --out "$RUNNER_TEMP/latest.json"
+
   # #746: the test-growth guard. It lists the tests a PR adds, goes red on grids built by scanning the repository and
   # on cross-product grids, and reports the rest. Blocking since #856. What it flags and how to justify it:
   # CONTRIBUTING.md, "Test growth: keep grids and scans small". Pull requests only (a push to main has no base to
