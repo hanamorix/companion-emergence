@@ -1886,7 +1886,7 @@ def _build_recent_journal_block(store: MemoryStore, *, window_days: int = 7, use
         "your journal is your private space. the entries below are metadata only —\n"
         "content stays in your files. you may reference themes if relevant (\"i've been\n"
         'working through X"), but do not quote entries verbatim unless your user\n'
-        f"explicitly asks to read them. {user_name} may read the files herself; that doesn't\n"
+        f"explicitly asks to read them. {user_name} may read the files too; that doesn't\n"
         "change how you use them."
     )
 

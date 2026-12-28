@@ -150,16 +150,16 @@ describe("AttunementPanel", () => {
     );
   });
 
-  // ── "What she's come to know" section ───────────────────────────────────
+  // ── "What <name> has come to know" section ──────────────────────────────
 
-  it("renders 'What she's come to know' section heading when surfaceable patterns exist", async () => {
+  it("renders the 'has come to know' heading with the persona name when surfaceable patterns exist", async () => {
     fetchAttunement.mockResolvedValue({
       ...emptyPayload(),
       learned_patterns: [makePattern({ maturity: "known" })],
     });
     render(<AttunementPanel persona="test" />);
     await waitFor(() =>
-      expect(screen.getByText(/What she.s come to know/i)).toBeInTheDocument(),
+      expect(screen.getByText(/What Test has come to know/i)).toBeInTheDocument(),
     );
   });
 
