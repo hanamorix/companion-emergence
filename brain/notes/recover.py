@@ -11,7 +11,7 @@ from brain.notes.compose import parse_note
 from brain.notes.write import commit_note, note_file
 from brain.persona_config import PersonaConfig
 from brain.utils.file_lock import file_lock
-from brain.utils.file_ops import list_dir, make_dirs, read_bytes_stat
+from brain.utils.file_ops import list_dir, make_dirs, read_bytes_stat, stat_path
 from brain.utils.time import lenient_utc
 
 
@@ -39,11 +39,12 @@ def recover_lost_notes(persona_dir: Path) -> None:
             continue  # cut at the log's length limit, or no note: never part of one
         base, text = note_file(note, lost)
         name = re.compile(re.escape(base) + r"(-\d+)?\.md")
-        # Accepted (#1058): killed between a file write and its audit row, and the user then removes or edits that file:
-        # the note is written once more.
+        # Accepted (#1058): a file written without its audit row (killed in between, or the row could not be written) that
+        # the user then removes or edits is written once more.
         if any(map(name.fullmatch, written)) or any(
             name.fullmatch(entry)
-            and (folder / entry).is_file()
+            and (found := stat_path(folder / entry)) is not None
+            and found.is_file
             and read_bytes_stat(folder / entry)[0].replace(b"\r", b"") == text.encode().replace(b"\r", b"")
             for entry in list_dir(folder)
         ):
