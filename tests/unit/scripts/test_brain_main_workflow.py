@@ -41,8 +41,18 @@ def test_publishes_only_after_test_passes_on_a_push_to_main():
 
 
 def test_builds_the_commit_ci_tested_not_the_branch_tip():
-    for job in (BUILD, SIGN, PUBLISH):
-        assert _step(job, "Checkout")["with"]["ref"] == "${{ github.event.workflow_run.head_sha || github.sha }}"
+    assert _step(BUILD, "Checkout")["with"]["ref"] == "${{ github.event.workflow_run.head_sha || github.sha }}"
+    # main-number.yml's commit on top of the tested one is taken instead (#594), and only that one.
+    switch = _step(BUILD, "Switch to the numbered commit")
+    assert switch["if"] == "github.event_name == 'workflow_run'"
+    assert switch["env"] == {"HEAD_SHA": "${{ github.event.workflow_run.head_sha }}"}
+    for part in ("git fetch origin main", '"$HEAD_SHA..FETCH_HEAD"', "$2 == tested", '$3 == "github-actions[bot]"',
+                 "/^main number [0-9]+$/", 'git checkout --detach "$numbered"'):
+        assert part in switch["run"], part
+    names = _names(BUILD)
+    assert names.index("Checkout") < names.index(switch["name"]) < names.index("Resolve commit")
+    for job in (SIGN, PUBLISH):
+        assert _step(job, "Checkout")["with"]["ref"] == "${{ needs.build.outputs.commit }}"
 
 
 def test_lock_export_flags_match_the_runtime_build():
