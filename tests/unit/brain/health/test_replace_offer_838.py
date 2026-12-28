@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
+import stat
 import threading
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -456,6 +458,23 @@ def test_a_yes_for_one_database_of_the_pair_writes_the_note_for_both_last(person
     # the running bridge stops only after the other files, the entries and the answer are done; a start does not stop here
     expected = [] if at_start else [(["hebbian.db", "memories.db"], GOOD, [], None)]
     assert stops == expected
+
+
+@pytest.mark.skipif(os.name == "nt", reason="a mode never decides there whether a file reads")
+def test_a_yes_for_a_database_that_only_lacked_permission_replaces_nothing(persona):
+    MemoryStore(persona / "memories.db").close()
+    HebbianMatrix(persona / "hebbian.db").close()
+    assert db_copy.copy_databases(persona)
+    path = persona / "memories.db"
+    path.chmod(0)
+    question_notice.note(path)
+    run_unreadable_pass(persona)
+    _answer(persona, "yes", path.name)
+
+    answer_requests(persona, at_start=True)
+
+    assert (stat.S_IMODE(path.stat().st_mode), noted_databases(persona)) == (0o600, [])  # nothing will be put over it
+    assert question_notice.read(persona)["files"] == {}
 
 
 @pytest.mark.parametrize("spoil", ["record", "copy"])

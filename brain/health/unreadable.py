@@ -644,7 +644,11 @@ def _note_databases(persona_dir: Path, names: list[str], failed: set[str]) -> li
     wanted: dict[str, list[str]] = {}
     for name in names:
         path = persona_dir / name
-        if read_fault(path) is None:
+        fault = read_fault(path)
+        if fault is not None and give_owner_access(path):  # as in ``_replace``, before the copy is put in (#838 B110)
+            logger.warning("%s could not be read, so its owner was given the right to read and write it", path)
+            fault = read_fault(path)
+        if fault is None:
             question_notice.forget(path, persona_dir)
         elif _database_copies_ok(persona_dir, damage_note.databases_to_note(name)):
             wanted[name] = damage_note.databases_to_note(name)
