@@ -94,7 +94,7 @@ def parse_structured_response(raw: str) -> DReflectionResult:
     except ValueError as exc:
         raise ValueError(f"no JSON object found in D response: {exc}") from exc
     try:
-        data = json.loads(candidate)
+        data = json.loads(candidate, strict=False)
     except json.JSONDecodeError as exc:
         raise ValueError(f"D response is not valid JSON: {exc}") from exc
 

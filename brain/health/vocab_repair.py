@@ -365,7 +365,7 @@ def _describe_stubs(
                     raw = provider.generate(user_prompt, system=_DESCRIBE_SYSTEM)
                 # #173: Haiku may fence its reply; use the shared tolerant extractor.
                 try:
-                    mapping: dict = json.loads(extract_json_object(raw))
+                    mapping: dict = json.loads(extract_json_object(raw), strict=False)
                 except ValueError as exc:
                     record_parse_failure(persona_dir, site="vocab_repair", raw=raw, error=str(exc))
                     raise

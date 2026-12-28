@@ -1,5 +1,7 @@
 import json
 
+import pytest
+
 from brain.notes.compose import Note, build_note_prompt, parse_note
 
 
@@ -9,12 +11,14 @@ def test_prompt_includes_interior_and_user():
     assert "Hana" in p and "the sea" in p and "write" in p.lower()
 
 
-def test_parse_valid_note():
-    raw = json.dumps({"subject": "the sea", "body": "I dreamt of the sea and thought of you."})
+@pytest.mark.parametrize(("raw", "body"), [
+    (json.dumps({"subject": "the sea", "body": "I dreamt of you."}), "I dreamt of you."),
+    ('{"subject": "the\n  sea", "body": "I dreamt\nof you."}', "I dreamt\nof you."),  # real line breaks (#1058)
+], ids=["escaped", "real-break"])
+def test_parse_valid_note(raw, body):
     n = parse_note(raw)
     assert isinstance(n, Note)
-    assert n.subject == "the sea"
-    assert "sea" in n.body
+    assert (n.subject, n.body) == ("the sea", body)
 
 
 def test_parse_malformed_raises():

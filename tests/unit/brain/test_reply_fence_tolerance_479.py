@@ -26,6 +26,7 @@ _WRAPPINGS = {
     "bare-object-with-prose": lambda body: "My answer: " + body + " (done)",
     "fence-only": lambda body: "```json\n" + body + "\n```",  # PIN
     "bare-json": lambda body: body,  # PIN
+    "real-line-break": lambda body: '{"x": "a\nb", ' + body[1:],  # #1058: inside a text
 }
 
 

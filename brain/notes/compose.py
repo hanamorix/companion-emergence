@@ -1,14 +1,13 @@
 """brain.notes.compose — build the note prompt from her interior + parse it."""
 from __future__ import annotations
 
-import json
 import logging
 from dataclasses import dataclass
 from pathlib import Path
 
 from brain import prompt_strings
 from brain.health.parse_failures import record_parse_failure
-from brain.utils.llm_output import whole_text
+from brain.utils.llm_output import loads_json_object
 
 logger = logging.getLogger(__name__)
 
@@ -37,11 +36,11 @@ def build_note_prompt(*, persona_name: str, user_name: str, dreams_summary: str,
 
 def parse_note(raw: str) -> Note:
     try:
-        data = json.loads(raw[raw.index("{"): raw.rindex("}") + 1])
-    except (ValueError, json.JSONDecodeError) as exc:
+        data = loads_json_object(raw)
+    except ValueError as exc:
         raise ValueError(f"note output not parseable: {exc}") from exc
-    subject = whole_text(str(data.get("subject", ""))).strip()
-    body = whole_text(str(data.get("body", ""))).strip()
+    subject = " ".join(str(data.get("subject", "")).split())  # it is the file's one-line heading
+    body = str(data.get("body", "")).strip()
     if not body:
         raise ValueError("note has no body")
     return Note(subject=subject or "a note", body=body)

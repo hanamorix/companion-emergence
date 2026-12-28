@@ -536,8 +536,8 @@ class ResearchEngine:
             logger.warning("research select failed (%s); mechanical fallback", exc)
             return eligible[0], ""
         try:
-            data = json.loads(extract_json_object(raw))
-            why = str(data.get("why", "")).strip()[:280]
+            data = json.loads(extract_json_object(raw), strict=False)
+            why =str(data.get("why", "")).strip()[:280]
             choice = data.get("choice")
             if choice is None:
                 return None, why
@@ -594,7 +594,7 @@ class ResearchEngine:
             start, end = raw.find("["), raw.rfind("]")
             if start == -1 or end <= start:
                 return False
-            topics = json.loads(raw[start : end + 1])
+            topics = json.loads(raw[start : end + 1], strict=False)
             if not isinstance(topics, list):
                 return False
             str_topics = [str(t).strip() for t in topics if str(t).strip()]
