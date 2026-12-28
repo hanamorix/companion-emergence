@@ -16,9 +16,6 @@ from brain.utils.time import lenient_utc
 
 
 def recover_lost_notes(persona_dir: Path) -> None:
-    """Write each kept "notes" reply that reads now, dated the day it was lost. Nothing while notes are off.
-
-    Raises when a note could not be written, so that it is tried again."""
     config = PersonaConfig.load(persona_dir / "persona_config.json")
     if not (config.notes_enabled and config.notes_folder):
         return
@@ -36,11 +33,11 @@ def recover_lost_notes(persona_dir: Path) -> None:
         try:
             note = parse_note(str(row.get("raw")))
         except ValueError:
-            continue  # cut at the log's length limit, or no note: never part of one
+            continue  # a reply cut at the log's length limit does not read: no partial note
         base, text = note_file(note, lost)
         name = re.compile(re.escape(base) + r"(-\d+)?\.md")
-        # Accepted (#1058): a file written without its audit row (killed in between, or the row could not be written) that
-        # the user then removes or edits is written once more.
+        # Accepted (#1058): two lost notes with one date and title count as one. A file written without its audit row
+        # that the user then removes or edits is written once more.
         if any(map(name.fullmatch, written)) or any(
             name.fullmatch(entry)
             and (found := stat_path(folder / entry)) is not None

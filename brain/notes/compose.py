@@ -39,6 +39,8 @@ def parse_note(raw: str) -> Note:
     try:
         try:
             data = loads_json_object(raw)
+            if not str(data.get("body", "")).strip():
+                raise ValueError("no note in the object")
         except ValueError:  # a note inside an array, or one quoting a code fence: the first "{" to the last "}"
             data = loads_json_object(raw[raw.find("{") : raw.rfind("}") + 1])
     except ValueError as exc:

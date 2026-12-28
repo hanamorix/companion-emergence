@@ -29,7 +29,6 @@ def _audit(persona_dir: Path, *, path: str, ok: bool, error: str | None = None) 
 
 
 def note_file(note: Note, now: datetime) -> tuple[str, str]:
-    """The note's file name, without ".md" or a number suffix, and its text."""
     day = now.date().isoformat()
     return f"{day} — {_slug(note.subject)}", f"# {note.subject}\n\n_{day}_\n\n{note.body}\n"
 

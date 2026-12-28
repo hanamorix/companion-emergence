@@ -2404,7 +2404,7 @@ def build_app(
         cfg.save(config_path)
         if req.enabled:
             try:
-                recover_lost_notes(s.persona_dir)  # notes lost while they were off (#1058)
+                recover_lost_notes(s.persona_dir)  # the one-time update writes nothing while notes are off (#1058)
             except Exception:  # noqa: BLE001 - the switch-on itself has succeeded
                 logger.exception("could not write the lost notes of %s", s.persona_dir)
         return {"ok": True, "enabled": cfg.notes_enabled, "folder": cfg.notes_folder}

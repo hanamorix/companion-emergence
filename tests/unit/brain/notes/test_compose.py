@@ -18,6 +18,7 @@ _KEPT = pytest.mark.no_base_failure(reason="main reads it too: it must stay read
     pytest.param(json.dumps({"subject": "the sea", "body": "I dreamt of you."}), "I dreamt of you.", marks=_KEPT, id="escaped"),
     pytest.param('{"subject": "the\n  sea", "body": "I dreamt\nof you."}', "I dreamt\nof you.", id="real-break"),  # (#1058)
     pytest.param('[{"subject": "the sea", "body": "I dreamt of you."}]', "I dreamt of you.", marks=_KEPT, id="array"),
+    pytest.param('Sure: {"subject": "the sea", "body": "I typed ```{}``` to you."}', "I typed ```{}``` to you.", marks=_KEPT, id="fence"),
 ])
 def test_parse_valid_note(raw, body):
     n = parse_note(raw)
