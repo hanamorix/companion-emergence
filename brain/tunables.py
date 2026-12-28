@@ -27,7 +27,7 @@ An unreadable file (syntax error, duplicate key, not UTF-8), or one with no sett
 ``repair_from_copy``, which the user's yes runs, does. The reader uses every setting it can still read, takes a damaged one from
 the startup copy, else from its default, and a notice (``tunables.notice.json``) names the failing line and column so the user
 can fix that line. A value of the wrong type is taken from the copy or the default in the same way, in a file that parses too,
-and has its own notice (#838 10.1). The notice of a file that cannot be read or does not parse also holds the state of
+and has its own notice (#838 10.1). The notice of a file that cannot be read or is damaged also holds the state of
 the window's question whether to repair it (``"state"``, the question notice's own states; #838 6.5). Ops tier ONLY.
 Physiology (forgetting, emotion, salience, cadences) is fenced by the user-surface principle and must not gain keys here, with
 ONE named exception: ``chat.idle_lull_seconds`` (below, ``CHAT_IDLE_LULL_SECONDS``),
@@ -68,7 +68,7 @@ _NO_SETTINGS = "the file has no settings in it"  # the window's notice tells thi
 _lock = threading.Lock()
 _registry: dict[str, Any] = {}
 _descriptions: dict[str, str] = {}
-#: (the file's readable settings, the startup copy's, whether the file does not parse)
+#: (the file's readable settings, the startup copy's, whether the file is damaged)
 _values_cache: tuple[dict[str, Any], dict[str, Any], bool] = ({}, {}, False)
 # What the cached values were read from: (st_mtime_ns, st_size, st_ino) of the file and of its startup copy, and how many
 # settings are registered (which lines of a damaged file count depends on the names). Writes replace a file by rename, so the
@@ -810,8 +810,9 @@ def sync_file(*, startup_copy: bool = False) -> None:
     (``brain.bridge.model_tier``) trusts a rejection record only while it is newer than this file, and a rewrite at every
     boot would un-trust every other running bridge's records each time one more bridge started.
 
-    A file that does not parse is NEVER repaired, reset or set aside (owner ruling E9): the pass records the ``unreadable``
-    notice (with the failing line and column, AFTER the lock is released) and returns.
+    A damaged file (one that does not parse, or has no settings in it while the startup copy has some) is NEVER repaired,
+    reset or set aside (owner ruling E9): the pass records the ``unreadable`` notice (with the failing line and column for one
+    that does not parse, AFTER the lock is released) and returns.
 
     ``startup_copy`` is the bridge's start: a file that reads ``ok`` is first copied to ``tunables.toml.bak1``, as it was found
     (:func:`_copy_at_startup`). The legacy-JSON fold, which also runs this pass, does not pass it.

@@ -637,6 +637,14 @@ def _answer_settings(persona_dir: Path, answer: str) -> bool:
     return settled
 
 
+def _gave_owner_access(path: Path) -> bool:
+    """``file_ops.give_owner_access`` on a file that does not read, with its log line (#838 B110)."""
+    if not give_owner_access(path):
+        return False
+    logger.warning("%s could not be read, so its owner was given the right to read and write it", path)
+    return True
+
+
 def _note_databases(persona_dir: Path, names: list[str], failed: set[str]) -> list[str]:
     """Write the damage note for the databases a yes was given for; the databases it names (empty: none). One that reads again is
     left, one with no valid copy could not be settled. The note is the durable record of the yes: once it is written the entries
@@ -645,8 +653,7 @@ def _note_databases(persona_dir: Path, names: list[str], failed: set[str]) -> li
     for name in names:
         path = persona_dir / name
         fault = read_fault(path)
-        if fault is not None and give_owner_access(path):  # as in ``_replace``, before the copy is put in (#838 B110)
-            logger.warning("%s could not be read, so its owner was given the right to read and write it", path)
+        if fault is not None and _gave_owner_access(path):  # before the copy is put in (#838 B110)
             fault = read_fault(path)
         if fault is None:
             question_notice.forget(path, persona_dir)
@@ -1104,8 +1111,7 @@ def _replace(
     nothing is done. A None action: nothing could be put over it, the live file is as it was."""
     before = stat_path(path)
     fault = read_fault(path)
-    if fault is not None and give_owner_access(path):
-        logger.warning("%s could not be read, so its owner was given the right to read and write it", path)
+    if fault is not None and _gave_owner_access(path):
         before, fault = stat_path(path), read_fault(path)  # ``before.mode`` is what a put-over may carry
     if before is None or fault is None:
         question_notice.forget(path, persona_dir)

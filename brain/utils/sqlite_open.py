@@ -2280,11 +2280,15 @@ def replay_change_log(conn: sqlite3.Connection, db_path: str | Path, damaged: in
       ``cost_series_verdicts`` is written so, and nothing reads its rowid);
     - one lost change is not seen: a memory removed by it comes back (S43). A lost ``decay`` row is seen, unless it was the
       last one and the damaged file's counter cannot be read: the links then keep that span's weakening too much."""
+    from brain.health.unreadable import database_is_held
+
     log_path = _change_log_path(Path(db_path))
     log = log_path.stem
     try:
         _check_log(log_path, Path(db_path))
     except OSError as exc:  # it cannot even be looked at: a file at the folder's place, or no permission
+        if database_is_held(log_path, exc) or may_pass(log_path, exc):
+            raise
         raise ReplayImpossibleError(f"the record of changes cannot be read: {exc}") from exc
     try:
         conn.execute(f"ATTACH DATABASE ? AS {_LOG_SCHEMA}", (str(log_path),))

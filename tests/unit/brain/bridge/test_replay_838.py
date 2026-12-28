@@ -1270,7 +1270,8 @@ def test_a_replayed_copy_that_fails_is_restored_without_the_replay(persona, star
     assert "restored_without_replay" in _actions(persona)
 
 
-def test_a_full_disk_during_the_replay_swaps_nothing_and_is_tried_again(persona, starts, monkeypatch):
+@pytest.mark.parametrize("fault", ["full-disk", "failed-look-at-the-log"])
+def test_a_fault_that_may_pass_during_the_replay_swaps_nothing_and_is_tried_again(persona, starts, monkeypatch, fault):
     _remember(persona, "old")
     _copy(persona)
     _remember(persona, "newer")
@@ -1284,10 +1285,21 @@ def test_a_full_disk_during_the_replay_swaps_nothing_and_is_tried_again(persona,
     def full(conn, db, counter):
         calls.append(db.name)
         if len(calls) == 2:  # the second of the pair, the first applied and not committed
-            error = sqlite3.OperationalError("database or disk is full")
-            error.sqlite_errorcode = sqlite3.SQLITE_FULL
-            raise error
+            if fault == "full-disk":
+                error = sqlite3.OperationalError("database or disk is full")
+                error.sqlite_errorcode = sqlite3.SQLITE_FULL
+                raise error
+            monkeypatch.setattr(sqlite_open, "stat_path", stat_fails_once)  # its first stat is of the change log
         real(conn, db, counter)
+
+    real_stat = sqlite_open.stat_path
+    failed = []
+
+    def stat_fails_once(path):
+        if not failed:
+            failed.append(path)
+            raise OSError(errno.EIO, "injected")
+        return real_stat(path)
 
     monkeypatch.setattr(db_repair, "replay_change_log", full)
     waits = []
