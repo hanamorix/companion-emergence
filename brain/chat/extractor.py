@@ -9,25 +9,28 @@ from __future__ import annotations
 
 import logging
 import math
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
+from functools import partial
 from pathlib import Path
 
 from pydantic import BaseModel, Field, ValidationError, field_validator
 
 from brain import prompt_strings
 from brain.bridge.cli_throttle import ThrottleDeferred
+from brain.bridge.model_tier import TIER_BACKGROUND_CLASSIFIER, model_label_for_provider
 from brain.bridge.provider import LLMProvider
 from brain.health.json_io import append_jsonl, read_json, write_json
 from brain.health.parse_failures import record_parse_failure
 from brain.utils.llm_output import loads_json_object_ex
-from brain.utils.log_throttle import count_throttled
+from brain.utils.log_throttle import count_throttled, warn_throttled
 
 logger = logging.getLogger(__name__)
 
 EXTRACTOR_TIMEOUT_SECONDS = 30
 EXTRACTOR_ERROR_LOG = "extractor_errors.jsonl"
 REFLEX_AUDIT_LOG = "reflex_audit.jsonl"
+EXTRACTOR_SCORE_LOG = "extractor_scores.jsonl"
 
 
 class MemoryWrite(BaseModel):
@@ -281,6 +284,33 @@ def _count_cut_fields(data: dict, out: ExtractorOutput) -> None:
                 )
 
 
+def _log_scores(
+    persona_dir: Path | None, provider: LLMProvider, model: str, outcome: str, *, scores: Sequence[int] = (), dropped: int = 0
+) -> None:
+    """One row per extraction tried (#639): when, which model, and the crystallisation scores it gave, never any text.
+
+    ``model`` is what was asked for, ``answered_by`` what the provider says answered (empty when it doesn't say).
+    ``scores`` are those of the well-formed items, ``dropped`` counts the others. On any ``outcome`` but ``ok`` nothing of the
+    reply was used, whatever its scores."""
+    if persona_dir is None:
+        return
+    try:
+        row = {
+            "ts": _utcnow_iso(),
+            "model": model,
+            "answered_by": getattr(provider, "last_answered_by", []),
+            "outcome": outcome,
+            "scores": scores,
+            "dropped": dropped,
+        }
+        append_jsonl(persona_dir / EXTRACTOR_SCORE_LOG, row)
+    except Exception:  # noqa: BLE001 -- the row is a record only: losing it must not lose the extraction
+        warn_throttled(
+            logger, "extractor:score_log", "extractor: could not write a row to %s", EXTRACTOR_SCORE_LOG,
+            exc_message=False,  # the error being handled by the caller can quote the reply
+        )
+
+
 def extract_from_thinking(
     *,
     provider: LLMProvider,
@@ -298,12 +328,15 @@ def extract_from_thinking(
         return ExtractorOutput()
 
     prompt = _build_user_prompt(monologue_blocks, visible_reply, recent_turn_context)
+    # Read before the call: a model Claude rejects makes the setting fall back during it.
+    log_scores = partial(_log_scores, persona_dir, provider, model_label_for_provider(provider, TIER_BACKGROUND_CLASSIFIER))
     try:
         raw = provider.generate(prompt, system=_SYSTEM_PROMPT + _vocab_prompt_line())
     except ThrottleDeferred:
         raise  # #456/#473: "not now": the pass-2 record stays queued (see pass2_queue.drain_all_locked)
     except Exception as exc:  # noqa: BLE001
         logger.warning("extractor LLM call failed: %s", exc)
+        log_scores("call_failed")
         return ExtractorOutput()
 
     reply = raw
@@ -318,20 +351,26 @@ def extract_from_thinking(
             raise ValueError("an object in the reply has none of the extractor's fields")
     except ValueError as exc:  # JSONDecodeError is a ValueError
         record_parse_failure(persona_dir, site="extractor", raw=reply, error=f"non-JSON: {exc}")
+        log_scores("not_json")
         return ExtractorOutput()
 
     # One row per reply (#640): if the reply fails validation anyway, the whole reply is
     # discarded, so the drop note rides on the single schema row instead of a row of its own.
-    note = _drop_note(*_drop_bad_crystallisation(data))
+    dropped = _drop_bad_crystallisation(data)
+    note = _drop_note(*dropped)
     try:
         out = ExtractorOutput.model_validate(data)
     except Exception as exc:  # noqa: BLE001
         prefix = f"schema: {note}; " if note else "schema: "
         record_parse_failure(persona_dir, site="extractor", raw=reply, error=f"{prefix}{exc}")
+        kept = data.get("crystallisation")  # each kept item passed on its own; another part of the reply failed
+        scores = [CrystallisationCandidate.model_validate(c).importance for c in kept] if isinstance(kept, list) else []
+        log_scores("invalid", scores=scores, dropped=sum(dropped))
         return ExtractorOutput()
     if note:
         record_parse_failure(persona_dir, site="extractor", raw=reply, error=f"{note} dropped")
     _count_cut_fields(data, out)
+    log_scores("ok", scores=[c.importance for c in out.crystallisation], dropped=sum(dropped))
     return out
 
 
