@@ -11,12 +11,14 @@ def test_prompt_includes_interior_and_user():
     assert "Hana" in p and "the sea" in p and "write" in p.lower()
 
 
+_KEPT = pytest.mark.no_base_failure(reason="main reads it too: it must stay read")
+
+
 @pytest.mark.parametrize(("raw", "body"), [
-    (json.dumps({"subject": "the sea", "body": "I dreamt of you."}), "I dreamt of you."),
-    ('{"subject": "the\n  sea", "body": "I dreamt\nof you."}', "I dreamt\nof you."),  # real line breaks (#1058)
-    pytest.param('[{"subject": "the sea", "body": "I dreamt of you."}]', "I dreamt of you.",
-                 marks=pytest.mark.no_base_failure(reason="main reads an array too: the fallback keeps it so"), id="array"),
-], ids=["escaped", "real-break", None])
+    pytest.param(json.dumps({"subject": "the sea", "body": "I dreamt of you."}), "I dreamt of you.", marks=_KEPT, id="escaped"),
+    pytest.param('{"subject": "the\n  sea", "body": "I dreamt\nof you."}', "I dreamt\nof you.", id="real-break"),  # (#1058)
+    pytest.param('[{"subject": "the sea", "body": "I dreamt of you."}]', "I dreamt of you.", marks=_KEPT, id="array"),
+])
 def test_parse_valid_note(raw, body):
     n = parse_note(raw)
     assert isinstance(n, Note)
