@@ -939,7 +939,7 @@ def repair_toml(
     comments: Callable[[str, TomlDocument | None], list[str]],
     usable: Callable[[str, Any], bool],
 ) -> tuple[bytes | None, dict[str, Any]]:
-    """``raw``, a settings text that does not parse, turned into one that does: ``(new bytes or None, report)``.
+    """``raw``, a damaged settings text (it does not parse, or gives no setting), repaired: ``(new bytes or None, report)``.
 
     Only the damaged settings change, found in ``copy`` (which parses) by name, never by line: a value is replaced where it
     stands, a line that cannot be used becomes a comment, and a setting the file no longer shows is put in above the first

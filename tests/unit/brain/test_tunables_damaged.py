@@ -409,7 +409,7 @@ def test_a_setting_a_parsing_file_does_not_have_is_its_default_not_the_copys(hom
     assert tunables.reading() == {"a.n": (1, "default")}
 
 
-@pytest.mark.parametrize("emptied", [b"", b"# mine\n"], ids=["zero-bytes", "comments"])
+@pytest.mark.parametrize("emptied", [b"", b"# mine\n[a]\n"], ids=["zero-bytes", "comments-and-a-header"])
 def test_a_file_with_no_settings_is_left_alone_until_a_yes_puts_the_copy_back(home, persona, emptied):
     tunables.register("a.n", 1)
     (home / _COPY).write_bytes(_GOOD)

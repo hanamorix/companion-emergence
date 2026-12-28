@@ -79,7 +79,7 @@ def test_a_file_that_does_not_read_ok_never_replaces_the_copy(home, monkeypatch,
     assert (home / _COPY).read_bytes() == _USER
 
 
-@pytest.mark.parametrize("failing", ["copy-raises", "copy-unparsable", "replace-raises"])
+@pytest.mark.parametrize("failing", ["copy-raises", "copy-unparsable", "copy-emptied", "replace-raises"])
 def test_a_copy_that_fails_keeps_the_old_one_and_the_pass_goes_on(home, monkeypatch, caplog, failing):
     (home / _COPY).write_bytes(b'"area.old" = 1\n')
     (home / _FILE).write_bytes(_USER)
@@ -89,8 +89,8 @@ def test_a_copy_that_fails_keeps_the_old_one_and_the_pass_goes_on(home, monkeypa
     def raises(*_args):
         raise OSError("disk full")
 
-    def unparsable(_src, dst):
-        Path(dst).write_bytes(b"a = = 1\n")
+    def saved_meanwhile(_src, dst):
+        Path(dst).write_bytes({"copy-unparsable": b"a = = 1\n", "copy-emptied": b"# mine\n"}[failing])
         return True
 
     def refused(src, dst):
@@ -101,7 +101,7 @@ def test_a_copy_that_fails_keeps_the_old_one_and_the_pass_goes_on(home, monkeypa
     if failing == "replace-raises":
         monkeypatch.setattr(atomic_write, "replace_file", refused)
     else:
-        monkeypatch.setattr(atomic_write, "_copy_for_backup", raises if failing == "copy-raises" else unparsable)
+        monkeypatch.setattr(atomic_write, "_copy_for_backup", raises if failing == "copy-raises" else saved_meanwhile)
 
     _start()
 

@@ -294,7 +294,7 @@ def _read_file(path: Path) -> toml_io.TomlRead:
 
 
 def _settings_of(path: Path, res: toml_io.TomlRead, registry: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any], bool]:
-    """``(the settings the file gives, the startup copy's, whether the file does not parse)``."""
+    """``(the settings the file gives, the startup copy's, whether the file is damaged)``."""
     copy = _copy_values(path)
     if res.outcome == "damaged":
         return toml_io.read_lines(res.raw, registry, set(copy)), copy, True
@@ -536,8 +536,8 @@ def _drop_inactive_marker() -> None:
 
 def _question_state(was: str | None, outcome: str) -> str:
     """Where the question stands for a file that reads as ``outcome``, ``was`` being where it stood. A "no" stays. It is asked
-    when a yes has something to do (the start-up copy reads; a file that cannot be read is no link), at once for a file that
-    does not parse, and for one that cannot be read at the look after the first failed read."""
+    when a yes has something to do (the start-up copy reads; a file that cannot be read is no link), at once for a damaged
+    file, and for one that cannot be read at the look after the first failed read."""
     if was == question_notice.NO:
         return question_notice.NO
     path = _file_path()
@@ -793,8 +793,9 @@ def _copy_at_startup(path: Path, res: toml_io.TomlRead, registry: dict[str, Any]
 
 
 def _reads_ok(path: Path) -> bool:
-    """A hand edit saved while the copy was made can leave it unparseable."""
-    return toml_io.read_toml_result(path).outcome == "ok"
+    """A hand edit saved while the copy was made can leave it unparseable, or with no setting in it (#838 B112)."""
+    res = toml_io.read_toml_result(path)
+    return res.outcome == "ok" and bool(toml_io.flatten_toml(res.data))
 
 
 def sync_file(*, startup_copy: bool = False) -> None:
