@@ -35,10 +35,12 @@ def build_note_prompt(*, persona_name: str, user_name: str, dreams_summary: str,
 
 
 def parse_note(raw: str) -> Note:
-    # Accepted rare cases of the shared reader (#1058): it refuses a note sent inside an array or cut by a fence quoted in
-    # its body, and of two fenced objects it takes the first.
+    # Accepted rare case of the shared reader (#1058): of two fenced objects it takes the first.
     try:
-        data = loads_json_object(raw)
+        try:
+            data = loads_json_object(raw)
+        except ValueError:  # a note inside an array, or one quoting a code fence: the first "{" to the last "}"
+            data = loads_json_object(raw[raw.find("{") : raw.rfind("}") + 1])
     except ValueError as exc:
         raise ValueError(f"note output not parseable: {exc}") from exc
     subject = " ".join(str(data.get("subject", "")).split())  # it is the file's one-line heading
