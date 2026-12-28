@@ -3,6 +3,7 @@
 Python's sqlite3 opens a transaction before a write. When the write raises, the connection stays inside that transaction unless the method ends it, and
 the next writer's commit would take the failed call's earlier statements with it. `create`, `update` and `deactivate` each
 roll back the transaction they opened. The failure is forced with a trigger that aborts the write on one row, through the store's own connection.
+The last test refuses the commit itself: a new memory whose row landed all the same counts as saved (#838 B107).
 """
 
 from __future__ import annotations
