@@ -256,6 +256,7 @@ def _semantic_top_k(
     error only demotes this call to lexical, never breaks the tool.
     """
     search = None
+    vectors: dict[str, int] = {}
     try:
         # Name-recall fix R6 (spec §3, S29): her query is searched per
         # paragraph like passive recall (same split, pool, budget, allocation
@@ -269,6 +270,7 @@ def _semantic_top_k(
             exclude=exclude,
             only_ids=only_ids,
             log_calibration=False,
+            vectors=vectors,
         )
         if search is None:
             return None
@@ -292,7 +294,7 @@ def _semantic_top_k(
         # S56, P-22): `mode` names the stage that ran, so a call that falls back
         # to lexical keeps this record and writes no second one. Fail-soft.
         emit_recall_diagnostics(
-            persona_dir, search, source=recall_diagnostics.SOURCE_TOOL, mode="semantic"
+            persona_dir, search, source=recall_diagnostics.SOURCE_TOOL, mode="semantic", vectors=vectors
         )
 
 

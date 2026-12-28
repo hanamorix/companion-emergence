@@ -1134,13 +1134,18 @@ def paragraph_diagnostics(
                 width=outcome.reranked_width,
                 pass_mark=gated.pass_mark,
                 scale=gated.scale,
+                scores=[score for _, score in gated.ranked[:MAX_STANDOUT_COUNT]],
             )
         )
         tail = gated.tail
         if tail is not None:
             rows.append(
                 recall_diagnostics.ParagraphDiagnostic(
-                    path=tail.path, width=0, pass_mark=tail.pass_mark, scale=tail.scale
+                    path=tail.path,
+                    width=0,
+                    pass_mark=tail.pass_mark,
+                    scale=tail.scale,
+                    scores=[score for _, score in tail.ranked[:MAX_STANDOUT_COUNT]],
                 )
             )
     return rows
@@ -1152,6 +1157,7 @@ def emit_recall_diagnostics(
     *,
     source: str,
     mode: str | None = None,
+    vectors: dict[str, int] | None = None,
 ) -> None:
     """Append this call's ONE diagnostics record (spec section 6, S15, S30,
     S59; plan P-22). Called from a `finally` at each call site, so it must never
@@ -1173,6 +1179,7 @@ def emit_recall_diagnostics(
                 total_width=0,
                 budget=None,
                 paragraphs=[],
+                vectors=vectors,
             )
             return
         recall_diagnostics.log_recall(
@@ -1184,6 +1191,7 @@ def emit_recall_diagnostics(
             total_width=search.total_width,
             budget=search.budget,
             paragraphs=paragraph_diagnostics(search.outcomes),
+            vectors=vectors,
         )
     except Exception as exc:  # noqa: BLE001 — diagnostics must never reach the recall caller
         # No traceback: a persistent fault here repeats on every recall (D1's rule).
@@ -1267,6 +1275,7 @@ def search_paragraphs(
     exclude: Collection[str] = frozenset(),
     only_ids: Collection[str] | None = None,
     log_calibration: bool,
+    vectors: dict[str, int] | None = None,
 ) -> ParagraphSearch | None:
     """One message's per-paragraph semantic search, up to the gated
     ranking of each query (spec §3; the assembly across paragraphs is
@@ -1330,12 +1339,12 @@ def search_paragraphs(
     matrix.ensure_built()
     one_time = _clock() - before_build
     ids, unit = matrix.stacked()
-    if not ids:
-        return None
     types = store.active_state_memory_types()
     excluded = frozenset(exclude)
     searched_ids = types.keys() if only_ids is None else types.keys() & frozenset(only_ids)
     rows = [i for i, mid in enumerate(ids) if mid in searched_ids and mid not in excluded]
+    if vectors is not None:
+        vectors["no_vector"] = len(searched_ids - excluded) - len(rows)
     if not rows:
         return None
     row_index = np.asarray(rows, dtype=np.intp)
@@ -1396,7 +1405,7 @@ def search_paragraphs(
         texts' token counts known, to the embed cost series as one sample,
         x = texts x the longest text's tokens (S108). No probe time is in it."""
         began = _clock()
-        vectors, in_lock = embedder.embed_batch_timed(texts)
+        embedded, in_lock = embedder.embed_batch_timed(texts)
         seconds = in_lock if in_lock is not None else _clock() - began
         embed_seconds.append(seconds)
         embed_calls.append(list(texts))
@@ -1404,8 +1413,12 @@ def search_paragraphs(
         if sizes is not None and None not in sizes and max(sizes) > 0:
             _embed_cost.record(store, embedder_model_id, len(texts) * max(sizes), seconds)
         began = _clock()
-        scores = (unit @ _unit_rows(vectors).T)[row_index]
+        scores = (unit @ _unit_rows(embedded).T)[row_index]
         product_share = (_clock() - began) / len(texts)
+        if vectors is not None:
+            # A damaged stored vector matches any query with NaN or exactly 0. Accepted: a zero or NaN
+            # query counts every memory, and a sound match of exactly 0 counts too.
+            vectors["damaged_vector"] = int(np.count_nonzero(~(np.abs(scores[:, 0]) > 0)))
         out = []
         for column in range(len(texts)):
             began = _clock()
@@ -2025,9 +2038,10 @@ def run_semantic_recall(
     unchanged.
     """
     search: ParagraphSearch | None = None
+    vectors: dict[str, int] = {}
     try:
         search = search_paragraphs(
-            store, user_input, keyword_words=keyword_words, log_calibration=True
+            store, user_input, keyword_words=keyword_words, log_calibration=True, vectors=vectors
         )
         if search is None:
             return None
@@ -2080,4 +2094,6 @@ def run_semantic_recall(
     finally:
         # One diagnostics record per passive recall (spec section 6, S15, P-22),
         # fail-soft: `emit_recall_diagnostics` never raises.
-        emit_recall_diagnostics(persona_dir, search, source=recall_diagnostics.SOURCE_PASSIVE)
+        emit_recall_diagnostics(
+            persona_dir, search, source=recall_diagnostics.SOURCE_PASSIVE, vectors=vectors
+        )
