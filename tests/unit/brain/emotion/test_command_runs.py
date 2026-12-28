@@ -229,6 +229,7 @@ def test_an_empty_record_whose_file_name_pid_is_alive_is_deleted(
         {"version": 1, "pid": None},
     ],
 )
+@pytest.mark.no_base_failure(reason="behaviour unchanged: dropping the empty row only renumbered an id")
 def test_an_unreadable_record_or_one_with_no_usable_pid_whose_file_name_pid_is_alive_is_kept_and_returned_marked_unreadable(
     persona: Path, live_other: subprocess.Popen, content: object
 ) -> None:
