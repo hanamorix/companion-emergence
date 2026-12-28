@@ -38,6 +38,8 @@ def _newest(entries: Iterable[dict]) -> list[dict]:
     """The last line in the file for each memory id, in file order; a line with no id, or an id that is not text, is kept.
 
     An older line of the same memory stays in the file, and in the daily copy, and is not shown.
+    Accepted edge (P4): a put-back from the daily copy knows a line by its text, then by its id, so for a memory with several lines
+    that the file has lost it can put an older text after a newer one, and the older one is then shown.
     """
     kept: dict[object, dict] = {}
     for number, entry in enumerate(entries):
