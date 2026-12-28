@@ -280,6 +280,13 @@ MONOLOGUE_FAMILY_TYPES: frozenset[str] = frozenset(
     {"monologue", "monologue_trace", "monologue_emotion", "monologue_soul_candidate"}
 )
 
+# Tool log, `redacted` mode (#1060): besides the worded result fields, text stays readable only under these keys. The chat
+# loop reads `capability` back from the log, the bridge `monologue_text`, scripts/digest_faithfulness.py `monologue` and
+# `feed_digest`.
+AUDIT_PLAIN_KEYS: frozenset[str] = frozenset(
+    {"capability", "mode", "order", "resolved_order", "auto_link_error", "monologue", "feed_digest", "monologue_text"}
+)
+
 # --- same-type merges (#619) ---------------------------------------------------
 # The memory types that count as ONE type when the temp gate or the dedup sweep decides whether two memories may merge
 # (owner S10: "a subset of the same category"). Not `MONOLOGUE_FAMILY_TYPES`: that set also holds `monologue_emotion`, which

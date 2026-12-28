@@ -162,6 +162,31 @@ def test_register_tools_summary_truncated(persona_dir: Path, fake_stores) -> Non
     assert len(rec["result_summary"]) <= 141  # 140 + "…"
 
 
+def test_redacted_row_holds_no_private_word(persona_dir: Path, fake_stores) -> None:
+    from mcp.server import Server
+
+    from brain.mcp_server.tools import register_tools
+
+    word, gone = "orchard", "[REDACTED]"
+    kept = {"capability": "memory", "mode": "lexical", "order": "age", "resolved_order": "age", "reason": "too weak"}
+    kept |= {"error": "no path", "auto_link_error": "boom", "monologue": "m", "feed_digest": "d", "monologue_text": "t"}
+    kept |= {"limit": 5, "surface": True, "after": ""}
+    maps = {key: {word: 1} for key in ("emotions", "emotion_half_lives", "all", "body_emotions")}
+    nested = {"moment": word, "hits": [{"note": word, "score": 2}], "names": [word]}
+    result = {"emotion_filter": word, "memories": [{"content": word * 40}], "reason": "too weak"}
+    server = Server("brain-tools")
+    register_tools(server, persona_dir=persona_dir, store=fake_stores[0], hebbian=fake_stores[1])
+    with patch("brain.mcp_server.tools.dispatch", return_value=result):
+        asyncio.run(_get_call_handler(server)(_call_request("get_soul", kept | maps | nested)))
+
+    line = (persona_dir / "tool_invocations.log.jsonl").read_text(encoding="utf-8")
+    hidden = {"moment": gone, "hits": [{"note": gone, "score": 2}], "names": [gone]}
+    assert word not in line
+    assert json.loads(line)["arguments"] == kept | dict.fromkeys(maps, gone) | hidden
+    summary = {"emotion_filter": gone, "memories": [{"content": gone}], "reason": "too weak"}
+    assert json.loads(json.loads(line)["result_summary"]) == summary
+
+
 def test_register_tools_logs_refused_outcome_for_guard_denial(
     persona_dir: Path, fake_stores
 ) -> None:

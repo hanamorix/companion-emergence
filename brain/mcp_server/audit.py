@@ -15,8 +15,10 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from brain import dev_constants
 from brain.health import log_rotation
 from brain.health.json_io import append_jsonl, encode_jsonl
+from brain.tools.naming import _WORDED_RESULT_KEYS
 
 logger = logging.getLogger(__name__)
 
@@ -52,6 +54,11 @@ _SENSITIVE_KEYS = {
     "work_id",
     # #273: a visited URL is as identifying as a search query.
     "url",
+    # Maps keyed by feeling names.
+    "emotions",
+    "emotion_half_lives",
+    "all",
+    "body_emotions",
 }
 
 
@@ -86,7 +93,9 @@ def _redact_value(value: Any, *, key: str = "") -> Any:
     if isinstance(value, dict):
         return {str(k): _redact_value(v, key=str(k)) for k, v in value.items()}
     if isinstance(value, list):
-        return [_redact_value(item) for item in value]
+        return [_redact_value(item, key=key) for item in value]
+    if isinstance(value, str) and value and key not in dev_constants.AUDIT_PLAIN_KEYS and key not in _WORDED_RESULT_KEYS:
+        return _REDACTED
     return value
 
 
