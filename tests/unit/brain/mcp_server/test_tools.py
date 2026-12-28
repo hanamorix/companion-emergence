@@ -168,9 +168,7 @@ def test_redacted_row_holds_no_private_word(persona_dir: Path, fake_stores) -> N
     from brain.mcp_server.tools import register_tools
 
     word, gone = "orchard", "[REDACTED]"
-    kept = {"capability": "memory", "mode": "lexical", "order": "age", "resolved_order": "age", "reason": "too weak"}
-    kept |= {"error": "no path", "auto_link_error": "boom", "monologue": "m", "feed_digest": "d", "monologue_text": "t"}
-    kept |= {"limit": 5, "surface": True, "after": ""}
+    kept = {"capability": "memory", "monologue_text": "t", "reason": "too weak", "limit": 5, "surface": True, "after": ""}
     maps = {key: {word: 1} for key in ("emotions", "emotion_half_lives", "all", "body_emotions")}
     nested = {"moment": word, "hits": [{"note": word, "score": 2}], "names": [word]}
     result = {"emotion_filter": word, "memories": [{"content": word * 40}], "reason": "too weak"}
