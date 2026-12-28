@@ -81,6 +81,7 @@ def test_the_persona_file_has_exactly_the_keys_it_had_without_a_model(monkeypatc
     assert set(_cfg(tmp_path)) == {
         "provider", "searcher", "mcp_audit_log_level", "user_name", "last_opened_at",
         "user_pronouns", "notes_enabled", "notes_folder", "kindled_link_enabled", "kindled_relay_url",
+        "last_main_number",
     }
 
 

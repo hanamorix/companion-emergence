@@ -57,6 +57,7 @@ def _default_persona_config_dict() -> dict:
         "notes_folder": None,
         "kindled_link_enabled": False,
         "kindled_relay_url": None,
+        "last_main_number": 0,
     }
 
 
@@ -91,6 +92,8 @@ class PersonaConfig:
     notes_folder: str | None = None  # resolved cross-platform path, set on enable
     kindled_link_enabled: bool = False
     kindled_relay_url: str | None = None  # relay where this Kindled's mailbox lives; None = not wired
+    # Main's number (#594) of the code that last ran on this folder. 0: from before this existed.
+    last_main_number: int = 0
     # PERMANENT backward compatibility (an install can upgrade from any earlier version, now or later): the raw values
     # of the retired per-persona model keys (`model`, `tier_models`, `derived_unavailable`) exactly as the file holds
     # them, never interpreted. `save()` rebuilds the file from this dataclass, and the bridge's first config touch is
@@ -153,6 +156,8 @@ class PersonaConfig:
             if isinstance(kindled_relay_url_raw, str) and kindled_relay_url_raw.strip()
             else None
         )
+        number_raw = data.get("last_main_number")
+        last_main_number = number_raw if type(number_raw) is int and number_raw > 0 else 0
         legacy_model_settings = {k: data[k] for k in LEGACY_MODEL_KEYS if k in data}
         last_opened_at_raw = data.get("last_opened_at")
         last_opened_at = (
@@ -171,6 +176,7 @@ class PersonaConfig:
             notes_folder=notes_folder,
             kindled_link_enabled=kindled_link_enabled,
             kindled_relay_url=kindled_relay_url,
+            last_main_number=last_main_number,
             legacy_model_settings=legacy_model_settings,
         )
 
@@ -211,6 +217,7 @@ class PersonaConfig:
             "notes_folder": self.notes_folder,
             "kindled_link_enabled": self.kindled_link_enabled,
             "kindled_relay_url": self.kindled_relay_url,
+            "last_main_number": self.last_main_number,
         }
         payload.update(self.legacy_model_settings)  # permanent pass-through, see the field's comment
         treatment = compute_treatment(path.parent, path.name)
