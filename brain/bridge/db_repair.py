@@ -1610,6 +1610,8 @@ def _swap_salvaged(
         return
     logs = _logs_there(databases)
     if logs:
+        # Accepted edge (#838, P4): a folder a person put where a change log or a ``-wal`` file belongs is moved aside with the
+        # old files and deleted with them after 14 days; nothing in the app makes one.
         for db in databases:
             set_change_log_aside(db, persona_dir, stamp)
         fsync_dir(logs[0].parent)

@@ -213,12 +213,12 @@ def test_a_yes_that_cannot_be_carried_out_holds_nothing_else_up(persona, locked,
     monkeypatch.setattr(dev_constants, "SETTINGS_FILE_LOCK_WAIT_S", 0.2)
     real_link = unreadable.link_aside
 
-    def link(path, *args):
+    def link(path, *args, **kwargs):
         if path == stuck:
             if case == "raises":
                 raise RuntimeError("boom")
             stuck.write_bytes(LIVE + b" ")  # another writer, after the first look at the file
-        return real_link(path, *args)
+        return real_link(path, *args, **kwargs)
 
     if case != "locked by a writer":
         monkeypatch.setattr(unreadable, "link_aside", link)

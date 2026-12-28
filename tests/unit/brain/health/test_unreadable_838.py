@@ -1,7 +1,8 @@
 """#838 spec 2.3, 2.4: a saved file whose bytes cannot be read, and the one list of what each file is.
 
-A read is made to fail at the read seams (``builtins.open``, ``io.open``, ``sqlite3``'s opener), never by ``chmod``, which Windows
-ignores. The persona is synthetic.
+A read is made to fail at the read seams (``builtins.open``, ``io.open``, ``sqlite3``'s opener), not by ``chmod``, which Windows
+ignores; only the test of the permission step, skipped there, makes a read fail by a mode (in its own temporary folder). The
+persona is synthetic.
 """
 
 from __future__ import annotations
@@ -11,8 +12,11 @@ import builtins
 import contextlib
 import io
 import json
+import os
 import re
 import sqlite3
+import stat
+from datetime import UTC, datetime, timedelta
 from fnmatch import fnmatchcase
 from pathlib import Path
 
@@ -21,6 +25,7 @@ import pytest
 from brain.health import question_notice, unreadable
 from brain.health.damage_note import REBUILDABLE_DATABASES
 from brain.health.json_io import Recovery, read_json, read_jsonl
+from brain.health.sidecar_sweep import sweep_stale_sidecars
 from brain.health.unreadable import FileClass, classify, run_unreadable_pass
 from brain.utils.file_lock import file_lock
 from tests.source_tree import brain_trees
@@ -161,6 +166,36 @@ def test_the_pass_applies_each_files_class(persona, locked, name, copy, expected
     assert question_notice.noted(persona) == []
 
 
+@pytest.mark.skipif(os.name == "nt", reason="a mode never decides there whether a file reads")
+def test_a_record_locked_away_by_its_mode_is_given_back_to_its_owner(persona):
+    path = _write(persona / "soul_audit.jsonl", NEW)
+    path.chmod(0o004)
+    question_notice.note(path)
+
+    run_unreadable_pass(persona)
+
+    assert (stat.S_IMODE(path.stat().st_mode), path.read_bytes()) == (0o604, NEW)
+    assert _kept(persona) == [] and question_notice.noted(persona) == []
+
+
+@pytest.mark.parametrize(
+    "name, backup, survives",
+    [("soul_audit.2024.jsonl.gz", False, True), ("forgotten_memories.jsonl", True, True), ("source-manifest.json", False, False)],
+)
+def test_only_a_records_set_aside_copy_outlives_the_clean_up(persona, locked, name, backup, survives):
+    path = _write(persona / name, NEW)
+    if backup:
+        _write(persona / f"{name}.bak1", OLD)
+    locked.lock(path)  # stands for a disk error: the mode is in order
+    question_notice.note(path)
+
+    run_unreadable_pass(persona)
+    sweep_stale_sidecars(persona, now=datetime.now(UTC) + timedelta(days=15))
+
+    locked.unlock()
+    assert [k.read_bytes() for k in _kept(persona)] == ([NEW] if survives else [])
+
+
 def test_a_lock_or_temp_beside_a_set_aside_queue_file_is_not_one(persona):
     dated = "initiate_candidates.jsonl.2026-01-02T03-04-05Z"
     for name in (dated, f"{dated}.lock", f"{dated}.t1-ab.new"):
@@ -276,8 +311,8 @@ def test_a_file_replaced_while_the_pass_works_is_not_overwritten(persona, locked
     question_notice.note(path)
     real = getattr(unreadable, step)
 
-    def then_a_writer(*args):
-        result = real(*args)
+    def then_a_writer(*args, **kwargs):
+        result = real(*args, **kwargs)
         other = _write(persona / "incoming.tmp", b'{"v": "newest"}\n')
         other.replace(path)
         return result

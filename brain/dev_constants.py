@@ -168,7 +168,8 @@ REBUILD_NOTICE_FILENAME: str = "rebuild_notice.json"
 COMMAND_RUNS_DIRNAME: str = "command_runs"
 # Folders of the PERSONA directory that hold copies that look live (a kept-aside database set, a plain `.jsonl` copy, a backup),
 # so the JSONL pass and the database walk skip them (#838 spec 5.1, 5.4; `brain.utils.damaged_files`). `damaged_files` holds one
-# subfolder per repair event and, straight in it, the queue files that could not be read (below); `recover-backup-<ts>` is what
+# subfolder per repair event and, straight in it, the queue files that could not be read (below) and the records that could not
+# be read, which are never deleted (`brain.health.unreadable.RECORD_FILES`); `recover-backup-<ts>` is what
 # `nell recover` makes before it restores (a prefix, kept lower case: `is_skipped_dir_name` compares a folded name with it);
 # `backups` holds the daily and weekly copies (#838 spec 7.8).
 DAMAGED_FILES_DIRNAME: str = "damaged_files"

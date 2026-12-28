@@ -29,6 +29,10 @@ after 14 days is deleted by the clean-up (owner S159).
 Beside the replace offer, the notice holds the offers of ``voice.md`` and ``voicecraft.md``, the add-back and the new link key (6.5): the finder
 makes each one, and the looks and the answers go through ``OFFERS`` here.
 
+Before a file is moved or a backup put over it, its owner is given the right to read and write it, and one that then reads is
+left as it is (B110, ``file_ops.give_owner_access``). What this pass sets aside of a record (``RECORD_FILES``) is never deleted:
+it gets the flat name, which the clean-up leaves alone.
+
 A path in no list is left as it is and reported. The lists are 2.4's placements; ``CLASS_C`` is apart from ``RESTORE`` only because
 2.4 places them differently. Patterns are relative to the persona folder (to the home for ``HOME_FILES``), ``*`` within one name.
 
@@ -91,6 +95,7 @@ from brain.utils.damaged_files import link_aside, move_aside, queue_file_of, rel
 from brain.utils.file_lock import file_lock, locked_within
 from brain.utils.file_ops import (
     delete_file,
+    give_owner_access,
     is_dangling_link,
     is_link,
     list_dir,
@@ -126,6 +131,14 @@ class FileClass(enum.Enum):
 ASKED_WITHOUT_BACKUP = "soul_candidates.jsonl"
 #: The attunement backfill's state: with no backup, a state that says "done" takes its place (B73).
 BACKFILL_STATE = "attunement/backfill_state.json"
+#: The records, at the persona folder's root: what the pass sets aside of one is kept for good (B110).
+RECORD_FILES = (
+    "forgotten_memories.jsonl",
+    "soul_audit.jsonl",
+    "soul_audit.*.jsonl.gz",
+    "initiate_audit.jsonl",
+    "initiate_audit.*.jsonl.gz",
+)
 
 #: The first pattern that matches wins. A database in ``REBUILDABLE_DATABASES`` (``damage_note``, the one list) is rebuilt, not
 #: offered (2.3, S79), so it is on no list here: a damaged one is put back by the maintenance pass
@@ -216,12 +229,8 @@ PERSONA_FILES: tuple[tuple[FileClass, tuple[str, ...]], ...] = (
         FileClass.RESTORE,
         (
             "felt_time_state.json",
-            "forgotten_memories.jsonl",
-            "soul_audit.jsonl",
-            "soul_audit.*.jsonl.gz",
+            *RECORD_FILES,
             ASKED_WITHOUT_BACKUP,
-            "initiate_audit.jsonl",
-            "initiate_audit.*.jsonl.gz",
             "initiate_d_calls.jsonl",
             "d_calibration.jsonl",
             "source-manifest.json",
@@ -1091,6 +1100,9 @@ def _replace(
     nothing is done. A None action: nothing could be put over it, the live file is as it was."""
     before = stat_path(path)
     fault = read_fault(path)
+    if fault is not None and give_owner_access(path):
+        logger.warning("%s could not be read, so its owner was given the right to read and write it", path)
+        before, fault = stat_path(path), read_fault(path)  # ``before.mode`` is what a put-over may carry
     if before is None or fault is None:
         question_notice.forget(path, persona_dir)
         return None
@@ -1107,10 +1119,11 @@ def _replace(
         stamp = _filename_safe_timestamp(datetime.now(UTC))
         if _changed(path, before.key):
             return _CHANGED
+        record = path.parent == persona_dir and any(fnmatchcase(path.name, pattern) for pattern in RECORD_FILES)
         if backup is None:
-            return "reset_to_default", move_aside(path, persona_dir, stamp), fault
+            return "reset_to_default", move_aside(path, persona_dir, stamp, flat=record), fault
         data, action, mode = backup
-        kept = link_aside(path, persona_dir, stamp)  # the unreadable bytes stay, and the live path is never absent
+        kept = link_aside(path, persona_dir, stamp, flat=record)  # the unreadable bytes stay, the live path is never absent
         if _changed(path, before.key):
             return _CHANGED
         if path.name == VOCABULARY_FILENAME:

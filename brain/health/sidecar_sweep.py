@@ -25,7 +25,8 @@ Three families accumulate in the persona folder and nothing reaped them (the fir
   the stamp in its name in the same way; a ``.processing`` file and the ``.settled`` of the same stamp are one. Past
   ``DAMAGED_FILES_MAX_AGE_DAYS`` they are left while the entries file is there and every file of them reads, so that the next take-in gets
   them; otherwise the entries are deleted first and the marks after, and a delete that fails stops there (entries without
-  their marks would be worked on a second time). Marks alone are deleted (owner S159).
+  their marks would be worked on a second time). Marks alone are deleted (owner S159). A record's copy, straight in
+  ``damaged_files/`` too (``<record>.<stamp>``, #838 B110), is a file and no queue file, so it is never deleted.
 
 * ``models/relevance_judge.<stamp>/`` — a judge folder set aside beside itself because it could not be moved into
   ``damaged_files/`` (#838 3.10). Dated by the stamp in its name and deleted in the same way. A folder of either kind that

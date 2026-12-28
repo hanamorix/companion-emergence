@@ -68,6 +68,7 @@ from brain.setup import (
     validate_persona_name,
     write_persona_config,
 )
+from brain.utils.damaged_files import queue_file_of
 from brain.utils.time import iso_utc
 
 # Text externalized to prompt_strings.toml [cli] (issue #129 stage 2b).
@@ -1723,6 +1724,8 @@ def _health_show_handler(args: argparse.Namespace) -> int:
             found = Path(qpath)  # a judge folder that could not be moved is set aside beside itself, and goes the same way
             kept = dev_constants.DAMAGED_FILES_DIRNAME in found.parts or found.name.startswith(f"{champion_dir(persona_dir).name}.")
             said = f" (kept for {dev_constants.DAMAGED_FILES_MAX_AGE_DAYS} days)" if kept else ""
+            if found.parent.name == dev_constants.DAMAGED_FILES_DIRNAME and queue_file_of(found.name) is None:
+                said = " (kept)"  # a record's copy, straight in the folder: never deleted (#838 B110)
             print(f"             forensic: {qpath}{said}")
 
     return 0

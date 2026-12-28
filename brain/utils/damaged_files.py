@@ -1,8 +1,8 @@
 """Where a repair keeps a damaged file aside, and which folders of a persona folder the file walks skip (#838, spec 5.1, 5.4).
 
 One function builds the path of a kept-aside file: ``<persona>/damaged_files/<stamp>/<the file's path relative to the
-persona folder>`` (a queue file that cannot be read gets no stamp folder: ``damaged_files/<name>.<stamp>``, read back by
-``queue_file_of``); ``move_aside`` is the one mover into it (a corrupt backup, a damaged blob, a damaged database set, a
+persona folder>`` (a queue file or a record that cannot be read gets no stamp folder: ``damaged_files/<name>.<stamp>``; a
+queue file's name is read back by ``queue_file_of``, and a record's copy is never deleted); ``move_aside`` is the one mover into it (a corrupt backup, a damaged blob, a damaged database set, a
 queue file) and ``link_aside`` the one that keeps a file aside WITHOUT moving it (a hard link, a copy where links are unsupported: the live path is
 never absent). The names of the folders that hold copies that look live (a kept-aside database set, a plain ``.jsonl``
 copy, a backup) are constants in ``brain.dev_constants`` (``DAMAGED_FILES_DIRNAME``, ``RECOVER_BACKUP_PREFIX``,
@@ -81,7 +81,7 @@ def keep_aside_decision(path: Path, persona_dir: Path | None) -> KeepAside:
 
 
 def stamp_folders(persona_dir: Path) -> list[tuple[datetime, Path]]:
-    """``(its date, the folder)`` of every entry of ``damaged_files/`` that is named by a stamp alone; a queue file is not."""
+    """``(its date, the folder)`` of every entry of ``damaged_files/`` that is named by a stamp alone; a queue file or a record's copy is not."""
     folder = persona_dir / dev_constants.DAMAGED_FILES_DIRNAME
     found = []
     for name in list_dir(folder):
@@ -164,7 +164,7 @@ def queue_file_of(filename: str) -> tuple[str, str] | None:
 
 def kept_aside_path(persona_dir: Path, path: Path, stamp: str, attempt: int = 0, *, flat: bool = False) -> Path:
     """The place ``path`` is kept aside at: ``persona_dir/damaged_files/<stamp>/<path relative to persona_dir>``, or with
-    ``flat`` (a queue file that cannot be read, #838 2.3) ``persona_dir/damaged_files/<file name>.<stamp>``.
+    ``flat`` (a queue file or a record that cannot be read, #838 2.3, B110) ``persona_dir/damaged_files/<file name>.<stamp>``.
 
     Makes the folders down to the file's parent and nothing else; the file itself is the caller's to link, copy or move.
     ``attempt`` > 0 appends ``-<attempt>`` to the file name, for a caller that loops on ``FileExistsError`` because the name
@@ -216,9 +216,17 @@ def move_aside(path: Path, persona_dir: Path, stamp: str, *, source: Path | None
 
 
 def link_aside(
-    path: Path, persona_dir: Path, stamp: str, *, source: Path | None = None, data: bytes | None = None, link: bool = True
+    path: Path,
+    persona_dir: Path,
+    stamp: str,
+    *,
+    source: Path | None = None,
+    data: bytes | None = None,
+    link: bool = True,
+    flat: bool = False,
 ) -> Path:
-    """Keep ``path``'s bytes at ``kept_aside_path(persona_dir, path, stamp)`` WITHOUT moving the live file; a taken name gets ``-<n>``.
+    """Keep ``path``'s bytes at ``kept_aside_path(persona_dir, path, stamp, flat=flat)`` WITHOUT moving the live file; a taken
+    name gets ``-<n>``.
 
     A hard link (a copy, with its times and mode, where links are unsupported): the live path is never absent, so a reader that
     arrives mid-repair sees either the damaged file or its replacement, never "missing", and a failed install leaves the live file
@@ -242,7 +250,7 @@ def link_aside(
         make_private(source)
     for attempt in range(100):
         # outside the try: a failure to make the folders is the caller's OSError, not "this name is taken"
-        target = kept_aside_path(persona_dir, path, stamp, attempt)
+        target = kept_aside_path(persona_dir, path, stamp, attempt, flat=flat)
         if data is None and link:
             try:
                 os.link(source, target)
