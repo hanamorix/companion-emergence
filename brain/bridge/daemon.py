@@ -881,7 +881,8 @@ def cmd_start(args, *, out: dict | None = None) -> int:
         # or run by the user's own scheduler); the only fix, reading the rebuild notice in `run_rebuild_step`, would stop every
         # command retrying while it stands (departing from HSR item 4, S111), and holding the lock across the spawn is ruled out
         # by the comment above (the runner could not take it). The same gap already exists for a second `cmd_start`
-        # (`_rotate_bridge_log`).
+        # (`_rotate_bridge_log`). `run_update_step` (#594) takes the lock in the same way when one of the six commands has a
+        # one-time update to run or a number to record.
         release_lock(persona_dir, fd)
     # #456 (D20, S-h): a persona whose service is installed starts through its manager, so the manager owns the bridge
     # (and a later stop goes the service way); the readiness wait gets what is left of the same 50 s budget.

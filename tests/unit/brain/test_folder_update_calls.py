@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -42,11 +43,11 @@ def _recorder(monkeypatch, persona: Path, seen: list, target: object, name: str,
     [["dream"], ["heartbeat"], ["reflex"], ["research"], ["soul", "review"], ["chat", "--no-bridge", "hello"]],
     ids=["dream", "heartbeat", "reflex", "research", "soul-review", "chat"],
 )
-def test_a_command_updates_the_folder_before_it_reads_it(persona, monkeypatch, argv) -> None:
+def test_a_command_updates_the_folder_before_it_reads_it(persona, monkeypatch, capsys, argv) -> None:
     seen: list[tuple[str, bool]] = []
     _recorder(monkeypatch, persona, seen, folder_updates, "run_due_updates", "updates")
     # Provider routing is each command's first read of the folder; the command ends there.
-    monkeypatch.setattr(brain_cli, "_resolve_routing", lambda *a: seen.append(("read", _lock_is_free(persona))) or exit(0))
+    monkeypatch.setattr(brain_cli, "_resolve_routing", lambda *a: seen.append(("read", _lock_is_free(persona))) or sys.exit(0))
 
     def run(*extra: str) -> tuple[object, list]:
         seen.clear()
@@ -64,6 +65,7 @@ def test_a_command_updates_the_folder_before_it_reads_it(persona, monkeypatch, a
         assert run() == (2, [])
     finally:
         daemon.release_lock(persona, fd)
+    assert "Try again when it has finished." in capsys.readouterr().err
     monkeypatch.setattr(state_file, "is_running", lambda persona_dir: True)
     assert run() == (0, [("read", True)])
 
