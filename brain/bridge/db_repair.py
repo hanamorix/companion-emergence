@@ -793,14 +793,27 @@ def _still_damaged(persona_dir: Path, group: list[str]) -> bool:
     index that they make (spec 8.5, build answer B55): missing or empty with a copy there, the integrity check, and the
     counter against the change log and the pair record. A database that cannot be read does not pass. One that another program
     holds, or a fault that may pass (`may_pass`), raises: a failed attempt, so that it is looked at again, with the note kept.
-    For the pair the note's ``older`` then says what the look found."""
+    A page that the check could not read may pass too: the check is made once more at once, and the database does not pass
+    when that fails as well. For the pair the note's ``older`` then says what the look found.
+
+    Accepted edges (#838 B105, P4): an error that the check meets every time while the read of the whole database succeeds, a
+    disk that stays full or read-only, or memory that never suffices, keeps the repair trying: the app stays stopped and no
+    replacement is offered; nothing is lost. A fault that hits the look and the read after it alike (a dropped network disk)
+    still replaces the file, the old one kept."""
     damaged = False
     compared, lost = set(), []
     for name in group:  # both members of a pair are looked at
         db = persona_dir / name
         try:
             # behind a folder that links outside the persona folder not even an index is mended
-            if _fails_check(db, leave=keep_aside_decision(db, persona_dir) is not KeepAside.PERSONA):
+            leave = keep_aside_decision(db, persona_dir) is not KeepAside.PERSONA
+            try:
+                failed = _fails_check(db, leave=leave)
+            except BrainIntegrityError as exc:
+                if exc.__cause__ is not None:
+                    raise
+                failed = _fails_check(db, leave=leave)  # rows and no error: a page the check could not read
+            if failed:
                 damaged = True
                 continue
         except (OSError, BrainIntegrityError, *integrity_retry.DATABASE_FAULTS) as exc:

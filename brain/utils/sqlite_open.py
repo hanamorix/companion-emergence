@@ -2062,8 +2062,8 @@ def lost_changes(
     with none of the open's effects, for the repair's look before it changes anything (spec 8.5) and the hourly copy's before
     it replaces a copy (8.3): nothing is stopped, reported or moved, and no database or log is made (with ``beside_writers``
     their empty ``-wal`` and ``-shm`` can be). A missing database counts as 0 and is not made; a
-    log that is not there is not made; a log that cannot be read counts as none, as at the open, which detaches it. A log that
-    another program holds (``held``) raises. A pair record that cannot be read raises its ``OSError``: the database could then
+    log that is not there is not made; a log that cannot be read counts as none, as at the open, which detaches it. An error at
+    the log for which ``held`` answers yes raises: another program holds it, or, for the repair, the fault may pass. A pair record that cannot be read raises its ``OSError``: the database could then
     not be compared with its copy, which is not a pass.
 
     ``beside_writers`` (the hourly copy): both files are opened plain read-only. `untouched_uri_options` reads a file with no
@@ -2239,20 +2239,25 @@ def is_not_the_files_fault(exc: sqlite3.Error) -> bool:
 
 def may_pass(path: Path, exc: BaseException) -> bool:
     """True when ``exc``, met while ``path`` (a database or its change log) was looked at, is a fault from outside that a later
-    look may not meet: `is_not_the_files_fault` of the error or of an integrity check's cause, or too little memory for the
-    check. A disk error and "cannot open" can also come from a file that stays unreadable, so for those the file is read once
-    more (`brain.health.unreadable.read_fault`): one that does not read then is not a passing fault (#838 spec 8.7, B55)."""
+    look may not meet: `is_not_the_files_fault` of the error or of an integrity check's cause, too little memory for the
+    check, or a failed look at the file (``OSError``). A disk error, "cannot open" and a failed look can also come from a file
+    that stays unreadable, so for those the file is read once more (`brain.health.unreadable.read_fault`): one that does not
+    read then, and a folder, is not a passing fault (#838 spec 8.5, B55)."""
     from brain.health.anomaly import BrainIntegrityError
     from brain.health.unreadable import read_fault
 
     cause = exc.__cause__ if isinstance(exc, BrainIntegrityError) else exc
     if isinstance(cause, MemoryError):
         return True
-    if not is_not_the_files_fault(cause):
+    if not isinstance(cause, OSError):
+        if not is_not_the_files_fault(cause):
+            return False
+        if cause.sqlite_errorcode & 0xFF not in (sqlite3.SQLITE_IOERR, sqlite3.SQLITE_CANTOPEN):
+            return True
+    if read_fault(path) is not None:
         return False
-    if cause.sqlite_errorcode & 0xFF not in (sqlite3.SQLITE_IOERR, sqlite3.SQLITE_CANTOPEN):
-        return True
-    return read_fault(path) is None
+    found = stat_path(path)
+    return found is None or not found.is_dir  # `read_fault` answers None for a folder too, where nothing was read
 
 
 def replay_change_log(conn: sqlite3.Connection, db_path: str | Path, damaged: int | None) -> None:
@@ -2323,8 +2328,8 @@ def replay_change_log(conn: sqlite3.Connection, db_path: str | Path, damaged: in
 
 def _check_log(log_path: Path, db_path: Path) -> None:
     """``ReplayImpossibleError`` unless the change log of ``db_path`` is there and passes the integrity check (a short index in it
-    is always mended). A held log propagates, and so does a mend's full or read-only disk; a log that cannot be opened is one
-    that cannot be read (spec 8.7 (b))."""
+    is always mended). A held log and a fault that may pass (`may_pass`: a mend's full or read-only disk among them) propagate;
+    a log that cannot be opened is one that cannot be read (spec 8.7 (b))."""
     from brain.health.anomaly import BrainIntegrityError
     from brain.health.unreadable import database_is_held
 

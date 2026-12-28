@@ -947,16 +947,23 @@ def _stays_unreadable(monkeypatch, path: Path) -> None:
     monkeypatch.setattr(unreadable, "read_fault", lambda at: OSError(errno.EIO, "injected") if at == path else real(at))
 
 
+_UNREAD_PAGE = BrainIntegrityError("db", "failed to get page 3")  # rows of the check: no SQLite error is its cause
+
+
 @pytest.mark.parametrize(
-    ("exc", "lasting"),
+    ("exc", "times", "unreadable_file", "waited", "restored"),
     [
-        pytest.param(_refused_check(sqlite3.SQLITE_IOERR), False, id="ioerr"),
-        pytest.param(_sqlite_fault(sqlite3.SQLITE_FULL), False, id="full"),
-        pytest.param(_refused_check(MemoryError()), False, id="no-memory"),
-        pytest.param(_refused_check(sqlite3.SQLITE_IOERR), True, id="ioerr-unreadable"),
+        pytest.param(_refused_check(sqlite3.SQLITE_IOERR), 1, False, 1, False, id="ioerr"),
+        pytest.param(_refused_check(MemoryError()), 1, False, 1, False, id="no-memory"),
+        pytest.param(_refused_check(sqlite3.SQLITE_IOERR), 1, True, 0, True, id="ioerr-unreadable"),
+        pytest.param(OSError(errno.EIO, "injected"), 1, False, 1, False, id="failed-look"),
+        pytest.param(_UNREAD_PAGE, 1, False, 0, False, id="page-read-at-the-second-check"),
+        pytest.param(_UNREAD_PAGE, 2, False, 0, True, id="page-unread-twice"),
     ],
 )
-def test_only_a_fault_that_stays_restores(persona, starts, _no_real_stop, monkeypatch, exc, lasting):
+def test_only_a_fault_that_stays_restores(
+    persona, starts, _no_real_stop, monkeypatch, exc, times, unreadable_file, waited, restored
+):
     """#838 B55: a database that cannot be read is restored; a fault that may pass keeps the note and is looked at again."""
     path = persona / "crystallizations.db"
     _make_db(path)
@@ -964,7 +971,7 @@ def test_only_a_fault_that_stays_restores(persona, starts, _no_real_stop, monkey
     with closing(sqlite3.connect(path)) as conn, conn:
         conn.execute("INSERT INTO t VALUES ('since the copy')")
     _write_note(persona, [path.name])
-    real, left = db_repair.check_database_file, [1]
+    real, left = db_repair.check_database_file, [times]
 
     def faulty(looked_at, *args, **kwargs):
         if Path(looked_at) == path and left[0]:  # the live file only, never a temp
@@ -973,14 +980,26 @@ def test_only_a_fault_that_stays_restores(persona, starts, _no_real_stop, monkey
         return real(looked_at, *args, **kwargs)
 
     monkeypatch.setattr(db_repair, "check_database_file", faulty)
-    if lasting:
+    if unreadable_file:
         _stays_unreadable(monkeypatch, path)
     seen: list = []
 
     db_repair.run_repair(persona, sleep=lambda _: seen.append(_note(persona)["state"]))
 
-    assert seen == ([] if lasting else ["failed"])
-    assert _old_rows(path) == ([("old",)] if lasting else [("old",), ("since the copy",)])
+    assert seen == ["failed"] * waited
+    assert _old_rows(path) == ([("old",)] if restored else [("old",), ("since the copy",)])
+    assert _note(persona) is None and len(starts) == 1
+
+
+def test_a_folder_where_a_change_log_belongs_holds_no_repair_up(persona, starts, _no_real_stop):
+    _copied_persona(persona)
+    log = persona / dev_constants.CHANGE_LOG_DIRNAME / "memories_changes.db"
+    log.unlink()
+    log.mkdir()
+    _write_note(persona)
+
+    db_repair.run_repair(persona, sleep=_no_sleep)
+
     assert _note(persona) is None and len(starts) == 1
 
 
