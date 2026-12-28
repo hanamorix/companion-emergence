@@ -265,6 +265,7 @@ If it's a decision that affects the code or the plan, it belongs in an issue or 
 - **Don't keep a branch open for weeks.** The longer it lives, the worse the merge. Better to split work into smaller PRs.
 - **Don't merge a PR into another PR's branch.** Merge bottom-up into main and let GitHub retarget the next PR (see "Stacked pull requests"). The `stack-guard` check is red until a PR targets main.
 - **Don't add a `WIP.md` or `CLAIMS.md` file to the repo to track who's on what.** It just moves the merge-conflict problem into the repo itself. Draft PRs already do this job.
+- **Don't edit `brain/main_number.txt`, and add lines to the update list in `brain/folder_updates.py` only with `None` as the number** (#594): a job on main writes both. To run an old update again, add a new line. The `marker-scan` check goes red otherwise.
 
 ## Quick reference
 

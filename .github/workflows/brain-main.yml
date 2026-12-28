@@ -55,8 +55,7 @@ jobs:
         with:
           ref: ${{ github.event.workflow_run.head_sha || github.sha }}
 
-      # The tested commit carries the previous number (#594). main-number.yml's commit on top of it is taken when
-      # it is there: one parent, the tested commit, and the job's author and subject. Nothing else on main is taken.
+      # Only main-number.yml's commit (#594) is taken: one parent, the tested commit, and the job's author and subject.
       - name: Switch to the numbered commit
         if: github.event_name == 'workflow_run'
         shell: bash  # pipefail: a failed git log fails the job instead of building the unnumbered commit

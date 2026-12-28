@@ -49,8 +49,8 @@ def step_needed(persona_dir: Path) -> bool:
 def run_due_updates(persona_dir: Path) -> None:
     """Run the updates due for ``persona_dir``, then record this app's number there. Never raises on a failure.
 
-    Due: the number is None or above the folder's. The record is written only when all of them succeeded, the config
-    file exists and its number differs; a lower number is written too (an older version writes its own).
+    The record is written only when all of them succeeded, the config file exists and its number differs; a lower
+    number is written too (an older version writes its own).
     """
     if APP_NUMBER is None:
         return

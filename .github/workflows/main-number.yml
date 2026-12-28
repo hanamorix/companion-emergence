@@ -9,6 +9,7 @@ name: main-number
 # No concurrency group and no retry count: after two close merges each run adds its own 1, and the one whose push is
 # refused because main has moved starts again. A push refused though main has not moved fails the run. A failed run
 # leaves main as it was, and the next one fills every unnumbered line.
+# Accepted: two jobs that commit on one main in the same second make one and the same commit; its number covers both.
 
 on:
   push:
