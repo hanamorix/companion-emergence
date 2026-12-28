@@ -765,8 +765,8 @@ def _copy_at_startup(path: Path, res: toml_io.TomlRead, registry: dict[str, Any]
     """Keep the file's one start-up copy, ``tunables.toml.bak1`` (#838 7.6), up to date with ``res``, the file as just read ``ok``.
 
     A value of the wrong type is not copied: the copy keeps the one it had, else the default, and is not renewed at all when
-    that entry cannot be changed in place. Only a copy that reads back ``ok`` replaces the last one, and an unchanged file
-    makes no new one. The caller holds the settings lock. A failure is logged and keeps the old copy.
+    that entry cannot be changed in place. Only a copy that reads back ``ok`` and holds a setting replaces the last one, and an
+    unchanged file makes no new one. The caller holds the settings lock. A failure is logged and keeps the old copy.
     """
     # Known and accepted: a repair from this copy gives a damaged setting as it was at the last start; hand edits made to it
     # after that start are lost from the file, though not from the kept damaged file.
