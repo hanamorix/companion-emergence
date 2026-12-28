@@ -1393,8 +1393,11 @@ class MemoryStore:
         return self._db_path.parent
 
     @contextmanager
-    def _rolls_back_on_error(self) -> Iterator[None]:
+    def _rolls_back_on_error(self) -> Iterator[bool]:
         """Run a write and its commit; if either raises, roll back the transaction this block opened and re-raise.
+
+        Yields whether this block is the one that opens the transaction. A commit that reports an error for a change that
+        did land raises here like any other, except for a new memory (`_commit_new_memory`).
 
         sqlite3 opens a transaction before a write, and a write that fails leaves the connection inside it: the next
         writer's commit would then take the failed call's earlier statements with it, and the code that refuses to start
@@ -1404,11 +1407,41 @@ class MemoryStore:
         """
         opened_here = not self._conn.in_transaction
         try:
-            yield
+            yield opened_here
         except BaseException:
             if opened_here and self._conn.in_transaction:
                 self._conn.rollback()
             raise
+
+    def _has_row(self, memory_id: str) -> bool:
+        """True when a memory with this id is there. A plain look: no recall bump."""
+        return self._conn.execute("SELECT 1 FROM memories WHERE id = ?", (memory_id,)).fetchone() is not None
+
+    def _commit_new_memory(self, memory_id: str, opened_here: bool) -> None:
+        """Commit the insert of a new memory; a commit SQLite refused counts as done when the row is there (#838 B107).
+
+        The memory's file is written before the change log, so a commit refused at the log leaves the row saved. Raised,
+        each new try would save one more. The look is by the new row's own id: the change counter, which the links go by
+        (`HebbianMatrix._write`), can be moved by another writer and would take a lost row for saved. No look while a
+        transaction is open (a caller's own), and a look that fails leaves the commit's error to go out.
+
+        Only a new memory: any other write of this store that did land is still reported as an error and the steps after it
+        are skipped. Left as it is on purpose (owner, 2026-12-27): on a disk that full or broken little else works either.
+        """
+        try:
+            self._conn.commit()
+        except sqlite3.Error as exc:
+            if opened_here and self._conn.in_transaction:
+                self._conn.rollback()
+            landed = False
+            if not self._conn.in_transaction:
+                try:
+                    landed = self._has_row(memory_id)
+                except sqlite3.Error:
+                    pass
+            if not landed:
+                raise
+            logger.warning("memory %s is saved, but its commit reported an error: %s", memory_id, exc)
 
     def checked_emotions(self, emotions: dict[str, Any], *, half_lives: Mapping[str, float | None] | None = None) -> dict[str, Any]:
         """The map of feelings checked against her vocabulary (see `checked`): the names to store, under her spellings, with their values.
@@ -1471,7 +1504,8 @@ class MemoryStore:
         `checked_emotions` itself (`add_memory`, which gates on the checked feelings) so the check runs once.
 
         A failed write is rolled back when this call opened the transaction it ran in (a transaction the caller already
-        had open is left as it was), so a failure does not leave one open for the next writer. A write that fails as over a
+        had open is left as it was), so a failure does not leave one open for the next writer. A refused commit whose row is
+        there is a save (`_commit_new_memory`). A write that fails as over a
         damaged search index is the exception: any open transaction is rolled back, the index is checked and mended
         (`_mend_search_index`), and when that leaves no damage unmended the memory is written once more. A caller's earlier
         writes in that transaction are then lost although this call succeeds, so no caller holds one across it.
@@ -1512,9 +1546,9 @@ class MemoryStore:
             memory = self.checked(memory)
 
         def save() -> int | None:
-            with self._rolls_back_on_error():
+            with self._rolls_back_on_error() as opened_here:
                 rowid = self._insert_memory_row(memory)
-                self._conn.commit()
+                self._commit_new_memory(memory.id, opened_here)
             return rowid
 
         rowid = save_past_a_damaged_index(self._conn, save, self._mend_search_index)
@@ -3627,7 +3661,7 @@ class MemoryStore:
         snapshot, set state='active'. NULL snapshot logs a warning and
         returns without mutating (defensive). Raises KeyError if unknown.
         """
-        if not self._conn.execute("SELECT 1 FROM memories WHERE id = ?", (memory_id,)).fetchone():
+        if not self._has_row(memory_id):
             raise KeyError(f"Unknown memory id: {memory_id!r}")
         row = self._conn.execute(
             "SELECT content_snapshot FROM memories WHERE id = ?", (memory_id,)
@@ -3688,7 +3722,7 @@ class MemoryStore:
         """Drop the row. Caller MUST write the graveyard entry first.
         Raises KeyError if unknown.
         """
-        if not self._conn.execute("SELECT 1 FROM memories WHERE id = ?", (memory_id,)).fetchone():
+        if not self._has_row(memory_id):
             raise KeyError(f"Unknown memory id: {memory_id!r}")
         self._conn.execute("DELETE FROM memories WHERE id = ?", (memory_id,))
         self._conn.commit()
@@ -4290,7 +4324,8 @@ class MemoryStore:
 
         Raises RuntimeError when the connection is already inside a transaction, as its siblings do, and, on any
         database error inside the transaction, rolls back and raises it again (over a damaged search index, after the check,
-        the transaction runs once more, as in `create`).
+        the transaction runs once more, as in `create`). A refused commit whose row is there is a save
+        (`_commit_new_memory`).
         """
         referent_id = memory.metadata.get("grief_referent_id")
         if not isinstance(referent_id, str) or not referent_id:
@@ -4308,7 +4343,7 @@ class MemoryStore:
                     self._conn.rollback()
                     return None
                 rowid = self._insert_memory_row(memory)
-                self._conn.commit()
+                self._commit_new_memory(memory.id, True)  # the transaction is the one begun above
             except BaseException:
                 self._conn.rollback()
                 raise

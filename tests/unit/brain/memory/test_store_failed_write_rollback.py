@@ -15,6 +15,7 @@ from pathlib import Path
 import pytest
 
 from brain.memory.store import Memory, MemoryStore
+from tests.unit.brain.memory.test_hebbian import _ConnProxy, _log_without_room
 
 
 def _mem(content: str, *, emotions: dict[str, float] | None = None) -> Memory:
@@ -94,3 +95,32 @@ def test_a_failed_deactivate_leaves_no_open_transaction_and_the_next_write_succe
     row_a, row_b = _durable(store.db_path, a.id), _durable(store.db_path, b.id)
     assert row_a is not None and row_a["active"] == 0
     assert row_b is not None and row_b["active"] == 1
+
+
+_AS_BEFORE = pytest.mark.no_base_failure(reason="a guard of the new rule: the error is raised, as it was before")
+
+
+@pytest.mark.parametrize("write", ["create", "grief", pytest.param("lost", marks=_AS_BEFORE)])
+def test_a_new_memory_is_saved_when_its_row_stands_after_a_refused_commit(
+    store: MemoryStore, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, write: str
+) -> None:
+    memory = Memory.create_new(content="Bob", memory_type="grief_event", domain="us", metadata={"grief_referent_id": "gone"})
+    told: list[int] = []
+    monkeypatch.setattr(store, "_notify_committed", lambda _memory, rowid: told.append(rowid))
+
+    if write == "lost":  # the commit is refused and nothing landed
+        real, error = store._conn, sqlite3.OperationalError("refused at the commit")
+
+        def commit() -> None:
+            raise error
+
+        store._conn = _ConnProxy(real, on_commit=commit)
+        with pytest.raises(sqlite3.OperationalError) as raised:
+            store.create(memory)
+        store._conn = real
+        assert raised.value is error and not told and _durable(store.db_path, memory.id) is None
+        return
+    with _log_without_room(store):  # a real refusal at the change log, by a file size limit (POSIX)
+        saved = store.create(memory) if write == "create" else store.create_grief_touch_unless_recent(memory, hours=2.0)
+    assert saved == memory.id and told == [1] and memory.id in caplog.text
+    assert _durable(store.db_path, memory.id) is not None
