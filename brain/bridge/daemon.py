@@ -36,6 +36,9 @@ from types import SimpleNamespace
 
 import httpx
 
+from brain import (
+    folder_updates,  # at the top: main's number is read before any wait for a lock (#594)
+)
 from brain.bridge import respawn_guard, start_backoff, state_file
 from brain.bridge.shutdown import REASON_USER_STOP
 from brain.health.log_rotation import rotate_rolling_size
@@ -696,7 +699,7 @@ def run_rebuild_step(persona_dir: Path) -> int | None:
         return None
     fd = acquire_lock(persona_dir)
     if fd is None:
-        _say("A start or an update of your memories is under way. Try again when it has finished.")
+        _say(_UNDER_WAY_MSG)
         return 2
     try:
         if not _rebuild_needed(persona_dir, False):
@@ -704,6 +707,48 @@ def run_rebuild_step(persona_dir: Path) -> int | None:
         return _rebuild_under_lock(persona_dir)
     finally:
         release_lock(persona_dir, fd)
+
+
+_UNDER_WAY_MSG = "A start or an update of your memories is under way. Try again when it has finished."
+
+
+def _update_needed(persona_dir: Path) -> bool:
+    """``folder_updates.step_needed``, never raising: a folder whose entry cannot be read is logged and runs no update."""
+    try:
+        return folder_updates.step_needed(persona_dir)
+    except Exception:  # noqa: BLE001 - a failed read never stops a start or a command
+        with _runtime_log(persona_dir):
+            logger.warning("could not read the number of %s; no one-time update was run", persona_dir.name, exc_info=True)
+        return False
+
+
+def _run_folder_updates(persona_dir: Path) -> None:
+    """The one-time updates of a folder (#594), run with the start lock held. A failure is logged and never raises; with
+    nothing to do, the bridge stack that ``_runtime_log`` imports is not loaded."""
+    if _update_needed(persona_dir):
+        with _runtime_log(persona_dir):
+            folder_updates.run_due_updates(persona_dir)
+
+
+def run_update_step(persona_dir: Path) -> int | None:
+    """The one-time updates for the commands that run the thinking without the brain (#594): None to go on, or the exit
+    code 2 when the start lock is held. With a brain recorded running, or nothing to do, no lock is taken.
+
+    Accepted limits: a brain that is already running reads main's number only at its next start, so until then these
+    commands run with the new files; a command typed while a brain is starting can be refused and is typed again, and a
+    start made while a command runs its updates finds the lock held in the same way.
+    """
+    if state_file.is_running(persona_dir) or not _update_needed(persona_dir):
+        return None
+    fd = acquire_lock(persona_dir)
+    if fd is None:
+        _say(_UNDER_WAY_MSG)
+        return 2
+    try:
+        _run_folder_updates(persona_dir)
+    finally:
+        release_lock(persona_dir, fd)
+    return None
 
 
 # S57: cmd_start's refusal paths keep their existing wording, byte-identical.
@@ -787,6 +832,7 @@ def cmd_start(args, *, out: dict | None = None) -> int:
     # the hand-off to the child runner (the spawn and the service start come after it). release_lock is not idempotent: no other
     # release exists in this function.
     try:
+        _run_folder_updates(persona_dir)  # first thing under the lock (#594)
         # The need is asked again under the lock (HQD (4), as cmd_run does): another starter's rebuild may have finished while this
         # one reached the lock, and a step for nothing would end other commands (a nell chat --no-bridge session) first.
         if needed and _rebuild_needed(persona_dir, False):
@@ -1087,6 +1133,7 @@ def cmd_run(args) -> int:
             print("not starting: the running bridge was stopped on request", file=sys.stderr)
             logger.info("not starting: the bridge this run waited for was stopped on request")
             return 0
+        _run_folder_updates(persona_dir)  # after both refusals, so a run told not to start writes nothing (#594)
         if _rebuild_needed(persona_dir, False):
             # The rebuild step (S107, HS6 (b)), the one a service start makes because it does not pass through cmd_start. A failed
             # step counts as a start the back-off must see: start_backoff counts only noted starts, and without this systemd's

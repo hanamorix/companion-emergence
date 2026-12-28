@@ -33,6 +33,19 @@ APP_NUMBER = read_main_number(Path(__file__).parent)
 UPDATES: list[tuple[int | None, Callable[[Path], None]]] = []
 
 
+def _due(folder_number: int) -> list[Callable[[Path], None]]:
+    return [update for number, update in UPDATES if number is None or number > folder_number]
+
+
+def step_needed(persona_dir: Path) -> bool:
+    """Would ``run_due_updates`` have anything to do: an update due, or another number to record? Raises when the folder's
+    entry cannot be read."""
+    if APP_NUMBER is None:
+        return False
+    folder_number = PersonaConfig.load(persona_dir / "persona_config.json").last_main_number
+    return bool(_due(folder_number)) or folder_number != APP_NUMBER
+
+
 def run_due_updates(persona_dir: Path) -> None:
     """Run the updates due for ``persona_dir``, then record this app's number there. Never raises on a failure.
 
@@ -44,9 +57,8 @@ def run_due_updates(persona_dir: Path) -> None:
     path = persona_dir / "persona_config.json"
     try:
         folder_number = PersonaConfig.load(path).last_main_number
-        for number, update in UPDATES:
-            if number is None or number > folder_number:
-                update(persona_dir)
+        for update in _due(folder_number):
+            update(persona_dir)
         if stat_path(path) is not None:
             config = PersonaConfig.load(path)  # read again: an update may have changed it
             if config.last_main_number != APP_NUMBER:

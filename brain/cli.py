@@ -16,7 +16,11 @@ import sys
 import time
 from pathlib import Path
 
-from brain import __version__, prompt_strings
+from brain import (
+    __version__,
+    folder_updates,  # noqa: F401 - at the top: main's number is read before any wait for a lock (#594)
+    prompt_strings,
+)
 from brain.bridge import state_file
 from brain.bridge.provider import get_provider
 from brain.emotion import engine as emotion_engine
@@ -1080,6 +1084,8 @@ def _dream_handler(args: argparse.Namespace) -> int:
     # prettier but stores don't implement __enter__/__exit__ yet.
     from brain.engines.dream import NoSeedAvailable
 
+    if (refused := _update_folder_or_refuse(persona_dir, args.dry_run)) is not None:
+        return refused
     provider_name, _ = _resolve_routing(persona_dir, args)
     store = MemoryStore(db_path=persona_dir / "memories.db")
     result = None
@@ -1147,6 +1153,16 @@ def _drain_emotion_engine(persona_dir: Path) -> None:
     emotion_engine.engine_for(persona_dir).note_active(datetime.now(UTC))
 
 
+def _update_folder_or_refuse(persona_dir: Path, dry_run: bool) -> int | None:
+    """Run the folder's one-time updates (#594): None to go on, or an exit code to return. Called by the six commands before
+    they first read or write the folder. A dry run writes nothing, so it runs none."""
+    if dry_run:
+        return None
+    from brain.bridge import daemon
+
+    return daemon.run_update_step(persona_dir)
+
+
 def _engine_ready_or_refuse(persona_dir: Path, dry_run: bool) -> int | None:
     """Make the emotion engine ready before a command's work (Engine 6, spec 3.1 S6, S107): None to go on, or an exit code to return.
 
@@ -1195,6 +1211,8 @@ def _heartbeat_handler(args: argparse.Namespace) -> int:
             f"Otherwise create {persona_dir} manually to start a fresh persona."
         )
     default_arcs_path = Path(__file__).parent / "engines" / "default_reflex_arcs.json"
+    if (refused := _update_folder_or_refuse(persona_dir, args.dry_run)) is not None:
+        return refused
     provider_name, searcher_name = _resolve_routing(persona_dir, args)
     searcher = get_searcher(searcher_name)
 
@@ -1322,6 +1340,8 @@ def _reflex_handler(args: argparse.Namespace) -> int:
         )
 
     default_arcs_path = Path(__file__).parent / "engines" / "default_reflex_arcs.json"
+    if (refused := _update_folder_or_refuse(persona_dir, args.dry_run)) is not None:
+        return refused
     provider_name, _ = _resolve_routing(persona_dir, args)
 
     store = MemoryStore(db_path=persona_dir / "memories.db")
@@ -1382,6 +1402,8 @@ def _research_handler(args: argparse.Namespace) -> int:
             f"Otherwise create {persona_dir} manually to start a fresh persona."
         )
 
+    if (refused := _update_folder_or_refuse(persona_dir, args.dry_run)) is not None:
+        return refused
     provider_name, searcher_name = _resolve_routing(persona_dir, args)
     store = MemoryStore(db_path=persona_dir / "memories.db")
     try:
@@ -2024,6 +2046,8 @@ def _soul_review_handler(args: argparse.Namespace) -> int:
             f"No persona directory at {persona_dir}. Persona {args.persona!r} does not exist."
         )
 
+    if (refused := _update_folder_or_refuse(persona_dir, args.dry_run)) is not None:
+        return refused
     provider_name, _ = _resolve_routing(persona_dir, args)
     store = MemoryStore(db_path=persona_dir / "memories.db")
     try:
@@ -2357,6 +2381,8 @@ def _chat_direct_mode(args: argparse.Namespace) -> int:
             f"Otherwise create {persona_dir} manually to start a fresh persona."
         )
 
+    if (refused := _update_folder_or_refuse(persona_dir, False)) is not None:  # chat has no dry run
+        return refused
     provider_name, _ = _resolve_routing(persona_dir, args)
 
     one_shot = bool(getattr(args, "message", None))
