@@ -512,7 +512,8 @@ def test_the_days_of_a_repair_do_not_count_against_the_kept_folders(persona, fou
     found = None if found_days_ago is None else iso_utc(datetime.now(UTC) - timedelta(days=found_days_ago))
     damage_note.write_note(persona, list(PAIR), "test")
     damage_note._change(persona, {"found_at": found})
-    question_notice.offer(persona, "add_back", own, f"kept{until_day(datetime(2000, 1, 1, tzinfo=UTC))}", folders=[own])
+    old = until_day(datetime(2000, 1, 1, tzinfo=UTC))
+    question_notice.offer(persona, "add_back", own, f"kept{old}, or deleted on 2000-01-01.", folders=[own])
     aside = db_repair._KeptAside()
     aside.folders.add(own)
 
@@ -522,7 +523,8 @@ def test_the_days_of_a_repair_do_not_count_against_the_kept_folders(persona, fou
 
     db_repair._count_the_days(persona, aside)
     assert left() == [earlier_left, own_left]
-    assert _questions(persona)[own]["why"] == f"kept{until_day(kept_until(Path(own).name, folder=persona / own))}"
+    new = until_day(kept_until(Path(own).name, folder=persona / own))
+    assert _questions(persona)[own]["why"] == f"kept{new}, or deleted on {new.removeprefix(' until ')}."
     before = folder_date(Path(earlier).name, persona / earlier)
     damage_note.write_note(persona, list(PAIR), "a second damage")
     db_repair._count_the_days(persona, aside)

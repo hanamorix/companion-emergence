@@ -2326,6 +2326,19 @@ def replay_change_log(conn: sqlite3.Connection, db_path: str | Path, damaged: in
         raise ReplayImpossibleError(f"the record of changes cannot be applied: {type(exc).__name__}: {exc}") from exc
 
 
+def look_again_at_unread[T](look: Callable[[], T]) -> T:
+    """``look()``, made once more at once when an integrity check could not read a page: it says so in its rows, with no SQLite
+    error as its cause (#838 B105)."""
+    from brain.health.anomaly import BrainIntegrityError
+
+    try:
+        return look()
+    except BrainIntegrityError as exc:
+        if exc.__cause__ is not None or integrity_retry.is_damage(exc):
+            raise
+        return look()
+
+
 def _check_log(log_path: Path, db_path: Path) -> None:
     """``ReplayImpossibleError`` unless the change log of ``db_path`` is there and passes the integrity check (a short index in it
     is always mended). A held log and a fault that may pass (`may_pass`: a mend's full or read-only disk among them) propagate;
@@ -2337,7 +2350,7 @@ def _check_log(log_path: Path, db_path: Path) -> None:
     if found is None or found.size == 0:  # an empty file is no log, and a connect would delete the ``-wal`` beside it
         raise ReplayImpossibleError("the record of changes is missing")
     try:
-        check_database_file(log_path, caller="replay", mends=db_path)
+        look_again_at_unread(partial(check_database_file, log_path, caller="replay", mends=db_path))
     except (BrainIntegrityError, *integrity_retry.DATABASE_FAULTS) as exc:
         fault = exc.__cause__ if isinstance(exc, BrainIntegrityError) else exc  # the check raises SQLite's error as its cause
         code = getattr(fault, "sqlite_errorcode", None)

@@ -1033,9 +1033,33 @@ def test_a_passing_fault_at_the_log_does_not_pass_an_older_database(persona, sta
     assert _contents(persona) == ["newer", "old"]
 
 
-@pytest.mark.parametrize("lasting", [False, True], ids=["passing", "unreadable"])
+def test_a_folder_where_a_database_belongs_ends_the_repair(persona, starts, _no_real_stop, monkeypatch):
+    """No restore or salvage gets past it. A folder of no size reads as a database not made yet: not sound either."""
+    real, new = db_repair.database_file_state, sqlite_open.DatabaseFile.NEW
+    monkeypatch.setattr(db_repair, "database_file_state", lambda db: new if db.is_dir() else real(db))
+    (persona / "crystallizations.db" / "theirs").mkdir(parents=True)
+    (persona / "data").mkdir()
+    _damage(persona / "data" / "works.db")  # no copy: the salvage runs, and its finding joins the folder's
+    _write_note(persona, ["crystallizations.db", "data/works.db"])
+
+    db_repair.run_repair(persona, sleep=_no_sleep)
+
+    assert (_note(persona)["state"], starts) == ("cannot_be_read_or_fixed", [])
+    assert "crystallizations.db, data/works.db cannot be read or repaired" in _note(persona)["words"]
+    assert (persona / "crystallizations.db" / "theirs").is_dir()
+    assert not list((persona / dev_constants.DAMAGED_FILES_DIRNAME).glob("*"))
+
+
+@pytest.mark.parametrize(
+    ("fault", "lasting", "waited", "kept"),
+    [
+        pytest.param(_refused_check(sqlite3.SQLITE_IOERR), False, [30.0], ["newer", "old"], id="passing"),
+        pytest.param(_refused_check(sqlite3.SQLITE_IOERR), True, [], ["old"], id="unreadable"),
+        pytest.param(_UNREAD_PAGE, False, [], ["newer", "old"], id="page-read-at-the-second-check"),
+    ],
+)
 def test_a_fault_at_the_log_check_replays_the_log_unless_the_log_stays_unreadable(
-    persona, starts, _no_real_stop, monkeypatch, lasting
+    persona, starts, _no_real_stop, monkeypatch, fault, lasting, waited, kept
 ):
     _copied_persona(persona)
     _damage(persona / "memories.db")
@@ -1045,7 +1069,7 @@ def test_a_fault_at_the_log_check_replays_the_log_unless_the_log_stays_unreadabl
     def faulty(looked_at, *args, **kwargs):
         if Path(looked_at).name == "memories_changes.db" and kwargs.get("caller") == "replay" and left[0]:
             left[0] -= 1
-            raise _refused_check(sqlite3.SQLITE_IOERR)
+            raise fault
         return real(looked_at, *args, **kwargs)
 
     monkeypatch.setattr(sqlite_open, "check_database_file", faulty)
@@ -1055,8 +1079,8 @@ def test_a_fault_at_the_log_check_replays_the_log_unless_the_log_stays_unreadabl
 
     db_repair.run_repair(persona, sleep=seen.append)
 
-    assert seen == ([] if lasting else [30.0])
-    assert _contents(persona) == (["old"] if lasting else ["newer", "old"])
+    assert seen == waited
+    assert _contents(persona) == kept
 
 
 @pytest.mark.parametrize(

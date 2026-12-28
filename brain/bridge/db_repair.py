@@ -153,6 +153,7 @@ from brain.utils.sqlite_open import (
     end_put_back_refusal,
     is_not_the_files_fault,
     keep_existing_links,
+    look_again_at_unread,
     look_before_connect,
     lost_changes,
     mark_repair_process,
@@ -721,8 +722,17 @@ def _attempt(persona_dir: Path, offer: _HeldOffer, restored: set[str]) -> bool:
     # whose index mend writes the file in place (`_moved_sides`).
     stamp = _filename_safe_timestamp(datetime.now(UTC))
     without_copy, in_the_way = [], set()
+    unreadable: list[str] = []
     for group in groups:
         if restored.issuperset(group) or group in sound:
+            continue
+        # A folder where a database belongs: no restore or salvage gets past it, and it is not the app's to move. Nothing of
+        # the group is changed, and the next start looks again.
+        if folders := [name for name in group if _is_folder(persona_dir / name)]:
+            unreadable += folders
+            for name in folders:
+                detail = "not repaired: a folder is where the database file belongs"
+                _report(persona_dir, name, "alarmed_unrecoverable", detail, failed=True)
             continue
         # before anything of the group is changed
         folder = _folder_in_the_way(persona_dir, [persona_dir / name for name in group])
@@ -742,10 +752,9 @@ def _attempt(persona_dir: Path, offer: _HeldOffer, restored: set[str]) -> bool:
                     _report(persona_dir, name, "alarmed_unrecoverable", detail, failed=True)
         if folder is not None:
             _left_for_a_folder(persona_dir, group, folder, in_the_way)
-    unreadable: list[str] = []
     said: list[str] = []
     if without_copy:
-        salvage = _salvage(persona_dir, without_copy, in_the_way, restored, offer)
+        salvage = _salvage(persona_dir, without_copy, in_the_way, unreadable, restored, offer)
         if salvage is None:
             return False
         unreadable, said = salvage
@@ -808,16 +817,13 @@ def _still_damaged(persona_dir: Path, group: list[str]) -> bool:
     compared, lost = set(), []
     for name in group:  # both members of a pair are looked at
         db = persona_dir / name
+        if _is_folder(db):  # never sound, also where a folder reports no size and so reads as no database yet
+            damaged = True
+            continue
         try:
             # behind a folder that links outside the persona folder not even an index is mended
             leave = keep_aside_decision(db, persona_dir) is not KeepAside.PERSONA
-            try:
-                failed = _fails_check(db, leave=leave)
-            except BrainIntegrityError as exc:
-                if exc.__cause__ is not None:
-                    raise
-                failed = _fails_check(db, leave=leave)  # rows and no error: a page the check could not read
-            if failed:
+            if look_again_at_unread(partial(_fails_check, db, leave=leave)):
                 damaged = True
                 continue
         except (OSError, BrainIntegrityError, *integrity_retry.DATABASE_FAULTS) as exc:
@@ -1022,14 +1028,15 @@ def _salvage(
     persona_dir: Path,
     groups: list[list[str]],
     in_the_way: set[str],
+    unreadable: list[str],
     restored: set[str],
     offer: _HeldOffer,
 ) -> tuple[list[str], list[str]] | None:
     """Rebuild what can be read of ``groups`` in temp files, ask the user, and on a yes swap them in; rows that no index
     confirms as memories or links are asked about in a second question (#838 B87Q). Returns the databases
-    nothing can be read of and what is said of their readings (SQLite's program did not finish); None when the note went away
-    while the user was asked. Nothing of a database changes before the yes. A repair killed here starts over: the temp folder
-    is made anew.
+    nothing can be read of (``unreadable``, to which they are added) and what is said of their readings (SQLite's program did
+    not finish); None when the note went away while the user was asked. Nothing of a database changes before the yes. A repair
+    killed here starts over: the temp folder is made anew.
 
     A group is one unit: with one member nothing can be read of, none of it is swapped. A ``hebbian.db`` that is gone is not
     such a one (build answer B53): the pair is offered without links, and the next open makes the file new."""
@@ -1039,7 +1046,6 @@ def _salvage(
         # (group, temp by name, the question's sentences on what was read, its added paragraphs)
         ready: list[tuple[list[str], dict[str, Path], list[str], list[str]]] = []
         links_gone = False
-        unreadable: list[str] = []
         unfinished: list[str] = []  # of every reading, for the question
         of_the_unreadable: list[str] = []
         second: tuple[str, bool, dict[str, Path], _WithOffered] | None = None  # of the pair (#838 B87Q)
@@ -1697,6 +1703,14 @@ def _fails_check(db: Path, *, leave: bool = False) -> bool:
 
 def _temp(db: Path) -> Path:
     return db.with_name(db.name + _TEMP_SUFFIX)
+
+
+def _is_folder(path: Path) -> bool:
+    try:
+        found = stat_path(path)
+    except OSError:  # json-io: ok -- #838: what cannot be looked at goes the way of a database that cannot be read
+        return False
+    return found is not None and found.is_dir
 
 
 def _folder_in_the_way(persona_dir: Path, paths: list[Path]) -> str | None:

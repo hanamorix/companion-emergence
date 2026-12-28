@@ -138,8 +138,8 @@ def until_day(moment: datetime) -> str:
     return f" until {to_local(moment).date().isoformat()}"
 
 
-#: What :func:`until_day` wrote, to put another day in its place in a stored text.
-UNTIL_DAY_PATTERN = re.compile(r" until \d{4}-\d{2}-\d{2}")
+#: The day in a stored text, to put another one in its place: what :func:`until_day` wrote, or that day after "deleted on".
+UNTIL_DAY_PATTERN = re.compile(r"(?:(?<= until )|(?<= deleted on ))\d{4}-\d{2}-\d{2}")
 
 
 #: The queue files that are set aside straight into ``damaged_files/`` (#838 2.3).

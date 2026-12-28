@@ -405,13 +405,11 @@ def add_back_offer(
     if unused:
         copy = f"the hourly copy of {copied}" if by_record else f"the hourly copy, dated {copied} by the file itself"
         why = (
-            f"{kindled}'s memories, or the links between them, were damaged, missing or out of date. The repair did not use "
-            f"{copy}. That copy, or the old file that is replaced, holds memories or links between memories that the repaired "
-            "database does not have. Add them back from the kept copy? Some may be older than what you have now, or have "
-            "changed since. Memories that were forgotten or merged are left out where the app has a record of it. Others that "
-            "were deleted on purpose may come back. An added memory can carry damage that the app cannot detect. The copy is "
-            f"kept{until_words(name)}, then deleted, and this question goes away with it. If you say no, the app will ask "
-            "again the next time it starts."
+            f"The repair of {kindled}'s memories did not use {copy}. That copy, or the old file that is replaced, holds "
+            "memories or links between memories that the repaired database does not have. Add them back? Memories that were "
+            "deleted on purpose may come back, except those the app recorded as forgotten or merged. Some may be older than "
+            "what you have now, or carry damage that the app cannot detect. If you say no, the app will ask again the next "
+            f"time it starts, until the copy is deleted on {until_words(name).removeprefix(' until ')}."
         )
         return AddBack(name, why, found_at, lost is None, folders, unused)
     db = persona_dir / "memories.db"
@@ -467,7 +465,7 @@ def _with_day(persona_dir: Path, why: str, folders: list[str] | frozenset[str]) 
             days.append(kept_until(Path(folder).name, folder=persona_dir / folder))
         except ValueError:
             continue
-    return UNTIL_DAY_PATTERN.sub(until_day(min(days)), why) if days else why
+    return UNTIL_DAY_PATTERN.sub(until_day(min(days)).removeprefix(" until "), why) if days else why
 
 
 def _question_of(files: dict[str, Any], found_at: str | None, name: str) -> str | None:

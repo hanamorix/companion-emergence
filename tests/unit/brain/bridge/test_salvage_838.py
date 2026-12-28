@@ -49,6 +49,7 @@ from brain.recovery import engine as recovery
 from brain.recovery.source_reader import read_source_edges, read_source_memories
 from brain.soul.store import SoulStore
 from brain.utils import log_throttle, sqlite_open
+from brain.utils.damaged_files import UNTIL_DAY_PATTERN
 from brain.utils.time import parse_filename_safe_timestamp
 from brain.works.store import WorksStore
 from tests.unit.brain.bridge.test_db_repair_838 import _edit_record
@@ -2681,6 +2682,7 @@ def test_what_only_an_unused_copy_holds_is_offered_and_added_back(
     [(folder, entry)] = _offers(persona).items()
     assert len(entry["folders"]) == (1 if without else 2)
     assert entry["compared"] == "yes" and "by the file itself. That copy" in entry["why"]
+    assert UNTIL_DAY_PATTERN.search(entry["why"]), "a repair can still write the day anew"
     if without == "memories.db":  # filled with a copy: the live file is never the kept one
         assert not (persona / without).samefile(persona / next(f for f in entry["folders"]) / without)
     recovery.add_back(persona, folder)
