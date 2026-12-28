@@ -1,0 +1,42 @@
+name: main-number
+
+# #594: every push to main adds 1 to brain/main_number.txt, so that of two copies of main the newer one can be told,
+# and puts the new number on the one-time updates that have none yet (scripts/main_number.py). This job writes to main.
+#
+# It cannot start itself: GitHub starts no workflow for a push made with the workflow's own token. The commit carries
+# no "[skip ci]", which would also stop the release run of a tag put on it.
+#
+# No concurrency group and no retry count: after two close merges each run adds its own 1, and the one whose push is
+# refused because main has moved starts again. A push refused though main has not moved fails the run. A failed run
+# leaves main as it was, and the next one fills every unnumbered line.
+
+on:
+  push:
+    branches: [main]
+
+permissions:
+  contents: write
+
+jobs:
+  main-number:
+    if: github.repository == 'hanamorix/companion-emergence'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Add 1 to main's number
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          while true; do
+            git fetch origin main
+            git reset --hard origin/main
+            python3 scripts/main_number.py
+            git commit -m "main number $(cat brain/main_number.txt)" brain/main_number.txt brain/folder_updates.py
+            git push origin HEAD:main && break
+            git fetch origin main
+            if [ "$(git rev-parse origin/main)" = "$(git rev-parse HEAD^)" ]; then
+              echo "::error::The push was refused and main has not moved."
+              exit 1
+            fi
+          done
