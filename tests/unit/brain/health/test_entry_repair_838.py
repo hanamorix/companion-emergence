@@ -12,9 +12,12 @@ import pytest
 
 from brain.engines import _interests
 from brain.engines._interests import DEFAULT_INTERESTS_PATH, InterestSet
+from brain.engines.heartbeat import HeartbeatConfig
 from brain.health import entries as entry_repair
-from brain.health import json_io
+from brain.health import json_io, question_notice
 from brain.health.entries import Items, Members, Parts, Value
+from brain.persona_config import PersonaConfig
+from brain.utils.damaged_files import until_words
 
 SHAPE = _interests._ENTRIES
 
@@ -381,3 +384,53 @@ def test_a_declared_shape_is_merged_by_its_names(shape, live, backups, left):
 @pytest.mark.parametrize("older", [None, {"old": 1}], ids=["no-backup", "backup-lacks-it-too"])
 def test_a_setting_no_copy_has_is_an_older_files_not_damage(older):
     assert entry_repair.check(text({"old": 1}), _SETTINGS, lambda: None if older is None else text(older)) == {"old": 1}
+
+
+# B109: a settings line removed by hand takes its standard value
+_BASE = {"provider": "ollama", "searcher": "noop"}
+_LINK = {**_BASE, "kindled_link_enabled": True}
+_OPENED = {**_LINK, "last_opened_at": "2026-01-01T00:00:00Z"}
+_GONE = " These settings were missing and went back to their standard value: {}. Set them again if you want something else."
+_OFF = _GONE.format("kindled_link_enabled")
+_DAMAGED, _CHECK = " This settings file was damaged and the app repaired it.", " Check them, and set them again if you want something else."
+_CHANGED = _DAMAGED + " These settings changed: {}." + _CHECK
+_LOST = _DAMAGED + " Some settings may have been lost, and the app cannot tell which. Check your settings."
+_PERSONA, _HEART = "persona_config.json", "heartbeat_config.json"
+_REMOVED_LINES = [  # (file, backups, live, settings in the file afterwards, the notice between the file and the copy sentence)
+    (_PERSONA, (_LINK,), _BASE, {"kindled_link_enabled": False}, _OFF),
+    (_PERSONA, (_LINK,), {"kindled_link_enabled": True}, _BASE, _CHANGED.format('provider is now "ollama"; searcher is now "noop"')),
+    (_PERSONA, ({**_LINK, "user_name": "Bob"},), {**_BASE, "user_name": 5}, {"kindled_link_enabled": False, "user_name": "Bob"},
+     _CHANGED.format('user_name is now "Bob"') + _OFF),
+    (_PERSONA, (_LINK,), b'{"provider": "ollama", "searcher": "noop", "user_pronouns": {}, "user_pronouns": {}}',
+     {"kindled_link_enabled": False}, _LOST + _OFF),
+    (_PERSONA, (_OPENED,), _LINK, {"last_opened_at": None}, None),
+    # a backup that is merged from keeps its own values: the link comes from the second one, not from the standard
+    (_PERSONA, ({**_BASE, "user_name": 5}, _LINK), b"\0" * 40, {"kindled_link_enabled": True}, ...),
+    (_HEART, ({"reflex_enabled": False, "gc_threshold": 0.5},), {"gc_threshold": 0.5}, {"reflex_enabled": True},
+     _GONE.format("reflex_enabled")),
+]
+
+
+@pytest.mark.parametrize(("name", "backups", "live", "after", "said"), _REMOVED_LINES,
+                         ids=["link", "provider", "and-wrong-value", "and-lost", "last-opened", "from-backups", "heartbeat"])
+def test_a_removed_settings_line_takes_its_standard_value(tmp_path: Path, name, backups, live, after, said):
+    path = tmp_path / name
+    for n, content in enumerate((live, *backups)):
+        (path.with_name(f"{name}.bak{n}") if n else path).write_bytes(content if isinstance(content, bytes) else text(content))
+    load = PersonaConfig.load if name == _PERSONA else HeartbeatConfig.load
+
+    for _ in range(2):  # the second read meets a healthy file
+        load(path, persona_dir=tmp_path)
+
+    saved = json.loads(path.read_bytes())
+    assert {key: saved[key] for key in after} == after
+    (row,) = _rows(tmp_path)
+    notices = [n["why"] for n in question_notice.read(tmp_path).get("info", [])]
+    if said is None:
+        assert notices == []
+    elif said is not ...:
+        kept = tmp_path / row["quarantine_path"]
+        copy = "The damaged file" if said.startswith(_DAMAGED) else "A copy of the file as it was"
+        assert notices == [f"{path}:{said} {copy} is kept at {kept}{until_words(kept)}, then deleted."]
+        if copy != "The damaged file":  # the row names the setting and no backup as its source
+            assert "set to the standard value: " in row["detail"] and "bak" not in row["detail"]

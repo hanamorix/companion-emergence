@@ -52,7 +52,14 @@ class Value:
     the app writes here: where ``check`` converts more than that (a flag takes anything), an unknown name is read as this part
     (3.14, "content fits") only when it holds one of them. For a group of ``keys``: ``may_lack`` names the keys a healthy file
     need not hold, and ``salvage`` builds the value, when no copy holds the group whole, from the keys that read: it is given
-    one dict per copy that has any, the copy being repaired first, then the older backups (#838 10.2)."""
+    one dict per copy that has any, the copy being repaired first, then the older backups (#838 10.2).
+
+    ``standard`` marks a setting of the user's: absent from a live file that parses, while the newest backup holds it, it takes
+    this value and nothing is put back (#838 B109). What that gives up: a line dropped by damage or by an older version of the
+    app looks the same as one removed by hand, so the newer value is not put back and the old one stays in the backup only until
+    later saves push it out; the window names the setting. A damaged name that could fit two settings ends the same way. A line
+    renamed to switch it off can still be taken for a misnamed one, and a hand edit that stops the file parsing still brings the
+    line back from the backup."""
 
     check: Callable[[Any], object]
     written: tuple[type, ...] = ()
@@ -65,6 +72,7 @@ class Value:
     sometimes: bool = False
     may_lack: tuple[str, ...] = ()
     salvage: Callable[[list[dict]], Any] | None = None
+    standard: Callable[[], Any] | None = None
 
 
 @dataclass(frozen=True)
@@ -193,6 +201,7 @@ class _Read:
     named: list[tuple[Path_, str]] = field(default_factory=list)  # wrong entries whose name reads
     nameless: list[Path_] = field(default_factory=list)  # lists holding a wrong entry with no name
     filled: list[Path_] = field(default_factory=list)  # parts missing, misnamed or of the wrong type
+    absent: list[Path_] = field(default_factory=list)  # those of ``filled`` not in the file that have a ``standard`` value
     carried: list[Entry] = field(default_factory=list)  # unknown names, never judged
     after: set[Path_] = field(default_factory=set)  # unknown names standing after damage
     lost: list[Path_] = field(default_factory=list)  # not parsing: parts that were not found
@@ -286,6 +295,7 @@ def _walk(value: Any, shape: Any, path: Path_, out: _Read, theirs: set[Path_], h
             missing.remove(name)
             out.adopted = True
     out.filled += [(*path, name) for name in missing]
+    out.absent += [(*path, n) for n in missing if isinstance(shape.parts[n], Value) and shape.parts[n].standard]
     for name, part in shape.parts.items():
         if name in missing or name not in document:
             continue
@@ -886,6 +896,7 @@ class Repair:
     maybe_missing: bool  # something newer than the backup may be gone (6.1 cases 1 to 3), or what stood there is not known
     backup: int | None  # the newest backup in which anything reads; None: none
     consulted: set[int]  # backups that were read
+    standard: list[str] = field(default_factory=list)  # settings that were not in the file and took their standard value
 
 
 def _label(path: Path_, name: str) -> str:
@@ -902,6 +913,7 @@ class _Merged(NamedTuple):
     left_out: list[str]
     maybe: bool
     newest: int | None
+    standard: list[str]
 
 
 class _Merge:
@@ -962,7 +974,8 @@ class _Merge:
                 slots.add(entry.path)
             put_back.append((entry, n))
 
-        fill = [*read.filled, *read.nameless]
+        absent = read.absent if number == 0 else []  # the live file only: a backup being merged from is filled as any copy
+        fill = [f for f in (*read.filled, *read.nameless) if f not in absent]
         for e, n in older:
             if not read.parsed or any(e.path[: len(f)] == f for f in fill) or _part(self.shape, e.path).sometimes:
                 put(e, n)
@@ -995,7 +1008,9 @@ class _Merge:
             maybe = bool(read.stretch or b"\0" in raw or not read.good or unfilled or dropped or put_back or unknown_back or odd)
         back = [(_label(e.path, e.name), n) for e, n in put_back]
         back += [(_label(e.path, ""), newest) for e in unknown_back]
-        return _Merged(entries + put_back, unknown, read, back, left + [_label(p, "") for p in unfilled], maybe, newest)
+        entries += [(Entry(p, p[-1], _part(self.shape, p).standard()), number) for p in absent]
+        standard = [_label(p, "") for p in absent]
+        return _Merged(entries + put_back, unknown, read, back, left + [_label(p, "") for p in unfilled], maybe, newest, standard)
 
     def assemble(self, shape: Any, path: Path_, entries: list[tuple[Entry, int]], number: int) -> Any:
         """The part at ``path``: the copy's own entries in their order, each put-back one after the nearest entry that stands
@@ -1227,5 +1242,5 @@ def repair(live: bytes | None, backups: Mapping[int, bytes], shape: Shape | Bloc
     put_back = [(_label(e.path, e.name), n) for e, n in merged.entries] if number else merged.put_back
     put_back = [(label, n) for label, n in put_back if label != unset]  # written as null, so not put back
     if not number:
-        return Repair(data, put_back, merged.left_out, merged.maybe, merged.newest, merger.consulted)
+        return Repair(data, put_back, merged.left_out, merged.maybe, merged.newest, merger.consulted, merged.standard)
     return Repair(data, put_back, merged.left_out, True, number, merger.consulted)

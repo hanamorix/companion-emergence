@@ -222,8 +222,8 @@ def _settings_in_use(persona_dir: Path, path: Path) -> dict[str, Any]:
 
 
 def tell_repaired(persona_dir: Path, path: Path, merged: Any, kept: Path | None, *, said: str = "") -> None:
-    """After a repair of ``path``: when it is a file of the user's settings, say which now have another value and where the
-    damaged file is kept. ``merged`` is the entry repair's ``Repair``, None when nothing in the file read (restored whole or
+    """After a repair of ``path``: when it is a file of the user's settings, say which now have another value, which were
+    missing and went back to their standard value (#838 B109), and where the damaged file is kept. ``merged`` is the entry repair's ``Repair``, None when nothing in the file read (restored whole or
     reset): then, as when the lost settings' names cannot be read, only the file and the kept copy are named. A repair that
     changed nothing of the user's says nothing. A file with no declared settings (``d_mode.json``) is told when its reader
     gives the words, ``said``, which are the whole box but for the kept copy. Never raises: the repair stands.
@@ -234,22 +234,33 @@ def tell_repaired(persona_dir: Path, path: Path, merged: Any, kept: Path | None,
         return
     try:
         why = said
+        damage = True
         if not why:
-            changed = ""
+            changed = removed = ""
             if merged is not None:
                 in_use = _settings_in_use(persona_dir, path)
                 touched = dict.fromkeys([*(name for name, _backup in merged.put_back), *merged.left_out])
                 shown = {name: json.dumps(in_use[name], default=str) for name in touched if name in in_use}  # json-io: ok -- words, no file
                 changed = "; ".join(f"{name} is now {value}" for name, value in shown.items())
-                if not changed and (touched or not merged.maybe_missing):
+                removed = ", ".join(name for name in merged.standard if name not in _NOT_THE_USERS)
+                damage = bool(changed or (merged.maybe_missing and not touched))
+                if not (damage or removed):
                     return
-            why = f"{path}: This settings file was damaged and the app repaired it."
-            if changed:
-                why += f" These settings changed: {changed}. Check them, and set them again if you want something else."
-            else:
-                why += " Some settings may have been lost, and the app cannot tell which. Check your settings."
+            why = f"{path}:"
+            if damage:
+                why += " This settings file was damaged and the app repaired it."
+                if changed:
+                    why += f" These settings changed: {changed}. Check them, and set them again if you want something else."
+                else:
+                    why += " Some settings may have been lost, and the app cannot tell which. Check your settings."
+            if removed:
+                why += (
+                    f" These settings were missing and went back to their standard value: {removed}. Set them again if you "
+                    "want something else."
+                )
         if kept is not None:
-            why += f" The damaged file is kept at {kept}{until_words(kept)}, then deleted."
+            copy = "The damaged file" if damage else "A copy of the file as it was"
+            why += f" {copy} is kept at {kept}{until_words(kept)}, then deleted."
         add_info(persona_dir, path.name, why, repaired=True)
     except Exception:  # noqa: BLE001 - telling must not undo a repair
         logger.warning("could not tell the user about the repair of %s", path, exc_info=True)

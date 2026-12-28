@@ -1289,7 +1289,8 @@ def _whole_note(chosen_bak: tuple[int, Path] | None) -> str:
 def _entries_detail(path: Path, merged: entry_repair.Repair, cause: str) -> str:
     """What the row of an entry repair says (#838 6.1): what was put back, from which backup and when it was made, what was not,
     and whether something may be missing. Not cut: the row is where the lost entries are named."""
-    used = sorted({n for _, n in merged.put_back}) or ([] if merged.backup is None else [merged.backup])
+    # no backup is named where nothing was put back and settings took their standard value (#838 B109)
+    used = sorted({n for _, n in merged.put_back}) or ([] if merged.backup is None or merged.standard else [merged.backup])
     said = [cause]
     if used:
         said.append("backups: " + ", ".join(f"bak{n} saved {_saved_at(_backups(path)[n - 1])}" for n in used))
@@ -1297,6 +1298,8 @@ def _entries_detail(path: Path, merged: entry_repair.Repair, cause: str) -> str:
         said.append("put back: " + ", ".join(f"{name} (bak{n})" for name, n in merged.put_back))
     else:
         said.append("nothing put back")
+    if merged.standard:
+        said.append("set to the standard value: " + ", ".join(merged.standard))
     if merged.left_out:
         said.append("not put back: " + ", ".join(merged.left_out))
     if merged.maybe_missing:

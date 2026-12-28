@@ -15,6 +15,7 @@ from __future__ import annotations
 import logging
 from dataclasses import dataclass, fields
 from datetime import datetime, timedelta
+from functools import partial
 from pathlib import Path
 from typing import Any, Protocol
 
@@ -51,7 +52,8 @@ def _setting(name: str, default: Any) -> Value:
         if not _type_ok(default, value):
             raise TypeError(f"{name} has the wrong type: {value!r}")
 
-    return Value(check, written=(int, float) if isinstance(default, float) else (type(default),), always=False)
+    written = (int, float) if isinstance(default, float) else (type(default),)
+    return Value(check, written=written, always=False, standard=partial(getattr, GateThresholds, name))
 
 
 # One entry per setting (#838 3.13, 3.16); the file is hand-set and has no backup, so a wrong value is left out and its default

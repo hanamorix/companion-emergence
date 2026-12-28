@@ -123,14 +123,17 @@ _SETTINGS: dict[str, Callable[[object], object]] = {
 
 def _entries() -> Parts:
     """The entries of persona_config.json: each setting. The first version of the app wrote only ``provider`` and ``searcher``, so
-    only those count as damage by being absent with no backup. The legacy model keys are not settings: they are carried."""
+    only those count as damage by being absent with no backup. Those two are put back from a backup; any other one that is removed
+    takes its standard value. The legacy model keys are not settings: they are carried."""
     defaults = _default_persona_config_dict()
     parts = {}
     for name, convert in _SETTINGS.items():
         written = {"notes_enabled": (bool,), "kindled_link_enabled": (bool,), "user_pronouns": (dict,)}.get(name, (str,))
         first = name in ("provider", "searcher")
-        default = partial(defaults.get, name) if first else None
-        parts[name] = Value(convert, default=default, always=first, written=written)
+        value = partial(defaults.get, name)
+        parts[name] = Value(
+            convert, default=value if first else None, always=first, written=written, standard=None if first else value
+        )
     return Parts(parts)
 
 

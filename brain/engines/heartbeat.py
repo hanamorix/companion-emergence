@@ -89,7 +89,13 @@ _CONFIG_SETTINGS: dict[str, Callable] = {
 _WRITTEN: dict[Callable, tuple[type, ...]] = {float: (int, float), int: (int,), bool: (bool,), _emit_mode: (str,)}
 # heartbeat_config.json is hand-set, so no setting's absence is damage by itself.
 _CONFIG_ENTRIES = Parts(
-    {name: Value(convert, always=False, written=_WRITTEN[convert]) for name, convert in _CONFIG_SETTINGS.items()}
+    {
+        # ``HeartbeatConfig`` is declared below: its default is looked up when a setting is missing
+        name: Value(
+            convert, always=False, written=_WRITTEN[convert], standard=lambda name=name: getattr(HeartbeatConfig, name)
+        )
+        for name, convert in _CONFIG_SETTINGS.items()
+    }
 )
 
 

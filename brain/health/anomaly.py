@@ -26,7 +26,8 @@ AnomalyKind = Literal[
 # `sqlite_open.move_database_aside`, 8.1, which writes it under kind `sqlite_integrity_fail`), the database actions (8.5 to 8.11), the
 # `voice.md` and new-key offers and answers (3.10, 9.3, 6.5), the blob move-aside and put-back (9.2), the key restore (9.3) and the
 # records put back from a file's daily copy (7.7, 7.8), the replace offer and its answer (6.5), and the repair of a file entry by
-# entry (3.13 to 3.15): entries put back (`entries_put_back`) or left out, or possibly lost (`entries_left_out`). The names of what is
+# entry (3.13 to 3.15): entries put back or settings set to their standard value (`entries_put_back`), or left out, or possibly lost
+# (`entries_left_out`). The names of what is
 # not built yet are emitted by no code until the step that builds it.
 AnomalyAction = Literal[
     "restored_from_bak1",

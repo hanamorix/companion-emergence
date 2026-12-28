@@ -640,16 +640,16 @@ def test_the_old_model_keys_survive_damage_at_every_position(tmp_path: Path):
 
 
 @pytest.mark.parametrize(
-    ("name", "part", "value"),
+    ("name", "part", "value", "standard"),
     [
-        ("persona_config.json", "notes_enabled", "yes"),  # a flag's check takes anything
-        ("persona_config.json", "user_name", None),  # a text setting's check takes a blank
-        ("heartbeat_config.json", "reflex_enabled", 1),
-        ("heartbeat_config.json", "dream_every_hours", "7"),
+        ("persona_config.json", "notes_enabled", "yes", False),  # a flag's check takes anything
+        ("persona_config.json", "user_name", None, None),  # a text setting's check takes a blank
+        ("heartbeat_config.json", "reflex_enabled", 1, True),
+        ("heartbeat_config.json", "dream_every_hours", "7", 24.0),
     ],
     ids=["flag", "blank", "bool-setting", "float-setting"],
 )
-def test_an_unknown_name_is_not_read_as_a_missing_setting_of_another_type(tmp_path: Path, name, part, value):
+def test_an_unknown_name_is_not_read_as_a_missing_setting_of_another_type(tmp_path: Path, name, part, value, standard):
     healthy, *_ = _FILES[name]
     (tmp_path / f"{name}.bak1").write_bytes(text(healthy))
     live = {**_changed(healthy, (part,), ...), "zeta": value}
@@ -658,7 +658,7 @@ def test_an_unknown_name_is_not_read_as_a_missing_setting_of_another_type(tmp_pa
     _load(name, tmp_path)
 
     now = json.loads((tmp_path / name).read_bytes())
-    assert now["zeta"] == value and now[part] == healthy[part]
+    assert now["zeta"] == value and now[part] == standard
 
 
 def test_a_non_date_day_is_carried_and_a_bad_day_of_the_counter_goes_to_the_apps_log(tmp_path: Path, caplog):
