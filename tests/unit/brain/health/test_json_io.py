@@ -636,6 +636,60 @@ def test_cr10_a_fallback_logs_one_warning_with_path_kind_and_text(tmp_path: Path
     assert rec.exc_info is not None
 
 
+@pytest.mark.parametrize("fault", ["append", "append_lock", "heal_lock"])
+def test_cr10_a_warning_does_not_quote_the_error_the_caller_is_handling(tmp_path: Path, monkeypatch, caplog, fault) -> None:
+    """#1049: a caller that uses a file while it handles another error (a reply that didn't parse) must not find that error's
+    message, which can quote private text, in this module's warning."""
+    p = tmp_path / "log.jsonl"
+    if fault == "append":
+        p.mkdir()
+    else:
+        def _refused(*_a, **_k):
+            raise OSError("locks not supported")
+
+        monkeypatch.setattr(jio, "file_lock", _refused)
+    reply = "-".join(("SECRET", "REPLY"))  # joined here: a traceback shows this file's own lines
+    with caplog.at_level(logging.DEBUG):
+        try:
+            raise ValueError(reply)
+        except ValueError:
+            if fault == "heal_lock":
+                with jio._heal_guard(p):
+                    pass
+            else:
+                jio.append_jsonl(p, {"a": 1}, on_error="log")
+    [rec] = _warnings(caplog)
+    assert str(p) in rec.getMessage() and "ValueError" in caplog.text
+    assert reply not in caplog.text
+
+
+def test_a_failed_restore_does_not_quote_the_error_the_caller_is_handling(tmp_path: Path, monkeypatch, caplog) -> None:
+    """#1049: the same for the error line about a backup that can't be put back, which still says why."""
+    p = tmp_path / "s.json"
+    jio.write_json(p, {"v": 1}, backups=1)
+    jio.write_json(p, {"v": 2}, backups=1)
+
+    def _full(*_a, **_k):
+        raise OSError(28, "disk full")
+
+    def _damage(name, path):
+        if name == "after_save":
+            path.write_bytes(b"damaged")
+            monkeypatch.setattr(jio, "save_with_backup_text", _full)
+
+    monkeypatch.setattr(jio, "_seam", _damage)
+    monkeypatch.setattr(jio, "stat_path", lambda _path: None)
+    reply = "-".join(("SECRET", "REPLY"))  # joined here: a traceback shows this file's own lines
+    with caplog.at_level(logging.DEBUG):
+        try:
+            raise ValueError(reply)
+        except ValueError:
+            assert jio.write_json(p, {"v": 3}, backups=1, verify=True) is False
+    [line] = [r.getMessage() for r in caplog.records if "could not restore" in r.getMessage()]
+    assert "s.json.bak1" in line and "disk full" in line
+    assert reply not in caplog.text
+
+
 def test_cr10_repeats_within_the_interval_log_at_debug_and_other_paths_warn(
     tmp_path: Path, caplog
 ) -> None:
