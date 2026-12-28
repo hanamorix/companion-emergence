@@ -18,7 +18,7 @@ from pathlib import Path
 
 from brain import (
     __version__,
-    folder_updates,  # noqa: F401 - at the top: main's number is read before any wait for a lock (#594)
+    folder_updates,  # noqa: F401 - imported early, see APP_NUMBER there
     prompt_strings,
 )
 from brain.bridge import state_file
@@ -1154,8 +1154,7 @@ def _drain_emotion_engine(persona_dir: Path) -> None:
 
 
 def _update_folder_or_refuse(persona_dir: Path, dry_run: bool) -> int | None:
-    """Run the folder's one-time updates (#594): None to go on, or an exit code to return. Called by the six commands before
-    they first read or write the folder. A dry run writes nothing, so it runs none."""
+    """None to go on, or an exit code. Call before the folder is first read or written; a dry run runs no update."""
     if dry_run:
         return None
     from brain.bridge import daemon
@@ -2381,7 +2380,7 @@ def _chat_direct_mode(args: argparse.Namespace) -> int:
             f"Otherwise create {persona_dir} manually to start a fresh persona."
         )
 
-    if (refused := _update_folder_or_refuse(persona_dir, False)) is not None:  # chat has no dry run
+    if (refused := _update_folder_or_refuse(persona_dir, False)) is not None:
         return refused
     provider_name, _ = _resolve_routing(persona_dir, args)
 
@@ -2963,28 +2962,22 @@ def _model_show_handler(args: argparse.Namespace) -> int:
 
     if (get_home() / LEGACY_FILE_NAME).exists():
         print(
-            f"note: an old {LEGACY_FILE_NAME} is still in the data folder; it is folded into tunables.toml the next time a "
-            "bridge starts or `nell model set`, `set-tier`, `clear-tier` or `init` runs, or `nell dream`, `heartbeat`, "
-            "`reflex`, `research`, `soul review` or `chat --no-bridge` runs for a persona whose bridge has not started "
-            "since an app update"
+            f"note: an old {LEGACY_FILE_NAME} is still in the data folder. Its settings are moved into tunables.toml the "
+            "next time a kindled's brain starts. Some `nell` commands do it earlier."
         )
     if pending_legacy():
         print(
-            "note: a persona still holds a model from before this setting was shared; it is moved into the "
-            "shared setting (where the setting still equals the shipped default) the next time `nell model set`, "
-            "`set-tier`, `clear-tier` or `init` runs, or that persona's bridge starts, or `nell dream`, `heartbeat`, "
-            "`reflex`, `research`, `soul review` or `chat --no-bridge` runs for a persona whose bridge has not started "
-            "since an app update"
+            "note: a kindled still holds a model from before this setting was shared. It is moved into the shared "
+            "setting the next time that kindled's brain starts, if the setting is still at its standard value. Some "
+            "`nell` commands do it earlier."
         )
     return 0
 
 
 def _run_model_migration() -> bool:
-    """Bring older settings forward before a write command or the one-time updates step (#594) changes anything (each
-    step is a no-op once done): the old JSON settings file, if there is one, is folded into tunables.toml (all-or-nothing
-    from here: this command registers only the keys it imported, so the bridge finishes a fold this command cannot), the
-    settings file is synced, then a persona's saved model moves into the install-wide setting. True while the decision on
-    that move is still owed."""
+    """Bring older settings forward before anything is changed (each step is a no-op once done). The old JSON settings fold
+    is all-or-nothing from here (this command registers only the keys it imported, so the bridge finishes a fold it
+    cannot). True while the model move's decision is still owed."""
     from brain.model_migration import migrate_persona_models
     from brain.paths import get_home
     from brain.tunables import sync_file

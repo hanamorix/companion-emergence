@@ -36,9 +36,7 @@ from types import SimpleNamespace
 
 import httpx
 
-from brain import (
-    folder_updates,  # at the top: main's number is read before any wait for a lock (#594)
-)
+from brain import folder_updates
 from brain.bridge import respawn_guard, start_backoff, state_file
 from brain.bridge.shutdown import REASON_USER_STOP
 from brain.health.log_rotation import rotate_rolling_size
@@ -410,8 +408,7 @@ def _rebuild_progress_line(record: dict | None) -> str | None:
 @contextmanager
 def _runtime_log(persona_dir: Path) -> Iterator[None]:
     """Let the log lines written inside the ``with`` reach the runtime log (HS4, HS5 of #633, B59 HQD (iii)): the one place a start
-    attaches and detaches the transient handler. Used by the rebuild step, the one-time updates (#594), the failure lines of
-    both need checks and the failed-stop line.
+    attaches and detaches the transient handler.
 
     The transient handler (no file held open) is attached only when no persistent handler for the log is attached, and removed
     again on the way out, an exception included. ``runner`` is imported here, not at module level, so a start with nothing to
@@ -714,7 +711,6 @@ _UNDER_WAY_MSG = "A start or an update of your memories is under way. Try again 
 
 
 def _update_needed(persona_dir: Path) -> bool:
-    """``folder_updates.step_needed``, never raising: a folder whose entry cannot be read is logged and runs no update."""
     try:
         return folder_updates.step_needed(persona_dir)
     except Exception:  # noqa: BLE001 - a failed read never stops a start or a command
@@ -724,21 +720,19 @@ def _update_needed(persona_dir: Path) -> bool:
 
 
 def _run_folder_updates(persona_dir: Path) -> None:
-    """The one-time updates of a folder (#594), run with the start lock held. A failure is logged and never raises; with
-    nothing to do, the bridge stack that ``_runtime_log`` imports is not loaded."""
+    """Run the due one-time updates; the start lock must be held. Never raises."""
     if _update_needed(persona_dir):
         with _runtime_log(persona_dir):
             folder_updates.run_due_updates(persona_dir)
 
 
 def run_update_step(persona_dir: Path) -> int | None:
-    """The one-time updates for the commands that run the thinking without the brain (#594): None to go on, or the exit
-    code 2 when the start lock is held. With a brain recorded running, or nothing to do, no lock is taken.
+    """The updates step for commands that run without the brain (#594): None to go on, 2 when the start lock is held.
 
-    Accepted limits: a brain that is already running reads main's number only at its next start, so until then these
-    commands run with the new files; a command typed while a brain is starting can be refused and is typed again, and a
-    start made while a command runs its updates finds the lock held in the same way. Also accepted until #388: the
-    other typed commands, and a brain start's own running-brain and rebuild checks, run before the updates do.
+    Accepted limits: a running brain reads main's number only at its next start, so these commands run the new files before
+    it does; a command typed while a brain is starting can be refused and is typed again, and a start can find a command's
+    lock held in the same way. Until #388, other typed commands, and a brain start's running-brain and rebuild checks, run
+    before the updates.
     """
     if state_file.is_running(persona_dir) or not _update_needed(persona_dir):
         return None
@@ -834,7 +828,7 @@ def cmd_start(args, *, out: dict | None = None) -> int:
     # the hand-off to the child runner (the spawn and the service start come after it). release_lock is not idempotent: no other
     # release exists in this function.
     try:
-        _run_folder_updates(persona_dir)  # first thing under the lock (#594)
+        _run_folder_updates(persona_dir)
         # The need is asked again under the lock (HQD (4), as cmd_run does): another starter's rebuild may have finished while this
         # one reached the lock, and a step for nothing would end other commands (a nell chat --no-bridge session) first.
         if needed and _rebuild_needed(persona_dir, False):
@@ -883,8 +877,7 @@ def cmd_start(args, *, out: dict | None = None) -> int:
         # or run by the user's own scheduler); the only fix, reading the rebuild notice in `run_rebuild_step`, would stop every
         # command retrying while it stands (departing from HSR item 4, S111), and holding the lock across the spawn is ruled out
         # by the comment above (the runner could not take it). The same gap already exists for a second `cmd_start`
-        # (`_rotate_bridge_log`). `run_update_step` (#594) takes the lock in the same way when one of the six commands has a
-        # one-time update to run or a number to record.
+        # (`_rotate_bridge_log`).
         release_lock(persona_dir, fd)
     # #456 (D20, S-h): a persona whose service is installed starts through its manager, so the manager owns the bridge
     # (and a later stop goes the service way); the readiness wait gets what is left of the same 50 s budget.

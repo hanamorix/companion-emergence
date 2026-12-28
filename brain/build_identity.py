@@ -14,7 +14,6 @@ from pathlib import Path
 
 # In the installed package; hatch_build.py puts it there when a wheel is built.
 STAMP_FILE = "_build_identity.json"
-# In the package: main's number (#594), one whole number. Only the job on main changes it.
 MAIN_NUMBER_FILE = "main_number.txt"
 # In the persona's folder: one row per bridge start, so a log entry can be matched to the build that wrote it.
 STARTS_FILE = "bridge_starts.jsonl"
@@ -77,13 +76,12 @@ def _checked(version: str, fields: dict) -> BuildIdentity:
     if not (isinstance(built_at, str) and _BUILT_AT.fullmatch(built_at)):
         built_at = None
     number = fields.get("main_number", 0)
-    if not (type(number) is int and number >= 0):  # type(): `true` is an int too
+    if not (type(number) is int and number >= 0):
         number = None
     return BuildIdentity(version, commit, modified, built_at, number, fields.get("side") is True)
 
 
 def read_main_number(package_dir: Path) -> int | None:
-    """Main's number of the ``brain`` package in ``package_dir``, None when unknown. The one reader of the file."""
     # Not imported at the top: hatch_build.py loads this module without the app's dependencies.
     from brain.health.json_io import read_json
 

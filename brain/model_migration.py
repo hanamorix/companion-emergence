@@ -7,8 +7,7 @@ this module stays: whenever a persona config in the old format is found, it is b
 seen, and an old file that turns up later (an imported or restored persona) is handled the same way.
 
 ``migrate_persona_models(home, persona_dir)`` runs (a) in the bridge lifespan after the tunables defaults rewrite and
-before ``touch_last_opened``, (b) at the start of the CLI write commands, and (c) in the one-time updates step
-(``brain.folder_updates``, #594), the decision only, before it saves any file. It has two steps.
+before ``touch_last_opened``, (b) at the start of the CLI write commands, and (c) in the one-time updates step. It has two steps.
 
 1. DECISION (only while the marker ``<home>/model_migration.done`` is absent). Every persona's config is read
    read-only BEFORE the migration lock is taken (a damaged file is skipped with a log, never healed). Candidates are
@@ -284,10 +283,7 @@ def _clear_persona(persona_dir: Path, decision_exists: bool | None, considered: 
 
 def migrate_persona_models(home: Path, persona_dir: Path | None) -> bool:
     """Run the decision step and, for ``persona_dir`` (None for a CLI call), the clearing step. Never raises.
-
-    True while a decision is still owed: there is something to decide and it was not recorded, or this run stopped on an
-    error.
-    """
+    True while a decision is still owed, or the run stopped on an error."""
     try:
         decision_exists, considered = _decide(home)
         if persona_dir is not None:

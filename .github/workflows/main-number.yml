@@ -1,15 +1,9 @@
 name: main-number
 
-# #594: every push to main adds 1 to brain/main_number.txt, so that of two copies of main the newer one can be told,
-# and puts the new number on the one-time updates that have none yet (scripts/main_number.py). This job writes to main.
-#
-# It cannot start itself: GitHub starts no workflow for a push made with the workflow's own token. The commit carries
-# no "[skip ci]", which would also stop the release run of a tag put on it.
-#
-# No concurrency group and no retry count: after two close merges each run adds its own 1, and the one whose push is
-# refused because main has moved starts again. A push refused though main has not moved fails the run. A failed run
-# leaves main as it was, and the next one fills every unnumbered line.
-# Accepted: two jobs that commit on one main in the same second make one and the same commit; its number covers both.
+# #594: adds 1 to main's number at every push to main and numbers the new update lines (scripts/main_number.py).
+# The workflow's own token starts no workflow, so this cannot loop; a PAT would. No "[skip ci]": it would also stop a tag's release run.
+# No concurrency group: every push must add its own 1, so a refused run starts again.
+# Accepted: two runs committing on one main in the same second make the same commit; one number covers both.
 
 on:
   push:

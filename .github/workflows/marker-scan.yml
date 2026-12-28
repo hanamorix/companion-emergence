@@ -49,8 +49,7 @@ jobs:
           fi
           python3 hooks/leak_guard.py "${ARGS[@]}"
 
-      # #594: only the job on main writes main's number. Compared with the merge base (`...`) of origin/main, so a
-      # branch behind main, or one that merged main in, does not count main's own numbers as its changes.
+      # #594. `...` compares with the merge base, so main's own numbers are not counted against a branch.
       - name: Main's number is the job's alone
         env:
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}

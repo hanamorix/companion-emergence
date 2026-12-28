@@ -1,7 +1,4 @@
-"""Add 1 to main's number and put it on the unnumbered one-time updates (#594).
-
-Run by ``.github/workflows/main-number.yml`` at every push to main; nobody runs it by hand. Standard library only.
-"""
+"""Run only by ``.github/workflows/main-number.yml``. Standard library only (#594)."""
 
 from __future__ import annotations
 
@@ -13,7 +10,6 @@ LIST_LINE = re.compile(r"^(    \()(None|[0-9]+)(, \w+\),)$", re.MULTILINE)
 
 
 def bump(root: Path) -> int:
-    """Raise the number of the checkout at ``root`` by 1, fill its ``None`` list lines with it, and return it."""
     number_file = root / "brain" / "main_number.txt"
     text = number_file.read_text(encoding="utf-8")
     if not re.fullmatch(r"[0-9]+", text.strip()):

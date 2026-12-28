@@ -9,10 +9,7 @@ name: brain-main
 # pull_request: the same pipeline signed with a throwaway key — no secrets, no
 # publish — plus a tampered-manifest check that must FAIL verification.
 # workflow_dispatch: the real key, published to a test tag, never to `brain-main`
-# (only CI-gated main commits reach users). After a push, the commit built is
-# main-number.yml's commit on top of the tested one, when it is there (#594): it
-# differs only by the number and the filled list lines, and the wheel smoke test
-# runs on it.
+# (only CI-gated main commits, or main-number.yml's commit on top of one, reach users).
 
 on:
   workflow_run:
@@ -55,7 +52,7 @@ jobs:
         with:
           ref: ${{ github.event.workflow_run.head_sha || github.sha }}
 
-      # Only main-number.yml's commit (#594) is taken: one parent, the tested commit, and the job's author and subject.
+      # #594: build main-number.yml's commit on top of the tested one, if it is there.
       - name: Switch to the numbered commit
         if: github.event_name == 'workflow_run'
         shell: bash  # pipefail: a failed git log fails the job instead of building the unnumbered commit

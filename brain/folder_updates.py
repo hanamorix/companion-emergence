@@ -1,13 +1,9 @@
 """The one-time updates of a kindled's folder, and the step that runs the due ones (#594).
 
-Every new one-time update goes in ``UPDATES``; no new separate check is added. A line of the list holds the update's
-number and its function. A pull request writes None as the number; the job on main puts the number in.
-
-The function takes the persona folder, returns normally when done and raises when it failed: one that only logs its
-failure counts as done. It must be safe to stop halfway,
-safe to run any number of times (an unnumbered one runs every time the step does), safe on a folder that later updates
-have already converted, and safe while another command is using the folder (the step ends no running command). Where
-it replaces stored data, it checks that the new copy is complete and correct before the old one goes.
+Every new one-time update goes in ``UPDATES`` as (None, function), not in a new separate check; the job on main puts the
+number in. The function takes the persona folder and raises when it failed (logging alone counts as done). It must be
+safe to stop halfway, to run any number of times, on a folder later updates have converted, and while another command
+uses the folder. Where it replaces stored data, it checks the new copy is complete and correct before the old one goes.
 """
 
 from __future__ import annotations
@@ -22,14 +18,13 @@ from brain.utils.file_ops import stat_path
 
 logger = logging.getLogger(__name__)
 
-# Read at import, so the number and the list come from the same copy of the files.
+# Read at import (brain.cli imports this early, before any lock wait): number and list from the same copy of the files.
 APP_NUMBER = read_main_number(Path(__file__).parent)
 
 # A long update inside a brain start must record progress as the feelings rebuild does, or the desktop app gives the
 # start up (see _stop_for_rebuild in brain/bridge/daemon.py).
-# Accepted limit: the number covers the whole folder, so it does not show a single file that comes back in an older form
-# (a backup, a repair, an older app that left the number as it was). The list is empty, so no update can be missed yet;
-# the first update added must handle that.
+# Accepted limit: one number for the whole folder misses a single file that comes back older (backup, repair, older app).
+# No update exists yet; the first one added must handle that.
 UPDATES: list[tuple[int | None, Callable[[Path], None]]] = []
 
 
@@ -38,8 +33,7 @@ def _due(folder_number: int) -> list[Callable[[Path], None]]:
 
 
 def step_needed(persona_dir: Path) -> bool:
-    """Would ``run_due_updates`` have anything to do: an update due, or another number to record? Raises when the folder's
-    entry cannot be read."""
+    """An update due, or another number to record? Raises when the folder's entry cannot be read."""
     if APP_NUMBER is None:
         return False
     folder_number = PersonaConfig.load(persona_dir / "persona_config.json").last_main_number
@@ -47,11 +41,7 @@ def step_needed(persona_dir: Path) -> bool:
 
 
 def run_due_updates(persona_dir: Path) -> None:
-    """Run the updates due for ``persona_dir``, then record this app's number there. Never raises on a failure.
-
-    The record is written only when all of them succeeded, the config file exists and its number differs; a lower
-    number is written too (an older version writes its own).
-    """
+    """Run the due updates, then record this app's number, even one lower than the folder's. Never raises."""
     if APP_NUMBER is None:
         return
     path = persona_dir / "persona_config.json"
