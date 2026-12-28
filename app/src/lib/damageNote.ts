@@ -133,10 +133,10 @@ export function questionMessage(files: string[], keptIn: string): string {
 export function settingsQuestionMessage(path: string, from: string, keptIn: string): string {
   return (
     `Your settings file (${path}) is damaged or cannot be read. Repair it from the last good copy the app saved of it, ` +
-    `from ${from}? Only the damaged settings go back to that copy. If none of the file can be read, all of them do. Any ` +
-    `changes you've made to those settings since the last backup at ${from} will be lost. The damaged file is kept in ` +
-    `${keptIn} for ${KEPT_DAYS} days and then deleted. If you say no, you can correct it by hand, and the app will ask ` +
-    `again the next time it starts.`
+    `from ${from}? Only the damaged settings go back to that copy. If none of the file can be read, or it has no ` +
+    `settings in it, the whole file is replaced by that copy. Any changes you've made to those settings since the last ` +
+    `backup at ${from} will be lost. The damaged file is kept in ${keptIn} for ${KEPT_DAYS} days and then deleted. If ` +
+    `you say no, nothing is changed, and the app will ask again the next time it starts.`
   );
 }
 

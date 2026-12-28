@@ -42,6 +42,13 @@ describe("tunablesNoticeMessage", () => {
     expect(text).toContain("Fix the file to use your settings again");
   });
 
+  it("tells a file with no settings from one that could not be read", () => {
+    const reason = "the file has no settings in it";
+    const text = tunablesNoticeMessage({ kind: "unreadable", line: null, column: null, reason });
+    expect(text).toContain("(tunables.toml) has no settings in it.");
+    expect(text).not.toContain("could not be read");
+  });
+
   it("uses no em-dash and does not mention the old file name or a kept-aside copy", () => {
     for (const notice of [
       { kind: "unreadable" as const, line: 1, column: 2, reason: "x" },

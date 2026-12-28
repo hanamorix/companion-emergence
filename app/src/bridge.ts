@@ -831,7 +831,7 @@ export async function setPersonaModelFull(
     }
     if (r.status === 500 && body && body.error === "tunables_unwritable") {
       throw new Error(
-        "The model setting could not be saved because the settings file is damaged or locked. " +
+        "The model setting could not be saved because the settings file is damaged, locked or has no settings in it. " +
           "See the settings-file notice in the app, then try again.",
       );
     }

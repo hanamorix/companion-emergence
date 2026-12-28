@@ -27,6 +27,14 @@ export function tunablesNoticeMessage(notice: TunablesNotice): string {
       `changed. Correct the value to use your setting again.`
     );
   }
+  // The brain's reason for a file with no settings in it (_NO_SETTINGS in brain/tunables.py).
+  if (notice.reason === "the file has no settings in it") {
+    return (
+      `Your settings file (tunables.toml) has no settings in it. The app uses the last good copy it saved, or else the ` +
+      `standard values. Your file was not changed. If the app asks, answer yes to put that copy back. You can also ` +
+      `delete the file if you want the standard values instead.`
+    );
+  }
   const hasLine = typeof notice.line === "number";
   const where = hasLine
     ? ` at line ${notice.line}${typeof notice.column === "number" ? `, column ${notice.column}` : ""}`

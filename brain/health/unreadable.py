@@ -619,7 +619,7 @@ def _answer_settings(persona_dir: Path, answer: str) -> bool:
         logger.exception("the answer about %s could not be carried out", tunables.FILE_NAME)
         why = system_error(exc, get_home() / tunables.FILE_NAME)
         settled, words = False, (
-            f"Your settings file could not be repaired: {why}. You can correct it by hand. The app will ask again the next "
+            f"Your settings file could not be repaired: {why}.{tunables.by_hand_words()} The app will ask again the next "
             "time it starts."
         )
     try:

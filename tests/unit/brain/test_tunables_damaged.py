@@ -13,6 +13,7 @@ import pytest
 
 from brain import tunables
 from brain.utils import toml_io
+from tests.unit.brain.health.test_unreadable_838 import Locked
 
 _FILE = "tunables.toml"
 _COPY = "tunables.toml.bak1"
@@ -403,9 +404,54 @@ def test_a_wrong_value_reads_from_the_copy_and_never_replaces_the_good_one(home,
 def test_a_setting_a_parsing_file_does_not_have_is_its_default_not_the_copys(home):
     tunables.register("a.n", 1)
     (home / _COPY).write_bytes(_GOOD)
-    (home / _FILE).write_bytes(b"")
+    (home / _FILE).write_bytes(b'"x.y" = 1\n')
 
     assert tunables.reading() == {"a.n": (1, "default")}
+
+
+@pytest.mark.parametrize("emptied", [b"", b"# mine\n"], ids=["zero-bytes", "comments"])
+def test_a_file_with_no_settings_is_left_alone_until_a_yes_puts_the_copy_back(home, persona, emptied):
+    tunables.register("a.n", 1)
+    (home / _COPY).write_bytes(_GOOD)
+    (home / _FILE).write_bytes(emptied)
+
+    for _start in range(2):
+        tunables.sync_file(startup_copy=True)
+
+        assert tunables.reading() == {"a.n": (7, "copy")}
+    assert ((home / _FILE).read_bytes(), (home / _COPY).read_bytes()) == (emptied, _GOOD)
+    assert tunables.current_notice()["reason"] == "the file has no settings in it" and tunables.question_open()
+    with pytest.raises(tunables.TunablesWriteError) as refused:
+        tunables.set_values({"a.n": 3})
+    assert str(refused.value) == f"{home / _FILE} has no settings in it; it was left as it is"
+    tunables.refuse_question()  # a "no" is asked again at the next start
+    tunables.look_at_question(at_start=True)
+    assert tunables.question_open()
+
+    assert tunables.repair_from_copy(persona)["changed"]
+    assert (home / _FILE).read_bytes() == _GOOD and _kept(persona) == [emptied]
+
+
+def test_a_copy_that_cannot_be_read_counts_as_holding_settings(home, monkeypatch):
+    tunables.register("a.n", 1)
+    (home / _COPY).write_bytes(_GOOD)
+    (home / _FILE).write_bytes(b"")
+    locked = Locked(monkeypatch)
+    locked.lock(home / _COPY)
+
+    for _start in range(2):
+        tunables.sync_file(startup_copy=True)
+        tunables.look_at_question(at_start=True)
+
+        assert tunables.reading() == {"a.n": (1, "default")} and not tunables.question_open()
+    words = tunables.repair_on_yes(home)[1]
+    assert "no saved copy" in words and "by hand" not in words
+    assert (home / _FILE).read_bytes() == b""
+    locked.unlock()
+    tunables.look_at_question(at_start=False)
+
+    assert tunables.reading() == {"a.n": (7, "copy")} and tunables.question_open()
+    assert (home / _COPY).read_bytes() == _GOOD
 
 
 def test_a_wrong_value_typed_while_the_bridge_runs_gets_its_notice(home):
