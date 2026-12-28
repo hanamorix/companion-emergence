@@ -23,7 +23,7 @@ default by typing it (owner-decided, E7). Entries this process does not register
 lazily, or only in another entry point, would lose its user's value); only an explicit retired-key rule deletes.
 
 An unreadable file (syntax error, duplicate key, not UTF-8), or one with no settings in it while the startup copy has some
-(``_read_file``), is LEFT ALONE: no writer, no pass and no migration changes it; only
+or is there and cannot be read (``_read_file``), is LEFT ALONE: no writer, no pass and no migration changes it; only
 ``repair_from_copy``, which the user's yes runs, does. The reader uses every setting it can still read, takes a damaged one from
 the startup copy, else from its default, and a notice (``tunables.notice.json``) names the failing line and column so the user
 can fix that line. A value of the wrong type is taken from the copy or the default in the same way, in a file that parses too,
@@ -811,9 +811,8 @@ def sync_file(*, startup_copy: bool = False) -> None:
     boot would un-trust every other running bridge's records each time one more bridge started.
 
     A damaged file (one that does not parse, or has no settings in it while the startup copy has some or is there and cannot
-    be read) is NEVER repaired,
-    reset or set aside (owner ruling E9): the pass records the ``unreadable`` notice (with the failing line and column for one
-    that does not parse, AFTER the lock is released) and returns.
+    be read) is NEVER repaired, reset or set aside (owner ruling E9): the pass records the ``unreadable`` notice (with the
+    failing line and column for one that does not parse, AFTER the lock is released) and returns.
 
     ``startup_copy`` is the bridge's start: a file that reads ``ok`` is first copied to ``tunables.toml.bak1``, as it was found
     (:func:`_copy_at_startup`). The legacy-JSON fold, which also runs this pass, does not pass it.
@@ -965,7 +964,8 @@ def set_values(updates: dict[str, Any], *, only_if_default: bool = False) -> dic
     result reads back as intended, writes it atomically and durably (fsynced) and resets this process's cache.
 
     Raises ``TunablesWriteError`` and writes nothing when the file does not parse (the text names the line and column; it is
-    never repaired here) or has no settings in it while the copy has (``_read_file``), an entry cannot be edited in place (two spellings, several lines), the file cannot be written, or
+    never repaired here) or counts as damaged for giving no setting (``_read_file``), an entry cannot be edited in place (two
+    spellings, several lines), the file cannot be written, or
     the lock wait expired; with ``only_if_default``, also when there is something to write and the file is a link whose target
     is gone.
     """
