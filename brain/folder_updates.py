@@ -13,6 +13,7 @@ from collections.abc import Callable
 from pathlib import Path
 
 from brain.build_identity import read_main_number
+from brain.notes.recover import recover_lost_notes
 from brain.persona_config import PersonaConfig
 from brain.utils.file_ops import stat_path
 
@@ -24,8 +25,10 @@ APP_NUMBER = read_main_number(Path(__file__).parent)
 # A long update inside a brain start must record progress as the feelings rebuild does, or the desktop app gives the
 # start up (see _stop_for_rebuild in brain/bridge/daemon.py).
 # Accepted limit: one number for the whole folder misses a single file that comes back older (backup, repair, older app).
-# No update exists yet; the first one added must handle that.
-UPDATES: list[tuple[int | None, Callable[[Path], None]]] = []
+# The first update that converts a file must handle that.
+UPDATES: list[tuple[int | None, Callable[[Path], None]]] = [
+    (None, recover_lost_notes),
+]
 
 
 def _due(folder_number: int) -> list[Callable[[Path], None]]:

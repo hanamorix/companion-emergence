@@ -59,6 +59,7 @@ Use these for retried replace and delete, whole-file byte reads, folder listing 
 | `replace_file` | brain/utils/file_ops.py:95 | `os.replace` of a file or folder with the transient-failure retry. |
 | `delete_file` | brain/utils/file_ops.py:100 | Delete a file with the retry; a missing file is not an error, a failure that persists raises, a folder raises IsADirectoryError at once on every system (never retried). |
 | `delete_tree` | brain/utils/file_ops.py:121 | Delete a folder and its content with the retry; a missing folder is not an error; a file or a symbolic link is refused, never followed. |
+| `make_dirs` | brain/utils/file_ops.py | Make a folder and its missing parents if it is not there; a file in the way raises. |
 | `list_dir` | brain/utils/file_ops.py:131 | The sorted names of the entries in a folder; a missing folder is `[]` and is not created. |
 | `PathStat` (class) | brain/utils/file_ops.py:139 | One `os.stat` of a path: inode, mtime_ns, size, is_file, is_dir, and a `key` property equal to stat_key. |
 | `stat_path` | brain/utils/file_ops.py:154 | One `os.stat` of a path as a PathStat, or None if the path is missing; any other OSError raises. The accessor for exists, size, file-or-folder and a cache's currency key. |
@@ -120,6 +121,7 @@ Use these for retried replace and delete, whole-file byte reads, folder listing 
 | function | where (path:line) | what it is for |
 |---|---|---|
 | `rotate_rolling_size` | brain/health/log_rotation.py:79 | Once a log exceeds max_bytes, gzip it to `<log>.1.gz`, shift older archives up (keeping archive_keep), truncate the live log; returns the new archive path or None. |
+| `archive_path` | brain/health/log_rotation.py | The path of a rolling log's `.N.gz` archive (1 is the newest). |
 
 ### `brain/health/parse_failures.py`
 

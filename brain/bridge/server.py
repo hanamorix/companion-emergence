@@ -2381,6 +2381,7 @@ def build_app(
 
         from brain.files.write_guard import check_write_target
         from brain.notes.config import resolve_notes_folder
+        from brain.notes.recover import recover_lost_notes
         from brain.persona_config import PersonaConfig
 
         s: BridgeAppState = app.state.bridge
@@ -2401,6 +2402,11 @@ def build_app(
         else:
             cfg = dc_replace(cfg, notes_enabled=False)
         cfg.save(config_path)
+        if req.enabled:
+            try:
+                recover_lost_notes(s.persona_dir)  # notes lost while they were off (#1058)
+            except Exception:  # noqa: BLE001 - the switch-on itself has succeeded
+                logger.exception("could not write the lost notes of %s", s.persona_dir)
         return {"ok": True, "enabled": cfg.notes_enabled, "folder": cfg.notes_folder}
 
     # ── POST /persona/config/kindled-link — Kindled-to-Kindled toggle ────────

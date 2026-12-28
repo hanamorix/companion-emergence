@@ -144,7 +144,7 @@ def _rotate_rolling_locked(log_path: Path, archive_keep: int) -> Path:
     left (a kill between the publish and the truncation archives those rows twice on the next rotation) is the one
     this code has always had.
     """
-    new_archive = _archive_path(log_path, 1)
+    new_archive = archive_path(log_path, 1)
     staging = log_path.with_name(log_path.name + ".next.gz")
 
     # 1. Compress the active log into memory (read as a stream; the buffer holds the compressed result only).
@@ -157,22 +157,22 @@ def _rotate_rolling_locked(log_path: Path, archive_keep: int) -> Path:
     try:
         save_bytes_atomic(staging, data)
     except OSError as exc:
-        if exc.errno != errno.ENOSPC or not all(_archive_path(log_path, n).exists() for n in range(1, archive_keep + 1)):
+        if exc.errno != errno.ENOSPC or not all(archive_path(log_path, n).exists() for n in range(1, archive_keep + 1)):
             raise
         # A full disk with every slot occupied: free the ONE archive a successful rotation would evict anyway, then
         # try once more. Never more than this per rotation; after it a slot is empty, so a later failing rotation
         # evicts nothing.
         logger.warning("rotating %s: disk full; evicting the oldest archive to make room", log_path.name)
-        _archive_path(log_path, archive_keep).unlink(missing_ok=True)
+        archive_path(log_path, archive_keep).unlink(missing_ok=True)
         save_bytes_atomic(staging, data)
 
     # 3. Move the archives up into the first empty slot (all slots occupied: the move into the last slot overwrites,
     #    and so evicts, the oldest).
     first_empty = next(
-        (n for n in range(1, archive_keep + 1) if not _archive_path(log_path, n).exists()), archive_keep + 1
+        (n for n in range(1, archive_keep + 1) if not archive_path(log_path, n).exists()), archive_keep + 1
     )
     for i in range(min(first_empty, archive_keep) - 1, 0, -1):
-        replace_file(_archive_path(log_path, i), _archive_path(log_path, i + 1))  # atomic-write: ok -- the rotation's shift is a plain rename of a finished archive up one slot, not a write
+        replace_file(archive_path(log_path, i), archive_path(log_path, i + 1))  # atomic-write: ok -- the rotation's shift is a plain rename of a finished archive up one slot, not a write
 
     # 4. Publish the staged archive as .1.gz.
     replace_file(staging, new_archive)  # atomic-write: ok -- publishes the finished, fsynced staging file by rename (the write above went through the shared writer)
@@ -188,7 +188,7 @@ def _rotate_rolling_locked(log_path: Path, archive_keep: int) -> Path:
     return new_archive
 
 
-def _archive_path(log_path: Path, n: int) -> Path:
+def archive_path(log_path: Path, n: int) -> Path:
     """Return the ``.N.gz`` archive path for a log."""
     return log_path.with_suffix(log_path.suffix + f".{n}.gz")
 

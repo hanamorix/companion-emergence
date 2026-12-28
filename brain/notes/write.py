@@ -28,12 +28,16 @@ def _audit(persona_dir: Path, *, path: str, ok: bool, error: str | None = None) 
     )
 
 
+def note_file(note: Note, now: datetime) -> tuple[str, str]:
+    """The note's file name, without ".md" or a number suffix, and its text."""
+    day = now.date().isoformat()
+    return f"{day} — {_slug(note.subject)}", f"# {note.subject}\n\n_{day}_\n\n{note.body}\n"
+
+
 def commit_note(persona_dir: Path, folder: Path, note: Note, *, now: datetime | None = None) -> str | None:
     """Write the note inside `folder` (create-only, collision-suffixed). Returns
     the path, or None if the guard refuses (escape / deny-list / disabled)."""
-    now = now or datetime.now(UTC)
-    base = f"{now.date().isoformat()} — {_slug(note.subject)}"
-    content = f"# {note.subject}\n\n_{now.date().isoformat()}_\n\n{note.body}\n"
+    base, content = note_file(note, now or datetime.now(UTC))
     i = 1
     while True:
         candidate = folder / (f"{base}.md" if i == 1 else f"{base}-{i}.md")
