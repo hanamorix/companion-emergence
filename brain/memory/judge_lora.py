@@ -55,7 +55,7 @@ from brain.health.unreadable import read_fault
 from brain.memory.relevance_judge import label_for_score
 from brain.utils.atomic_write import BadContentError, parse_json_bytes, save_with_backup_text
 from brain.utils.file_ops import list_dir, read_bytes_stat, safetensors_damage, stat_path
-from brain.utils.log_throttle import warn_throttled
+from brain.utils.log_throttle import warn_throttled, without_messages
 
 logger = logging.getLogger(__name__)
 
@@ -457,7 +457,7 @@ def checkpoint_damage(folder: str | Path, *, contents: bool = True) -> str | Non
         except BadContentError:  # json-io: ok -- #838 3.10: the caller sets the judge aside
             return name
         except Exception:  # noqa: BLE001  # json-io: ok -- #838 B50: only the three kinds above are damage
-            logger.warning("checkpoint_damage: %s was not checked", folder / name, exc_info=True)
+            logger.warning("checkpoint_damage: %s was not checked", folder / name, exc_info=without_messages())
     return None
 
 
@@ -590,7 +590,7 @@ def read_pointer(champion_root: str | Path, *, persona_dir: str | Path | None = 
                 report_io_fault(Path(persona_dir), looked, exc)
             # Accepted (#838 P4): a `current` that is itself a folder is never noted (no saved file), so it is not rebuilt.
             question_notice.note(pointer, Path(persona_dir))
-        warn_throttled(logger, f"judge_pointer:{looked}", "read_pointer: cannot read %s", looked)
+        warn_throttled(logger, f"judge_pointer:{looked}", "read_pointer: cannot read %s", looked, exc_message=False)
         return PointerRead("unreadable", None if looked == pointer else looked.name)
 
 
@@ -623,7 +623,7 @@ def reap_unreferenced(champion_root: str | Path, *, persona_dir: str | Path | No
     try:
         found = stat_path(root)
     except OSError:
-        logger.warning("reap_unreferenced: cannot look at %s; skipping this tick", root, exc_info=True)
+        logger.warning("reap_unreferenced: cannot look at %s; skipping this tick", root, exc_info=without_messages())
         return
     if found is None or not found.is_dir:
         return

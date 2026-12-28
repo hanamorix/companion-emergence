@@ -38,7 +38,7 @@ from brain.body.session_hours import (
 # docstring for the migration context.
 from brain.bridge import background_jobs, model_error, provider_auth
 from brain.engines.daemon_state import read_daemon_state
-from brain.utils.log_throttle import warn_throttled
+from brain.utils.log_throttle import warn_throttled, without_messages
 from brain.utils.time import iso_utc
 
 logger = logging.getLogger(__name__)
@@ -429,7 +429,7 @@ def _build_connection(persona_dir: Path) -> dict[str, Any]:
         if hb is not None:  # missing, or nothing in it could be read: left unset
             out["last_heartbeat_at"] = iso_utc(hb.last_tick_at)
     except Exception:  # noqa: BLE001
-        logger.warning("persona_state: heartbeat_state read failed", exc_info=True)
+        logger.warning("persona_state: heartbeat_state read failed", exc_info=without_messages())
     return out
 
 

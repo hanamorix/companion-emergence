@@ -43,6 +43,7 @@ from brain.images import compute_sha, image_blob_sha, media_type_to_ext, sniff_m
 from brain.ingest.buffer import conversation_file_session
 from brain.utils.damaged_files import link_aside, move_aside
 from brain.utils.file_ops import delete_file, list_dir, read_bytes_stat, stat_path
+from brain.utils.log_throttle import without_messages
 from brain.utils.time import _filename_safe_timestamp
 
 logger = logging.getLogger(__name__)
@@ -69,10 +70,10 @@ def run_weekly_backups(persona_dir: Path, should_stop: Callable[[], bool] | None
             take_over_staged(backups / zip_name)
             step(persona_dir, backups / zip_name, unread_before=unread_before, should_stop=should_stop)
         except OSError as exc:
-            logger.warning("weekly backup: %s left as it was: %s", zip_name, exc, exc_info=True)
+            logger.warning("weekly backup: %s left as it was: %s", zip_name, exc, exc_info=without_messages())
             report_io_fault(persona_dir, backups / zip_name, exc)
         except Exception:  # noqa: BLE001 - one half never stops the other
-            logger.exception("weekly backup: %s failed", zip_name)
+            logger.error("weekly backup: %s failed", zip_name, exc_info=without_messages())
 
 
 def _ended_copies(persona_dir: Path) -> dict[str, list[str]]:

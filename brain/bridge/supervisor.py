@@ -148,7 +148,7 @@ from brain.self_model.resolve import (
     increment_gaps_surfaced,
 )
 from brain.soul import cadence as soul_cadence
-from brain.utils.log_throttle import warn_throttled
+from brain.utils.log_throttle import warn_throttled, without_messages
 
 logger = logging.getLogger(__name__)
 
@@ -953,7 +953,7 @@ def run_folded(
             try:
                 answer_requests(persona_dir)
             except Exception:
-                logger.exception("supervisor answer to a question raised")
+                logger.error("supervisor answer to a question raised", exc_info=without_messages())
 
             # Wait for the next tick or for stop_event, whichever comes first.
             stop_event.wait(timeout=tick_interval_s)
@@ -1447,7 +1447,7 @@ def _build_gated_jobs(
 
                 db_repair.put_back_rebuildable(persona_dir)
             except Exception:
-                logger.exception("supervisor put-back of a rebuildable database raised")
+                logger.error("supervisor put-back of a rebuildable database raised", exc_info=without_messages())
             # Reap aged .lock.stale-* / .corrupt-* forensic residue (#176) and the aged stamp folders and unreadable queue files of damaged_files/ (#838).
             try:
                 from brain.health import sidecar_sweep as _sidecar_sweep
@@ -1461,7 +1461,7 @@ def _build_gated_jobs(
                 if offers:
                     logger.warning("supervisor: %d data-loss file(s) cannot be read and were left as they are", len(offers))
             except Exception:
-                logger.exception("supervisor unreadable-file pass raised")
+                logger.error("supervisor unreadable-file pass raised", exc_info=without_messages())
             # The JSONL pass (#838 4.4): moves the damaged lines readers skip out of the files, last so that a pause of it cannot skip
             # the sweeps above, and inside a slot of its own because the pause hook runs the heartbeat hook with `holds_slot=True`.
             # [#838 B9 Q2] a pause of the pass, or no free slot for it, makes the job PAUSED (its clock does not advance): the next
@@ -1476,7 +1476,7 @@ def _build_gated_jobs(
                 try:
                     pass_report = _jsonl_pass.run_jsonl_nul_repair(persona_dir, should_pause=_between_items)
                 except Exception:
-                    logger.exception("supervisor JSONL pass raised")
+                    logger.error("supervisor JSONL pass raised", exc_info=without_messages())
                     pass_report = None
             if pass_report is not None and pass_report.paused:
                 return JobOutcome.PAUSED

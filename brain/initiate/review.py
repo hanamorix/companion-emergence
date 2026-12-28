@@ -81,6 +81,7 @@ from brain.initiate.schemas import AuditRow, InitiateCandidate, make_audit_id
 from brain.initiate.user_pattern import UserPresence
 from brain.initiate.voice_edit import whole_lines, why_not_applicable, without_blank_edges
 from brain.memory.store import MemoryStore
+from brain.utils.log_throttle import without_messages
 
 logger = logging.getLogger(__name__)
 
@@ -429,7 +430,7 @@ def _record_send(persona_dir: Path, row: AuditRow, *, at: str) -> None:
         if not update_audit_state(persona_dir, audit_id=row.audit_id, new_state="delivered", at=at):
             raise OSError("its record could not be marked as delivered")
     except Exception as exc:  # noqa: BLE001 - nothing here may stop the send
-        logger.warning("initiate audit %s: %s", row.audit_id, exc, exc_info=True)
+        logger.warning("initiate audit %s was not written", row.audit_id, exc_info=without_messages())
         # Accepted (#838 6.1): a read that failed under the two writes has its own row (what is wrong with the file) beside
         # this one (what follows). A lasting fault can reach the alarm sooner, which does no harm.
         report_io_fault(persona_dir, persona_dir / "initiate_audit.jsonl", exc, note="the message is sent all the same")
@@ -619,8 +620,10 @@ def run_initiate_review_tick(
                         except ThrottleDeferred:
                             raise  # the candidates after it would meet the same refusal (#1014)
                         except Exception:
-                            logger.exception(
-                                "initiate review tick: unrecoverable error on candidate %s", c.candidate_id
+                            logger.error(
+                                "initiate review tick: unrecoverable error on candidate %s",
+                                c.candidate_id,
+                                exc_info=without_messages(),
                             )
                             continue
                         if stuck:

@@ -56,7 +56,7 @@ from brain.utils.atomic_write import copy_checked
 from brain.utils.damaged_files import link_aside, until_words
 from brain.utils.file_lock import LockTimeoutError, file_lock, locked_within
 from brain.utils.file_ops import delete_file, is_link, stat_path
-from brain.utils.log_throttle import warn_throttled
+from brain.utils.log_throttle import warn_throttled, without_messages
 from brain.utils.time import _filename_safe_timestamp
 
 logger = logging.getLogger(__name__)
@@ -443,7 +443,7 @@ def _note_problem(path: Path, res: toml_io.TomlRead, registry: dict[str, Any]) -
             return  # already recorded for this very file state
         _write_marker({**record, "at": datetime.now(UTC).isoformat(), "outcome": res.outcome})
     except (OSError, RecursionError):  # RecursionError: tables nested too deep to walk
-        logger.warning("tunables: could not record the notice about %s", path, exc_info=True)
+        logger.warning("tunables: could not record the notice about %s", path, exc_info=without_messages())
 
 
 def _read_marker() -> dict[str, Any] | None:
@@ -789,7 +789,7 @@ def _copy_at_startup(path: Path, res: toml_io.TomlRead, registry: dict[str, Any]
         if not copy_checked(path, copy, _reads_ok, data=data):
             logger.warning("tunables: the copy of %s did not read back; the earlier start-up copy stays", path)
     except OSError:  # json-io: ok -- #838 7.6: a copy that cannot be made keeps the earlier one, logged
-        logger.warning("tunables: could not copy %s to %s; the earlier start-up copy stays", path, copy, exc_info=True)
+        logger.warning("tunables: could not copy %s to %s; the earlier start-up copy stays", path, copy, exc_info=without_messages())
 
 
 def _reads_ok(path: Path) -> bool:

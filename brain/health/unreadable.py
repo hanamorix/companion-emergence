@@ -104,7 +104,7 @@ from brain.utils.file_ops import (
     replace_file,
     stat_path,
 )
-from brain.utils.log_throttle import warn_throttled
+from brain.utils.log_throttle import warn_throttled, without_messages
 from brain.utils.sqlite_open import (
     copy_holds_its_table,
     database_copy_path,
@@ -399,7 +399,7 @@ def _look_at_offers(persona_dir: Path) -> None:
             try:
                 question_notice.tell_while_linked(persona_dir, name, is_dangling_link(path))
             except Exception:  # one notice must not stop the look; it stays for the next
-                logger.exception("%s could not be looked at", path)
+                logger.error("%s could not be looked at", path, exc_info=without_messages())
         if entry.get("question") not in OFFERS:
             continue
         try:
@@ -415,7 +415,7 @@ def _look_at_offers(persona_dir: Path) -> None:
 
             question_notice.update(persona_dir, change)
         except Exception:  # one offer must not stop the look at the others; it stays for the next
-            logger.exception("the offer about %s could not be looked at", name)
+            logger.error("the offer about %s could not be looked at", name, exc_info=without_messages())
 
 
 def run_unreadable_pass(persona_dir: Path, *, at_start: bool = False) -> list[Path]:
@@ -427,7 +427,7 @@ def run_unreadable_pass(persona_dir: Path, *, at_start: bool = False) -> list[Pa
     try:
         failed = answer_requests(persona_dir, at_start=at_start)
     except Exception:  # an answer that cannot be carried out must not stop the look
-        logger.exception("the answers of %s could not be carried out", persona_dir)
+        logger.error("the answers of %s could not be carried out", persona_dir, exc_info=without_messages())
         failed = set()
     if at_start:
         try:
@@ -437,7 +437,7 @@ def run_unreadable_pass(persona_dir: Path, *, at_start: bool = False) -> list[Pa
     try:
         tunables.look_at_question(at_start=at_start and tunables.FILE_NAME not in failed)
     except Exception:  # the settings file's notice must not stop the look at the others
-        logger.exception("the look at the settings file's notice failed")
+        logger.error("the look at the settings file's notice failed", exc_info=without_messages())
     _look_at_offers(persona_dir)
     offers: list[Path] = []
     for path in question_notice.noted(persona_dir):
@@ -445,7 +445,7 @@ def run_unreadable_pass(persona_dir: Path, *, at_start: bool = False) -> list[Pa
             if _handle(persona_dir, path, at_start):
                 offers.append(path)
         except Exception as exc:  # one file must not stop the pass for the others
-            logger.exception("unreadable pass: %s", path)
+            logger.error("unreadable pass: %s", path, exc_info=without_messages())
             _report(persona_dir, path, exc)
     return offers
 
@@ -460,7 +460,7 @@ def start_look(persona_dir: Path, *, marked_within_s: float | None = None) -> bo
             return False
         run_unreadable_pass(persona_dir, at_start=True)
     except Exception:  # noqa: BLE001 - a look never stops a start
-        logger.exception("the look at the question notice failed for %s", persona_dir)
+        logger.error("the look at the question notice failed for %s", persona_dir, exc_info=without_messages())
         return False
     return True
 
@@ -552,7 +552,7 @@ def answer_requests(persona_dir: Path, *, at_start: bool = False) -> set[str]:
         try:
             words = OFFERS[wanted[name]][1](persona_dir, name)
         except Exception as exc:  # one offer must not hold the other answers
-            logger.exception("the yes about %s could not be carried out", name)
+            logger.error("the yes about %s could not be carried out", name, exc_info=without_messages())
             _could_not(persona_dir, name, _offer_failed(persona_dir, wanted[name], name, exc))
             failed.add(name)
         else:
@@ -582,7 +582,7 @@ def answer_requests(persona_dir: Path, *, at_start: bool = False) -> set[str]:
         try:
             why = _restore(persona_dir, path, classify(name), wait=True)
         except Exception as exc:  # one file must not hold the other answers, or be asked about for ever
-            logger.exception("the replacement of %s failed", path)
+            logger.error("the replacement of %s failed", path, exc_info=without_messages())
             why = _not_replaced(system_error(exc, path))
         if why is not None:
             _could_not(persona_dir, name, f"{path}: {why}")
@@ -616,7 +616,7 @@ def _answer_settings(persona_dir: Path, answer: str) -> bool:
         _import_setting_modules()
         settled, words = tunables.repair_on_yes(persona_dir)
     except Exception as exc:  # the other answers and the look go on
-        logger.exception("the answer about %s could not be carried out", tunables.FILE_NAME)
+        logger.error("the answer about %s could not be carried out", tunables.FILE_NAME, exc_info=without_messages())
         why = system_error(exc, get_home() / tunables.FILE_NAME)
         settled, words = False, (
             f"Your settings file could not be repaired: {why}.{tunables.by_hand_words()} The app will ask again the next "

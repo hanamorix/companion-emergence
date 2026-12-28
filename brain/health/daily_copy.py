@@ -90,6 +90,7 @@ from brain.utils.file_ops import (
     set_mtime_ns,
     stat_path,
 )
+from brain.utils.log_throttle import without_messages
 from brain.utils.time import _filename_safe_timestamp
 
 logger = logging.getLogger(__name__)
@@ -156,7 +157,7 @@ def run_daily_copies(persona_dir: Path) -> None:
     try:
         run_conversation_copies(persona_dir)
     except Exception:  # noqa: BLE001 - the logs, and the compaction after this step, go on
-        logger.exception("daily copy: the conversation files failed")
+        logger.error("daily copy: the conversation files failed", exc_info=without_messages())
     for name, log in DAILY_COPY_LOGS.items():
         keys: list[Key] = [_text] if log.id_field is None else [_text, partial(_record_id, log.id_field)]
         moved = list if log.archive_stem is None else partial(_archived_lines, persona_dir, log.archive_stem)
@@ -231,17 +232,17 @@ def _settle_file(
             wait_registry=wait_registry,
         )
     except _CopyNotWrittenError as exc:
-        logger.warning("daily copy: the copy of %s is not written: %s", path.name, exc, exc_info=True)
+        logger.warning("daily copy: the copy of %s is not written: %s", path.name, exc, exc_info=without_messages())
         report_io_fault(persona_dir, path, exc)
         return None, True
     except OSError as exc:
-        logger.warning("daily copy: %s left as it is: %s", path.name, exc, exc_info=True)
+        logger.warning("daily copy: %s left as it is: %s", path.name, exc, exc_info=without_messages())
         # A read through json_io names its file and has written that file's row (a yearly archive): named the same here, so the two
         # are one row (B5Q3).
         named = path if note is None and not isinstance(exc, JsonFileError) else _at_fault(exc, path)
         return _held(persona_dir, named, exc, note), False
     except Exception as exc:  # noqa: BLE001 - one file never stops the others, nor the compaction after this step
-        logger.exception("daily copy: %s failed", path.name)
+        logger.error("daily copy: %s failed", path.name, exc_info=without_messages())
         if note is None:
             return NotNow(_relative(persona_dir, path).as_posix()), False
         return _held(persona_dir, path, exc, note), False
@@ -291,7 +292,7 @@ def run_conversation_copies(
     try:
         buffers, segments = unzipped(ACTIVE_FOLDER), unzipped(ARCHIVE_FOLDER)
     except OSError as exc:  # a folder that cannot be listed: what any conversation has lost cannot be told
-        logger.warning("daily copy: the conversation files cannot be listed: %s", exc, exc_info=True)
+        logger.warning("daily copy: the conversation files cannot be listed: %s", exc, exc_info=without_messages())
         why = _held(persona_dir, _at_fault(exc, persona_dir / ACTIVE_FOLDER), exc, NOT_SHORTENED)
         return Unsettled(dict.fromkeys(only or (), why), set())
     judged: dict[str, NotNow | None] = {}

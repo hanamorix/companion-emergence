@@ -132,6 +132,7 @@ from brain.utils.file_ops import (
     set_mtime_ns,
     stat_path,
 )
+from brain.utils.log_throttle import without_messages
 from brain.utils.sqlite_open import (
     _CONTENT_FAULTS,
     PAIR_DATABASES,
@@ -675,7 +676,7 @@ def _repair(persona_dir: Path, offer: _HeldOffer) -> bool:
         try:
             return _attempt(persona_dir, offer, restored)
         except Exception as exc:  # noqa: BLE001 - whatever failed, the app stays stopped and the repair tries again
-            logger.error("repair of %s failed: %s", persona_dir.name, exc, exc_info=True)
+            logger.error("repair of %s failed", persona_dir.name, exc_info=without_messages())
             damage_note.set_failed(persona_dir, exc)
             note = dev_constants.DAMAGE_NOTE_FILENAME
             detail = f"the repair failed: {exc}"
@@ -2196,7 +2197,7 @@ def _start_the_app(persona_dir: Path, sleep: Callable[[float], None]) -> None:
                 return
         except Exception as exc:  # noqa: BLE001 - a start that raises is retried like one that fails
             report_io_fault(persona_dir, persona_dir / daemon.LOCKFILE, exc)
-            logger.error("repair: the start of %s raised %s", persona_dir.name, exc, exc_info=True)
+            logger.error("repair: the start of %s raised", persona_dir.name, exc_info=without_messages())
         try:
             running = state_file.is_running(persona_dir)
         except Exception as exc:  # noqa: BLE001 - a record that cannot be read ends no retry: taken as no bridge

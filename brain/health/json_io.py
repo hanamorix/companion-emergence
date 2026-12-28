@@ -117,7 +117,7 @@ from brain.utils.file_ops import (
     replace_file,
     stat_path,
 )
-from brain.utils.log_throttle import warn_throttled
+from brain.utils.log_throttle import warn_throttled, without_messages
 from brain.utils.time import _filename_safe_timestamp, iso_utc
 
 logger = logging.getLogger(__name__)
@@ -1436,7 +1436,7 @@ def _heal_locked(path, bad, sig, default, recover, kind: _Kind, fallbacks, keep_
         except (OSError, ValueError):
             # Accepted edge (#838 6.1, P4): the repair itself is done and its row is written below; a corrupt backup that stays where it
             # is gets this warning only, no I/O-fault row.
-            logger.warning("could not move corrupt backup %s aside", corrupt, exc_info=True)
+            logger.warning("could not move corrupt backup %s aside", corrupt, exc_info=without_messages())
     kept_as = None if quarantine is None else quarantine.relative_to(keep_root).as_posix()
     anomaly = BrainAnomaly(
         timestamp=now,

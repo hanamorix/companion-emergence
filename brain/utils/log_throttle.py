@@ -35,15 +35,27 @@ class PrivateMessageError(Exception):
 
 
 def _trace_without_messages(exc: BaseException | None) -> str:
-    """The traceback of ``exc`` and of what led to it, oldest first: places and types only, no message and no notes."""
+    """The traceback of ``exc`` and of what led to it, oldest first: places, types and error numbers only, no message and no
+    notes."""
     parts: list[str] = []
     seen: set[int] = set()
     while exc is not None and id(exc) not in seen:
         seen.add(id(exc))
         frames = "".join(traceback.format_tb(exc.__traceback__))
-        parts.append(f"Traceback (most recent call last):\n{frames}{type(exc).__name__}")
+        name = type(exc).__name__
+        if (errno := getattr(exc, "errno", None)) is not None:
+            name += f", errno {errno}"
+        elif code := getattr(exc, "sqlite_errorname", None):
+            name += f", {code}"
+        parts.append(f"Traceback (most recent call last):\n{frames}{name}")
         exc = exc.__cause__ or (None if exc.__suppress_context__ else exc.__context__)
     return "\n\nwhich led to:\n\n".join(reversed(parts))
+
+
+def without_messages() -> PrivateMessageError:
+    """The ``exc_info`` of a log line about the exception being handled, where it or one that led to it can quote private
+    text (#428, #1049): the traceback says where it failed, with each type and error number, and no message."""
+    return PrivateMessageError(_trace_without_messages(sys.exception()))
 
 
 def _due(key: str, interval_s: float) -> bool:
@@ -74,12 +86,12 @@ def warn_throttled(
     """Log ``msg % args`` (with the active exception unless ``exc_info=False``):
     WARNING if ``key`` has not warned in the last ``INTERVAL_S``, DEBUG otherwise.
 
-    ``exc_message=False`` is for reads of private text (#428): the traceback keeps where it failed and each
-    exception's type, not its message. SQLite quotes the text of a row that is not UTF-8 in its error."""
+    ``exc_message=False`` is for reads of private text (#428): the traceback is :func:`without_messages`. SQLite quotes
+    the text of a row that is not UTF-8 in its error."""
     with _lock:
         warn = _due("warn:" + key, INTERVAL_S)
     # Handed over as the record's exception, so a terminal that shows only the message (#611) stays at one line.
-    exc = PrivateMessageError(_trace_without_messages(sys.exception())) if exc_info and not exc_message else exc_info
+    exc = without_messages() if exc_info and not exc_message else exc_info
     (logger.warning if warn else logger.debug)(msg, *args, exc_info=exc)
 
 

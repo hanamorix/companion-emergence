@@ -27,6 +27,7 @@ from brain.recovery.report import RecoveryReport
 from brain.recovery.source_reader import _memory_of, read_source_edges, read_source_memories
 from brain.utils.damaged_files import UNTIL_DAY_PATTERN, kept_until, until_day, until_words
 from brain.utils.file_ops import stat_path
+from brain.utils.log_throttle import without_messages
 from brain.utils.sqlite_open import (
     PAIR_DATABASES,
     DatabaseFile,
@@ -220,8 +221,8 @@ def _leave_out_deleted(persona_dir: Path, plan: RestorePlan, tally: RowTally | N
                     except (ValueError, TypeError):
                         continue
                     deleted[mid] = max(at, deleted.get(mid, at))
-        except Exception as exc:  # noqa: BLE001 - a list that cannot be read counts as empty
-            logger.warning("a list of deleted memories of %s cannot be read (%s)", persona_dir.name, exc)
+        except Exception:  # noqa: BLE001 - a list that cannot be read counts as empty
+            logger.warning("a list of deleted memories of %s cannot be read", persona_dir.name, exc_info=without_messages())
 
     def is_deleted(mid: str) -> bool:
         if mid not in deleted:
@@ -267,8 +268,8 @@ def compare_with_copy(persona_dir: Path, memories: Path, links: Path | None, sou
             unread=unread,
             restored=(memories, links),
         )
-    except Exception as exc:  # noqa: BLE001 - a comparison that fails never stops the repair
-        logger.warning("repair: %s could not be compared with its copy (%s)", persona_dir.name, exc)
+    except Exception:  # noqa: BLE001 - a comparison that fails never stops the repair
+        logger.warning("repair: %s could not be compared with its copy", persona_dir.name, exc_info=without_messages())
         return Found(0, 0, True)
     if unread:
         logger.warning("repair: comparing %s, %d part(s) could not be read: %s", persona_dir.name, len(unread), unread[:5])

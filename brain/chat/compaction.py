@@ -45,6 +45,7 @@ from brain.ingest.buffer import (
     session_append_lock,
     turn_identity,
 )
+from brain.utils.log_throttle import without_messages
 from brain.utils.time import to_local
 
 logger = logging.getLogger(__name__)
@@ -678,9 +679,10 @@ def compact_conversation(
                 if written <= 0 and archive_records:
                     raise OSError("archive append wrote zero bytes")
             except Exception:
-                logger.exception(
+                logger.error(
                     "compaction: archive write failed session=%s; buffer left untouched",
                     session_id,
+                    exc_info=without_messages(),
                 )
                 return CompactionResult(
                     False, 0, summary_gen(existing_summary), fell_soft, reaped,
@@ -921,8 +923,8 @@ def _install_cascade_row(
                 if written <= 0:
                     raise OSError("archive append wrote zero bytes")
             except Exception:
-                logger.exception(
-                    "cascade: archive write failed session=%s; buffer left untouched", session_id
+                logger.error(
+                    "cascade: archive write failed session=%s; buffer left untouched", session_id, exc_info=without_messages()
                 )
                 return None
 

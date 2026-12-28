@@ -93,7 +93,12 @@ def report_anomaly(persona_dir: Path, anomaly: BrainAnomaly, *, failure_of: Path
         row = {"timestamp": iso_utc(anomaly.timestamp), "anomalies": [anomaly.to_dict()]}
     except (ValueError, TypeError):
         warn_throttled(
-            logger, f"report:row:{anomaly.kind}:{anomaly.file}", "could not build an alarm-log row for %s (%s)", anomaly.file, anomaly.kind
+            logger,
+            f"report:row:{anomaly.kind}:{anomaly.file}",
+            "could not build an alarm-log row for %s (%s)",
+            anomaly.file,
+            anomaly.kind,
+            exc_message=False,  # #1049: the caller may be handling an error whose message quotes private text
         )
         return False
     key = None if failure_of is None else f"{anomaly.kind}:{failure_of}"

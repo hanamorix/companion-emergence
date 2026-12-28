@@ -87,6 +87,7 @@ from brain.health.report import report_anomaly
 from brain.utils.damaged_files import is_fail_closed_jsonl, is_skipped_dir_name
 from brain.utils.file_lock import file_lock
 from brain.utils.file_ops import stat_path
+from brain.utils.log_throttle import without_messages
 
 logger = logging.getLogger(__name__)
 
@@ -318,7 +319,7 @@ def _repair_archive(persona_dir: Path, path: Path) -> tuple[str, int]:
             _CLEAN_ARCHIVES[str(path)] = (after.size, after.mtime_ns)
         return "repaired", done.lines_kept + int(done.stream_damaged)
     except Exception as exc:  # noqa: BLE001 - one file never stops the files after it; reported below, the lock is released
-        logger.warning("jsonl pass: cannot repair %s: %s", path.name, exc, exc_info=True)
+        logger.warning("jsonl pass: cannot repair %s", path.name, exc_info=without_messages())
         _report_failure(persona_dir, path, exc)
         return "failed", 0
 
@@ -332,7 +333,7 @@ def _repair_one(persona_dir: Path, path: Path, parts: tuple[str, ...]) -> tuple[
     try:
         n = keep_damaged_lines(persona_dir, path, rowed=rowed)
     except Exception as exc:  # noqa: BLE001 - one file never stops the files after it; reported below, the locks are released
-        logger.warning("jsonl pass: cannot repair %s: %s", "/".join(parts), exc, exc_info=True)
+        logger.warning("jsonl pass: cannot repair %s", "/".join(parts), exc_info=without_messages())
         if not rowed:
             _report_failure(persona_dir, path, exc)
         return "failed", 0

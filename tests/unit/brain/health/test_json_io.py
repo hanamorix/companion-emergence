@@ -7,12 +7,14 @@ persona directory, the network or the bridge.
 
 from __future__ import annotations
 
+import errno
 import logging
 import os
 import stat
 import sys
 import threading
 import time
+from datetime import datetime
 from pathlib import Path
 
 import pytest
@@ -226,7 +228,6 @@ def test_cj3_parse_lines_default_still_skips(caplog) -> None:
 # --------------------------------------------------------------------------------------------------------------
 
 import copy  # noqa: E402
-import errno  # noqa: E402
 import json  # noqa: E402
 import pickle  # noqa: E402
 
@@ -636,17 +637,27 @@ def test_cr10_a_fallback_logs_one_warning_with_path_kind_and_text(tmp_path: Path
     assert rec.exc_info is not None
 
 
-@pytest.mark.parametrize("fault", ["append", "append_lock", "heal_lock"])
+@pytest.mark.parametrize("fault", ["append", "append_lock", "heal_lock", "backup_move", "alarm_row", "notice"])
 def test_cr10_a_warning_does_not_quote_the_error_the_caller_is_handling(tmp_path: Path, monkeypatch, caplog, fault) -> None:
     """#1049: a caller that uses a file while it handles another error (a reply that didn't parse) must not find that error's
-    message, which can quote private text, in this module's warning."""
-    p = tmp_path / "log.jsonl"
+    message, which can quote private text, in the warning of a second fault."""
+    from brain.health import question_notice, report
+    from brain.health.anomaly import BrainAnomaly
+
+    p = tmp_path /("s.json" if fault == "backup_move" else "log.jsonl")
+
+    def _refused(*_a, **_k):
+        raise OSError(errno.EIO, "locks not supported")
+
     if fault == "append":
         p.mkdir()
+    elif fault == "backup_move":
+        for name, text in ((p.name, "{nope"), (f"{p.name}.bak1", "bad"), (f"{p.name}.bak2", "{}")):
+            (tmp_path / name).write_text(text)
+        monkeypatch.setattr(jio, "_move_aside", _refused)
+    elif fault == "notice":
+        monkeypatch.setattr(question_notice, "add_info", _refused)
     else:
-        def _refused(*_a, **_k):
-            raise OSError("locks not supported")
-
         monkeypatch.setattr(jio, "file_lock", _refused)
     reply = "-".join(("SECRET", "REPLY"))  # joined here: a traceback shows this file's own lines
     with caplog.at_level(logging.DEBUG):
@@ -656,11 +667,21 @@ def test_cr10_a_warning_does_not_quote_the_error_the_caller_is_handling(tmp_path
             if fault == "heal_lock":
                 with jio._heal_guard(p):
                     pass
+            elif fault == "backup_move":
+                jio.read_json_result(p, default=dict, persona_dir=tmp_path)
+            elif fault == "alarm_row":  # a time with no zone cannot become a row
+                report.report_anomaly(
+                    tmp_path, BrainAnomaly(datetime.now(), str(p), "json_parse_error", "reset_to_default", None, "unknown", "")
+                )
+            elif fault == "notice":
+                question_notice.tell_repaired(tmp_path, p, None, None, said="words")
             else:
                 jio.append_jsonl(p, {"a": 1}, on_error="log")
-    [rec] = _warnings(caplog)
+    [rec] = [r for r in caplog.records if r.levelno == logging.WARNING and r.exc_info]
     assert str(p) in rec.getMessage() and "ValueError" in caplog.text
     assert reply not in caplog.text
+    if fault in ("backup_move", "notice"):
+        assert f"OSError, errno {errno.EIO}" in caplog.text  # the number is kept without the message
 
 
 def test_a_failed_restore_does_not_quote_the_error_the_caller_is_handling(tmp_path: Path, monkeypatch, caplog) -> None:

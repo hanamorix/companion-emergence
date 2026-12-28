@@ -1624,6 +1624,7 @@ def _change_file_records(persona_dir: Path, path: Path) -> list[dict]:
                 "emotion change log %s: its damaged lines could not be repaired (%s); the file is left as it is and is tried again at the next read",
                 path,
                 exc,
+                exc_message=False,  # #1049: the reader may be handling another error
             )
     return [record for _text, record in lines if record is not None]
 

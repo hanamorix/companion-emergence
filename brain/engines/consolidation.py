@@ -63,7 +63,7 @@ from brain.memory.store import Memory, MemoryStore, clamp_importance
 from brain.utils.failure_scope import ServiceCallFailed, settle_scope
 from brain.utils.file_lock import file_lock
 from brain.utils.llm_output import find_json_object_block
-from brain.utils.log_throttle import warn_throttled
+from brain.utils.log_throttle import warn_throttled, without_messages
 
 logger = logging.getLogger(__name__)
 
@@ -590,8 +590,9 @@ def _settle_failed_item_inner(
             # behind it are dealt with now.
             report_io_fault(persona_dir, persona_dir / _QUARANTINE_FILENAME, write_exc)
             logger.error(
-                "consolidation gate: %s could not be set aside (%s: %s), after %s: %s; it stays for the next run",
-                label, type(write_exc).__name__, write_exc, type(exc).__name__, str(exc)[:200],
+                "consolidation gate: %s could not be set aside (%s: %s), after %s; it stays for the next run",
+                label, type(write_exc).__name__, write_exc, type(exc).__name__,
+                exc_info=without_messages(),  # the gate failure's message can quote the model's reply or a memory
             )
             return False
         logger.error(

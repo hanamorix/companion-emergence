@@ -43,6 +43,7 @@ from typing import Any, Literal
 from brain import dev_constants
 from brain.utils.damaged_files import KeepAside, keep_aside_decision, move_aside
 from brain.utils.file_ops import open_read, read_bytes_stat, replace_file, retry_transient
+from brain.utils.log_throttle import without_messages
 from brain.utils.time import _filename_safe_timestamp
 
 logger = logging.getLogger(__name__)
@@ -143,7 +144,7 @@ def _set_damaged_aside(
                 stamp = _filename_safe_timestamp(datetime.now(UTC))
                 kept = move_aside(path, persona_dir, stamp, source=snapshot)
     except Exception:  # a save never fails because of the check
-        logger.warning("%s: the current file could not be checked or set aside; saving as usual", path, exc_info=True)
+        logger.warning("%s: the current file could not be checked or set aside; saving as usual", path, exc_info=without_messages())
         return False, None
     return kept is not None, partial(report_damaged_at_save, path, bad, persona_dir, kept)
 
@@ -399,7 +400,7 @@ def _save_payload(
             try:
                 report()
             except Exception:  # the save is done; a report must never fail it
-                logger.warning("%s: the damaged file found before this save could not be reported", path, exc_info=True)
+                logger.warning("%s: the damaged file found before this save could not be reported", path, exc_info=without_messages())
 
         if backup_mode is not None and keep_backups:
             for i in range(1, max(count, 1) + 1):

@@ -59,7 +59,7 @@ from brain.paths import get_home, kindled_name
 from brain.utils.damaged_files import relative_to_persona, until_words
 from brain.utils.file_lock import file_lock
 from brain.utils.file_ops import delete_file, is_dangling_link, list_dir
-from brain.utils.log_throttle import warn_throttled
+from brain.utils.log_throttle import warn_throttled, without_messages
 from brain.utils.time import iso_utc
 
 logger = logging.getLogger(__name__)
@@ -263,7 +263,7 @@ def tell_repaired(persona_dir: Path, path: Path, merged: Any, kept: Path | None,
             why += f" {copy} is kept at {kept}{until_words(kept)}, then deleted."
         add_info(persona_dir, path.name, why, repaired=True)
     except Exception:  # noqa: BLE001 - telling must not undo a repair
-        logger.warning("could not tell the user about the repair of %s", path, exc_info=True)
+        logger.warning("could not tell the user about the repair of %s", path, exc_info=without_messages())
 
 
 def link_gone(path: Path, persona_dir: Path | str | None) -> bool:

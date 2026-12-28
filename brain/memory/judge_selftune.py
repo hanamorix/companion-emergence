@@ -49,6 +49,7 @@ from brain.health.unreadable import read_fault
 from brain.memory.reranker import _available_ram_headroom_bytes
 from brain.utils.damaged_files import KeepAside, keep_aside_decision, link_aside, move_aside
 from brain.utils.file_ops import delete_file, is_link, replace_file
+from brain.utils.log_throttle import without_messages
 from brain.utils.time import _filename_safe_timestamp
 
 if TYPE_CHECKING:
@@ -479,7 +480,7 @@ def repair_judge_pointer(
         )
         return judge_lora.read_pointer(root, persona_dir=persona_dir, second=second)
     except Exception as exc:  # noqa: BLE001 - best-effort; the cleanups skip a damaged pointer, the step goes on
-        logger.warning("judge self-tune: repairing the judge pointer faulted", exc_info=True)
+        logger.warning("judge self-tune: repairing the judge pointer faulted", exc_info=without_messages())
         if not due:
             return read
         _report_not_rebuilt(persona_dir, exc)  # B51: whatever stopped it, or the step would read the files every minute

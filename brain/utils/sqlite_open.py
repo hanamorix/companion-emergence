@@ -154,7 +154,7 @@ from brain.utils.file_ops import (
     stat_path,
     write_bytes_at,
 )
-from brain.utils.log_throttle import warn_throttled
+from brain.utils.log_throttle import warn_throttled, without_messages
 from brain.utils.sqlite_program import bundled_sqlite3
 from brain.utils.time import _filename_safe_timestamp
 
@@ -2549,7 +2549,7 @@ def save_past_a_damaged_index[T](conn: sqlite3.Connection, save: Callable[[], T]
                 conn.rollback()
             checked = mend()
         except Exception:  # noqa: BLE001 - whatever stops the mend, the save fails as it did
-            logger.warning("the search index could not be checked after a failed save", exc_info=True)
+            logger.warning("the search index could not be checked after a failed save", exc_info=without_messages())
             checked = False
         if not checked:
             raise
@@ -2575,7 +2575,7 @@ def remove_database_files(path: Path) -> None:
         try:
             delete_file(leftover)
         except OSError:
-            logger.warning("could not remove the database copy file %s", leftover, exc_info=True)
+            logger.warning("could not remove the database copy file %s", leftover, exc_info=without_messages())
 
 
 def open_copy_source(db_path: str | Path, uri_options: str = "") -> sqlite3.Connection:

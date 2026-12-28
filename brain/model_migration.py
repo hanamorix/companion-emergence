@@ -68,6 +68,7 @@ from brain.persona_config import (
 )
 from brain.tunables import TunablesWriteError
 from brain.utils.file_lock import LockTimeoutError, locked_within
+from brain.utils.log_throttle import without_messages
 from brain.utils.time import lenient_utc
 
 logger = logging.getLogger(__name__)
@@ -235,7 +236,7 @@ def _tell_chat_model(persona_dir: Path) -> None:
         )
         question_notice.add_info(persona_dir, tunables.FILE_NAME, words, repaired=True)
     except Exception:  # noqa: BLE001 - the model is applied; the clearing goes on
-        logger.warning("model migration: could not tell the user about the applied chat model", exc_info=True)
+        logger.warning("model migration: could not tell the user about the applied chat model", exc_info=without_messages())
 
 
 def _apply_late(persona_dir: Path, chat: str | None, tiers: dict[str, str]) -> bool:
