@@ -12,8 +12,7 @@ from brain.bridge.persona_state import build_persona_state
 def test_build_persona_state_fresh_persona_returns_safe_shape(tmp_path: Path) -> None:
     """Fresh persona dir (no DBs, no daemon_state) → 200-safe shape, never
     raises. Empty subsystems contribute empty/null values; body returns its
-    default (energy=6.5, days_since_contact=999) which is the correct
-    fail-soft signal for 'no contact yet.'"""
+    default (energy=6.5, days_since_contact=0 when nobody has written yet)."""
     persona_dir = tmp_path / "fresh"
     persona_dir.mkdir()
     state = build_persona_state(persona_dir)
@@ -22,7 +21,7 @@ def test_build_persona_state_fresh_persona_returns_safe_shape(tmp_path: Path) ->
     # body is computed even on empty stores — defaults shape it correctly
     assert state["body"] is not None
     assert state["body"]["energy"] == 6.5  # baseline (no saved level: the accessor's default)
-    assert state["body"]["days_since_contact"] == 999.0  # "never contacted"
+    assert state["body"]["days_since_contact"] == 0.0  # no user turn on file
     assert state["interior"] == {
         "dream": None,
         "research": None,

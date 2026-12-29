@@ -18,8 +18,14 @@ from brain.engines.heartbeat import (
     HeartbeatResult,
     HeartbeatState,
 )
+from brain.ingest.buffer import ingest_turn
 from brain.memory.hebbian import HebbianMatrix
 from brain.memory.store import Memory, MemoryStore
+
+
+def _user_wrote_days_ago(persona_dir: Path, days: int) -> None:
+    ts = (datetime.now(UTC) - timedelta(days=days)).isoformat()
+    ingest_turn(persona_dir, {"speaker": "user", "text": "hi", "ts": ts})
 
 
 def _find_repo_root() -> Path:
@@ -1169,6 +1175,7 @@ def test_heartbeat_runs_research_when_enabled(tmp_path: Path) -> None:
             ((datetime.now(UTC) - timedelta(days=3)).isoformat(), old_mem.id),
         )
         store._conn.commit()  # type: ignore[attr-defined]
+        _user_wrote_days_ago(tmp_path, 3)
 
         HeartbeatState.fresh("manual").save(tmp_path / "heartbeat_state.json")
 
@@ -1198,7 +1205,7 @@ def test_heartbeat_runs_research_when_enabled(tmp_path: Path) -> None:
 
 
 def test_heartbeat_research_gate_reads_the_configured_days_since_human_min(tmp_path: Path) -> None:
-    """A persona's research_days_since_human_min reaches the research gate: no conversation file holds a human turn (days_since_human gives 999.0), a 1000-day minimum."""
+    """A persona's research_days_since_human_min reaches the research gate: the user last wrote 10 days ago, a 1000-day minimum."""
     from brain.search.base import NoopWebSearcher
 
     interests_path = tmp_path / "interests.json"
@@ -1229,6 +1236,7 @@ def test_heartbeat_research_gate_reads_the_configured_days_since_human_min(tmp_p
     HeartbeatConfig(
         reflex_enabled=False, research_enabled=True, research_days_since_human_min=1000.0
     ).save(config_path)
+    _user_wrote_days_ago(tmp_path, 10)
 
     store = MemoryStore(":memory:")
     hm = HebbianMatrix(":memory:")
@@ -2823,6 +2831,7 @@ def test_research_fire_through_heartbeat_appends_notes_and_memory_and_verdict_ca
             ((datetime.now(UTC) - timedelta(days=3)).isoformat(), old_mem.id),
         )
         store._conn.commit()  # type: ignore[attr-defined]
+        _user_wrote_days_ago(tmp_path, 3)
 
         HeartbeatState.fresh("manual").save(tmp_path / "heartbeat_state.json")
 

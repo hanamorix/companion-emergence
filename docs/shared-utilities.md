@@ -305,7 +305,7 @@ Live in utils but read the MemoryStore.
 
 | function | where (path:line) | what it is for |
 |---|---|---|
-| `days_since_human` | brain/utils/memory.py:14 | Days since the user last spoke (999.0 if never). Reads no memory: it is the days since `brain.ingest.buffer.last_user_turn_ts` (the later of the newest user turn in the active conversation files and in the newest archived session; None if none). The user-presence silence uses the same function. |
+| `days_since_human` | brain/utils/memory.py:14 | Days since the user last spoke (0.0 if never). Reads no memory: it is the days since `brain.ingest.buffer.last_user_turn_ts` (the later of the newest user turn in the active conversation files and in the newest archived session; None if none). The user-presence silence uses the same function. |
 | `is_conversation_derived` | brain/utils/memory.py:41 | True if a memory came from a conversation buffer (conversation tag or `source_summary` starting `conversation:`), plus the legacy type. |
 | `list_conversation_memories` | brain/utils/memory.py:58 | List chat-derived memories, newest first, using the conversation-derived contract. |
 

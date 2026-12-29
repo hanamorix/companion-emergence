@@ -616,7 +616,7 @@ TRANSCRIPT:
 {transcript}
 
 JSON:'''
-extraction_prompt_named ='''You are extracting durable memories from a conversation transcript.
+extraction_prompt_named = '''You are extracting durable memories from a conversation transcript.
 
 Speakers in this transcript:
 - {user_name} is the human user the assistant is talking to. Statements
