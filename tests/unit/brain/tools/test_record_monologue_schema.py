@@ -8,6 +8,7 @@ def test_record_monologue_in_nell_tool_names():
 
 
 def test_record_monologue_schema_built():
+    from brain.chat.monologue_capture import MAX_FEED_DIGEST_LEN, MAX_MONOLOGUE_LEN
     from brain.tools.schemas import build_schemas
     schemas = build_schemas("Nell")
     assert "record_monologue" in schemas
@@ -15,10 +16,13 @@ def test_record_monologue_schema_built():
     assert s["name"] == "record_monologue"
     params = s["parameters"]
     assert params["type"] == "object"
-    assert set(params["required"]) == {"monologue", "feed_digest"}
+    # `feed_digest` is not required and has no minimum, so a call whose summary arrived inside the thought is not
+    # refused by the MCP library before our handler takes the two apart (#1067)
+    assert params["required"] == ["monologue"]
+    assert "minLength" not in params["properties"]["feed_digest"]
     assert params["properties"]["monologue"]["type"] == "string"
-    assert params["properties"]["monologue"]["maxLength"] == 3000
-    assert params["properties"]["feed_digest"]["maxLength"] == 400
+    assert params["properties"]["monologue"]["maxLength"] == MAX_MONOLOGUE_LEN + 2 * MAX_FEED_DIGEST_LEN
+    assert params["properties"]["feed_digest"]["maxLength"] == MAX_FEED_DIGEST_LEN == 400
     # `surface` is an optional boolean (it defaults to true at the handler): a property, not in `required`
     assert params["properties"]["surface"]["type"] == "boolean"
     assert "surface" not in params["required"]

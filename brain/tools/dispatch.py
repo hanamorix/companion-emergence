@@ -8,6 +8,7 @@ against the schema, type-checks critical args, then delegates to the impl.
 from __future__ import annotations
 
 import logging
+import re
 from pathlib import Path
 from typing import Any
 
@@ -168,6 +169,20 @@ _DISPATCH: dict[str, Any] = {
 }
 
 
+# The model can close `monologue` with a wrong tag, so the fields after it arrive inside the text (#1067).
+# Accepted (#1070): a thought that itself quotes a closing tag and a summary opening, sent without a summary and with
+# no other "<" after them, is cut there and the rest is shown in the Feed as the summary. Also left: a quote of this
+# markup can keep a note off the Feed or cut a brought summary short, and other stray markup in a thought that came
+# with its summary is stored as written.
+_SURFACE_OPEN = r"<(?i:(?:(?:\w+:)?+(?:param|feed_digest)[^<>]*?)??surface)"
+_SUMMARY_OPEN = r'<(?:parameter name="feed_digest"|feed_digest(?: name="feed_digest"|")?+)>'
+_LEAK = re.compile(rf"</[\w:]++>\s*+(?={_SUMMARY_OPEN}|{_SURFACE_OPEN})")
+_AROUND = rf"""(?:\s|</[\w:]++>|{_SURFACE_OPEN}["']?+>?+\s*+\w*+)*+"""
+_LEAKED_SUMMARY = re.compile(rf"{_AROUND}{_SUMMARY_OPEN}(?P<digest>[^<]*+){_AROUND}")
+_HIDDEN = re.compile(rf'(?!<(?:(?:\w+:)?+parameter name="surface"|surface)>\s*+true\s*+(?:<|\Z)){_SURFACE_OPEN}')
+_CLOSING_TAGS = re.compile(r"(?<!\s)(?:\s*+</[\w:]++>)++\s*+")
+
+
 def _dispatch_record_monologue(
     *,
     monologue: str = "",
@@ -190,6 +205,15 @@ def _dispatch_record_monologue(
     """
     from brain.chat.monologue_capture import CaptureRejected, capture_monologue
 
+    if isinstance(monologue, str) and isinstance(feed_digest, str):
+        if _HIDDEN.search(monologue) or _HIDDEN.search(feed_digest):
+            surface = False
+        if leak := _LEAK.search(feed_digest):
+            feed_digest = feed_digest[: leak.start()]
+        feed_digest = _CLOSING_TAGS.sub(lambda run: "" if run.end() == len(run.string) else run[0], feed_digest)
+        if not feed_digest.strip() and (leak := _LEAK.search(monologue)):
+            if tail := _LEAKED_SUMMARY.fullmatch(monologue, leak.end()):
+                monologue, feed_digest = monologue[: leak.start()], tail["digest"].strip()
     try:
         captured = capture_monologue(
             persona_dir=persona_dir,

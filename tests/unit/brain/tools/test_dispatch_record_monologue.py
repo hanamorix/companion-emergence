@@ -1,6 +1,7 @@
 """record_monologue dispatch calls capture_monologue and returns monologue_text."""
 from __future__ import annotations
 
+import json
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -496,3 +497,61 @@ def test_dispatch_record_monologue_marks_duplicate_without_monologue_text(tmp_pa
     finally:
         store.close()
         hebbian.close()
+
+
+# ---- #1067: the next field's markup arrived inside the thought ----
+
+_P = '<parameter name="feed_digest">'
+_PRIVATE = '<parameter name="surface">false</parameter>'
+_QUOTE = 'He saw </monologue><feed_digest> in the log, and a <b> too'
+_KEPT = pytest.mark.no_base_failure(reason="already so before #1067: the split must not change it")
+
+
+def _row(name, monologue, digest=None, surface=None, want=None, marks=()):
+    """``want``: (thought, note, shown in the Feed), or None for a refused call."""
+    args = {"monologue": monologue, "feed_digest": digest, "surface": surface}
+    return pytest.param({k: v for k, v in args.items() if v is not None}, want, id=name, marks=marks)
+
+
+_CLEAN = ("Bread.", "I felt warm.", True)
+_HID = ("Bread.", "I felt warm.", False)
+
+
+@pytest.mark.parametrize(
+    ("args", "want"),
+    [
+        _row("parameter", f"Bread.</monologue>\n{_P}I felt warm.</parameter>\n</invoke>\n", want=_CLEAN),
+        _row("bare", "Bread.</parameter>\n<feed_digest>I felt warm.</feed_digest>", want=_CLEAN),
+        _row("stray_quote", 'Bread.</monologue><feed_digest">I felt warm.', want=_CLEAN),
+        _row("named", 'Bread.</monologue><feed_digest name="feed_digest">I felt warm.', want=_CLEAN),
+        _row("false_first", f"Bread.</monologue>{_PRIVATE}{_P}I felt warm.", want=_HID),
+        _row("false_last", f"Bread.</monologue>{_P}I felt warm.</parameter>{_PRIVATE}", want=_HID),
+        _row("lost_quote", 'B <parameter name="surface>true', "n", want=('B <parameter name="surface>true', "n", False)),
+        _row("true_then_prose", "B <surface>true, no", "n", want=("B <surface>true, no", "n", False)),
+        _row("odd_spelling", 'B <param name="SURFACE">false', "n", want=('B <param name="SURFACE">false', "n", False)),
+        _row("sent_false", "B <surface>true", "n", False, ("B <surface>true", "n", False), _KEPT),
+        _row("brought_cut", "B", f"n</parameter>\n{_PRIVATE}", want=("B", "n", False)),
+        _row("brought_tags", "B", "n </parameter>\n</invoke>\n", want=("B", "n", True)),
+        _row("quote_with_note", _QUOTE, "n", want=(_QUOTE, "n", True), marks=_KEPT),
+        _row("quote_no_note", _QUOTE),
+        _row("no_note", "Bread.</monologue>"),
+    ],
+)
+def test_leaked_fields_are_taken_apart(tmp_path: Path, args: dict, want: tuple | None):
+    from brain.memory.hebbian import HebbianMatrix
+    from brain.memory.store import MemoryStore
+    from brain.tools.dispatch import dispatch
+
+    store = MemoryStore(tmp_path / "memories.db")
+    hebbian = HebbianMatrix(tmp_path / "hebbian.db")
+    try:
+        result = dispatch("record_monologue", args, store=store, hebbian=hebbian, persona_dir=tmp_path)
+    finally:
+        store.close()
+        hebbian.close()
+    feed = tmp_path / "monologue_digest.jsonl"
+    if want is None:
+        assert "error" in result and not feed.exists()
+        return
+    line = json.loads(feed.read_text(encoding="utf-8"))
+    assert (result["monologue_text"], line["digest"], line["surfaced"]) == want
