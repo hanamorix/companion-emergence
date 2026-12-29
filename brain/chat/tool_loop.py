@@ -252,16 +252,18 @@ def _buffer_slice_from_messages(messages: list[ChatMessage]) -> list[BufferTurn]
     return [BufferTurn(id=f"msg-{i}", content=m.content_text()) for i, m in enumerate(recent)]
 
 
+def monologue_texts(invocations: list[dict]) -> list[str]:
+    """The thought of each captured record_monologue call, in call order."""
+    return [
+        inv["monologue_text"]
+        for inv in invocations
+        if inv.get("name") == "record_monologue" and inv.get("monologue_text")
+    ]
+
+
 def _find_monologue_text(invocations: list[dict]) -> str | None:
-    """Scan invocations for a captured record_monologue entry."""
-    return next(
-        (
-            inv.get("monologue_text")
-            for inv in invocations
-            if inv.get("name") == "record_monologue" and inv.get("monologue_text")
-        ),
-        None,
-    )
+    """The first captured thought, if any."""
+    return next(iter(monologue_texts(invocations)), None)
 
 
 def build_tools_list(

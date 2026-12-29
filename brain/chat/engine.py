@@ -21,7 +21,7 @@ from __future__ import annotations
 import logging
 import time
 from dataclasses import dataclass, field
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 from brain.body.session_hours import _SESSION_GAP_MINUTES
@@ -40,7 +40,7 @@ from brain.chat.session import (
     create_session,
     persist_turns_following_successor,
 )
-from brain.chat.tool_loop import build_tools_list, run_tool_loop
+from brain.chat.tool_loop import build_tools_list, monologue_texts, run_tool_loop
 from brain.chat.tool_recruit import select_tools
 from brain.chat.voice import load_voice
 from brain.engines.daemon_state import load_daemon_state
@@ -49,6 +49,7 @@ from brain.ingest.buffer import extract_lock_path, read_cursor, read_session
 from brain.initiate import presence_state
 from brain.memory.hebbian import HebbianMatrix
 from brain.memory.store import MemoryStore
+from brain.monologue.ambient import remember_turn
 from brain.soul.store import SoulStore
 from brain.tools.naming import tool_prefix_of
 from brain.utils.file_lock import file_lock
@@ -386,6 +387,7 @@ def _respond_inner(
         if user_name:
             chat_options["user_name"] = user_name
 
+    thinking_since = datetime.now(UTC)
     response, invocations = run_tool_loop(
         messages,
         provider=provider,
@@ -419,6 +421,7 @@ def _respond_inner(
         persona_dir, session.session_id, [*unwritten, *_reply_records(session.session_id, content, image_rel_paths)]
     )
     persistence_ok = persistence_error is None
+    remember_turn(store, monologue_texts(invocations), thinking_since)
     if unwritten and persistence_ok:
         _note_user_seen(persona_dir, session.session_id, turn_ts)
     session.append_turn(outgoing_user_text, content)
