@@ -33,4 +33,4 @@ def test_feed_emits_nudge_entry(tmp_path):
     entries = build_pronoun_nudge_entries(tmp_path)
     assert len(entries) == 1
     assert entries[0].type == "pronoun_nudge"
-    assert "Connection panel. Until then I'll say \"they\"." in entries[0].body
+    assert "your pronouns now: set them in the Connection panel. Until then I'll say \"they\"." in entries[0].body
