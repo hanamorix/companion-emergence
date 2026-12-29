@@ -115,6 +115,7 @@ describe("AttunementPanel", () => {
     await waitFor(() =>
       expect(screen.getByText(/uses careful word choices/i)).toBeInTheDocument(),
     );
+    expect(screen.getByText(/You sound/)).toBeInTheDocument();
   });
 
   it("renders cadence_label in the current read paragraph", async () => {
@@ -126,6 +127,7 @@ describe("AttunementPanel", () => {
     await waitFor(() =>
       expect(screen.getByText(/staccato/i)).toBeInTheDocument(),
     );
+    expect(screen.getByText(/Your cadence is/)).toBeInTheDocument();
   });
 
   it("renders predicted_arc_shape when present", async () => {

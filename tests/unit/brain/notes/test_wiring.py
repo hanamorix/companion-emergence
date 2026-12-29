@@ -9,8 +9,11 @@ folder under <Documents>, OUTSIDE the deny-listed persona substrate.
 import json
 from datetime import UTC, datetime
 
+import pytest
+
 from brain.memory.store import MemoryStore
 from brain.notes.runner import make_note_and_wire
+from brain.pronouns import PRESETS, to_dict
 
 
 class _Cfg:
@@ -24,6 +27,18 @@ class _Cfg:
 class _Provider:
     def complete(self, prompt):
         return json.dumps({"subject": "the sea", "body": "I dreamt of the sea."})
+
+
+@pytest.mark.parametrize(("key", "expected"), [("she/her", "She hasn't seen it yet."), ("he/him", "He hasn't seen it yet.")])
+def test_note_memory_uses_the_pronouns_that_are_set(tmp_path, monkeypatch, key, expected):
+    monkeypatch.setattr(_Cfg, "user_pronouns", to_dict(PRESETS[key]), raising=False)
+    persona_dir, _folder = _run(tmp_path, monkeypatch)
+    store = MemoryStore(persona_dir / "memories.db")
+    try:
+        (mem,) = store.list_by_type("initiate_outbound", active_only=False, limit=10)
+    finally:
+        store.close()
+    assert mem.content.endswith(expected)
 
 
 def _run(tmp_path, monkeypatch):
