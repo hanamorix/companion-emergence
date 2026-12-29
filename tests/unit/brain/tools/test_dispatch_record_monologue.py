@@ -503,6 +503,7 @@ def test_dispatch_record_monologue_marks_duplicate_without_monologue_text(tmp_pa
 
 _P = '<parameter name="feed_digest">'
 _PRIVATE = '<parameter name="surface">false</parameter>'
+_SHOWN = '<parameter name="surface">true</parameter>'
 _QUOTE = 'He saw </monologue><feed_digest> in the log, and a <b> too'
 _KEPT = pytest.mark.no_base_failure(reason="already so before #1067: the split must not change it")
 
@@ -520,7 +521,7 @@ _HID = ("Bread.", "I felt warm.", False)
 @pytest.mark.parametrize(
     ("args", "want"),
     [
-        _row("parameter", f"Bread.</monologue>\n{_P}I felt warm.</parameter>\n</invoke>\n", want=_CLEAN),
+        _row("parameter", f"Bread.</monologue>\n{_P}I felt warm.</parameter>\n{_SHOWN}\n</invoke>\n", want=_CLEAN),
         _row("bare", "Bread.</parameter>\n<feed_digest>I felt warm.</feed_digest>", want=_CLEAN),
         _row("stray_quote", 'Bread.</monologue><feed_digest">I felt warm.', want=_CLEAN),
         _row("named", 'Bread.</monologue><feed_digest name="feed_digest">I felt warm.', want=_CLEAN),
@@ -528,7 +529,8 @@ _HID = ("Bread.", "I felt warm.", False)
         _row("false_last", f"Bread.</monologue>{_P}I felt warm.</parameter>{_PRIVATE}", want=_HID),
         _row("lost_quote", 'B <parameter name="surface>true', "n", want=('B <parameter name="surface>true', "n", False)),
         _row("true_then_prose", "B <surface>true, no", "n", want=("B <surface>true, no", "n", False)),
-        _row("odd_spelling", 'B <param name="SURFACE">false', "n", want=('B <param name="SURFACE">false', "n", False)),
+        _row("odd_spelling", 'B <field name="SURFACE">false', "n", want=('B <field name="SURFACE">false', "n", False)),
+        _row("false_as_text", f"Bread.</monologue>{_P}I felt warm.", surface="false", want=_HID),
         _row("sent_false", "B <surface>true", "n", False, ("B <surface>true", "n", False), _KEPT),
         _row("brought_cut", "B", f"n</parameter>\n{_PRIVATE}", want=("B", "n", False)),
         _row("brought_tags", "B", "n </parameter>\n</invoke>\n", want=("B", "n", True)),

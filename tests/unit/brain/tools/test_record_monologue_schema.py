@@ -16,8 +16,6 @@ def test_record_monologue_schema_built():
     assert s["name"] == "record_monologue"
     params = s["parameters"]
     assert params["type"] == "object"
-    # `feed_digest` is not required and has no minimum, so a call whose summary arrived inside the thought is not
-    # refused by the MCP library before our handler takes the two apart (#1067)
     assert params["required"] == ["monologue"]
     assert "minLength" not in params["properties"]["feed_digest"]
     assert params["properties"]["monologue"]["type"] == "string"
