@@ -7,6 +7,7 @@ import pytest
 from brain.felt_time.state import FeltTimeState
 from brain.felt_time.state import persist as persist_felt_time
 from brain.forgetting import FORGETTING_STATE_FILENAME, run_pass
+from brain.memory.pending import PendingQueue
 from brain.memory.store import Memory, MemoryStore
 
 
@@ -677,3 +678,12 @@ def test_430_c4a_unreadable_merge_archive_fails_closed(tmp_path, caplog):
     assert summary["exemptions_unavailable"] == 1
     assert summary["faded"] == summary["lost"] == 0
     assert _state_of(tmp_path, memory_id) == "active"
+
+
+def test_a_shown_memory_is_not_faded_while_its_item_waits(tmp_path):
+    claimed, queued = _old_low_salience_memory(tmp_path), _old_low_salience_memory(tmp_path)
+    queue = PendingQueue(tmp_path)
+    queue.enqueue_reappraisal(claimed, source="recall")
+    queue.claim()
+    queue.enqueue_reappraisal(queued, source="recall")
+    assert run_pass(tmp_path, event_bus=MagicMock())["exempt"] == 2

@@ -857,7 +857,7 @@ class HeartbeatEngine:
 
             all_convos = list_conversation_memories(self.store, active_only=True, limit=50)
             # The window ends at this tick's start (`now`, saved as the next tick's last_tick_at). A row written or touched
-            # during the tick (the gate's write-back at a showing moves created_at to the moment it runs) falls in the next
+            # during the tick (the gate's re-appraisal write-back moves created_at to the moment it runs) falls in the next
             # tick's window, once; without the end it counted in this tick and the next.
             recent = [m for m in all_convos if state.last_tick_at <= m.created_at < now]
             seen = {m.id for m in recent}

@@ -13,6 +13,7 @@ from unittest.mock import patch
 import pytest
 
 from brain.chat.prompt import _build_recall_block
+from brain.emotion.engine_utils import day_of
 from brain.engines.consolidation import Reappraisal, run_consolidation
 from brain.memory.pending import PendingQueue
 from brain.memory.store import Memory, MemoryStore
@@ -36,7 +37,7 @@ def test_c3_1_reappraise_updates_existing_row_no_new_row(tmp_path):
     store.create(mem)
     before_count = store.count(active_only=False)
 
-    PendingQueue(tmp_path).enqueue_reread({"memory_id": mem.id})  # no stamp: due at once
+    PendingQueue(tmp_path).enqueue_reappraisal(mem.id, source="recall")
 
     known_value = 7.25
 
@@ -64,7 +65,7 @@ def test_c3_1_default_noop_reappraiser_leaves_importance_unchanged(tmp_path):
     store = MemoryStore(tmp_path / "memories.db")
     mem = _mem("a stable fact", importance=4.5)
     store.create(mem)
-    PendingQueue(tmp_path).enqueue_reread({"memory_id": mem.id})
+    PendingQueue(tmp_path).enqueue_reappraisal(mem.id, source="recall")
 
     result = run_consolidation(store, persona_dir=tmp_path)
     assert result.reappraised == 1
@@ -85,7 +86,7 @@ def test_c3_2_row_deleted_mid_window_no_resurrection_no_crash(tmp_path):
     mem = _mem("a memory that will be deleted mid-appraisal", importance=2.0)
     store.create(mem)
     before_count = store.count(active_only=False)
-    PendingQueue(tmp_path).enqueue_reread({"memory_id": mem.id})
+    PendingQueue(tmp_path).enqueue_reappraisal(mem.id, source="recall")
 
     def _deleting_reappraiser(m: Memory) -> Reappraisal:
         # Fires strictly between the handler's store.get (already returned
@@ -183,3 +184,14 @@ def test_c3_3_batch_enqueue_empty_list_is_a_noop(tmp_path):
     written = queue.enqueue_reappraisals([], source="recall")
     assert written == 0
     assert queue.drain() == []
+
+
+def test_a_shown_memory_waits_for_a_later_day_and_an_idle_chat(tmp_path, monkeypatch):
+    monkeypatch.setattr("brain.engines.consolidation.day_of", day_of)  # the real day
+    store = MemoryStore(tmp_path / "memories.db")
+    today, earlier = _mem("Bob keeps bees"), _mem("Bob sold a boat")
+    PendingQueue(tmp_path).enqueue_reappraisal(store.create(today), source="recall")
+    PendingQueue(tmp_path).enqueue_reappraisal(store.create(earlier), source="recall", stamp="2020-01-01")
+    for idle, done in [(False, 0), (True, 1), (True, 0)]:
+        monkeypatch.setattr("brain.bridge.cli_throttle.is_chat_idle", lambda idle=idle: idle)
+        assert run_consolidation(store, persona_dir=tmp_path).reappraised == done

@@ -306,14 +306,13 @@ def test_classifier_reads_whole_candidate_directly(persona):
 
 
 def _reappraise_run(store, tmp, mem, provider=None, reappraiser=None):
-    PendingQueue(tmp).enqueue_reread({"memory_id": mem.id})  # no stamp: due at once
+    PendingQueue(tmp).enqueue_reappraisal(mem.id, source="recall")
     return run_consolidation(
         store,
         persona_dir=tmp,
         provider=provider,
         reappraiser=reappraiser,
         classifier=lambda c, x: Decision("new"),
-        emotion_tagger=lambda _m: {},  # its own model call, not under test here
     )
 
 
@@ -416,6 +415,16 @@ def test_reappraiser_importance_is_still_clamped(persona):
     store.create(mem)
     _reappraise_run(store, tmp, mem, provider=FakeProvider('{"importance": 42, "names": []}'))
     assert store.get(mem.id, bump=False).importance == pytest.approx(10.0)
+
+
+def test_reappraiser_provider_failure_is_a_noop(persona):
+    tmp, store, _h, _q = persona
+    mem = _mem("Bob and Zed", "conversation", importance=3.5)
+    store.create(mem)
+    res = _reappraise_run(store, tmp, mem, provider=FakeProvider(RuntimeError("down")))
+    assert res.reappraised == 0
+    assert store.get(mem.id, bump=False).importance == pytest.approx(3.5)
+    assert _rows(tmp) == []
 
 
 def test_reappraiser_names_go_through_admission_and_carry_source(persona):

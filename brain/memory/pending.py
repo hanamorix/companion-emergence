@@ -190,12 +190,21 @@ class PendingQueue:
                 break
         return out
 
-    def _unsettled_processing(self) -> list[dict]:
-        """The entries of the processing file that the settled file does not list. A lock-free read that never raises."""
+    def waiting_showings(self) -> set[str]:
+        """The ids of shown memories whose item is not settled yet, queued or claimed. A read fault raises.
+
+        The queue's lock keeps a claim from moving items between the two files during the read.
+        """
+        with file_lock(self.path):
+            rows = [*self._unsettled_processing(recover=Recovery.RAISE), *read_jsonl(self.path, recover=Recovery.RAISE)]
+        return {e.get("memory_id") for e in rows if e.get("_route") == "reappraise_importance"}
+
+    def _unsettled_processing(self, *, recover: Recovery = Recovery.DEFAULT) -> list[dict]:
+        """The entries of the processing file that the settled file does not list. A lock-free read that never raises by default."""
         if not self.processing_path.exists():
             return []
-        settled = {r.get("id") for r in read_jsonl(self.settled_path)} if self.settled_path.exists() else set()
-        return [e for e in read_jsonl(self.processing_path) if e.get("_claim_id") not in settled]
+        settled = {r.get("id") for r in read_jsonl(self.settled_path, recover=recover)} if self.settled_path.exists() else set()
+        return [e for e in read_jsonl(self.processing_path, recover=recover) if e.get("_claim_id") not in settled]
 
     def _read_keeping_damaged(self, path: Path) -> tuple[list[dict], bool]:
         """Read a queue-shaped JSONL file; an I/O fault raises. A damaged line is KEPT ASIDE, not skipped.
@@ -237,7 +246,7 @@ class PendingQueue:
             )
         return entries, bool(damaged)
 
-    def enqueue_reappraisal(self, memory_id: str, *, source: str) -> None:
+    def enqueue_reappraisal(self, memory_id: str, *, source: str, stamp: str | None = None) -> None:
         """Enqueue an existing-memory importance re-appraise request (P3
         retention rework, Change 3).
 
@@ -247,18 +256,18 @@ class PendingQueue:
         gate (`engines.consolidation._run_locked`) branches on `_route` to
         separate re-appraise items from normal candidates BEFORE Pass 1/2.
         Off the hot path: this is a cheap file append under lock, same as
-        `enqueue` — no appraisal and no provider call happen here. The gate's
-        own tick fades the row and queues its re-read (`enqueue_reread`), which
-        re-rates it in place (never a new row) once the day has ended.
+        `enqueue` — no appraisal and no provider call happen here. The gate
+        re-appraises once the day of ``stamp`` (default: now) has ended and
+        UPDATES the existing row in place (never a new row).
 
         Single-id convenience wrapper around `enqueue_reappraisals` — see
         that method if enqueuing more than one id (e.g. every memory
         opened in full by one recall turn); calling this in a loop reacquires the lock
         and reopens the file once per id.
         """
-        self.enqueue_reappraisals([memory_id], source=source)
+        self.enqueue_reappraisals([memory_id], source=source, stamp=stamp)
 
-    def enqueue_reappraisals(self, memory_ids: list[str], *, source: str) -> int:
+    def enqueue_reappraisals(self, memory_ids: list[str], *, source: str, stamp: str | None = None) -> int:
         """Enqueue MULTIPLE existing-memory re-appraise requests under a
         SINGLE `file_lock` + single open + single write (P3 retention
         rework, Change 3 hot-path fix).
@@ -283,7 +292,7 @@ class PendingQueue:
         """
         if not memory_ids:
             return 0
-        now = datetime.now(UTC).isoformat()
+        now = stamp or datetime.now(UTC).isoformat()
         items = [
             {
                 "_route": "reappraise_importance",
@@ -295,19 +304,6 @@ class PendingQueue:
         ]
         append_jsonl(self.path, items)  # one write for the whole batch
         return len(items)
-
-    def enqueue_reread(self, entry: dict) -> None:
-        """Queue the once-a-day re-read of a shown memory, with the showing's stamp. ``entry`` is the showing item, or a
-        re-read that failed and goes behind the others."""
-        append_jsonl(
-            self.path,
-            {
-                "_route": "reread_importance",
-                "memory_id": entry.get("memory_id"),
-                "_source": entry.get("_source"),
-                "_enqueued_at": entry.get("_enqueued_at"),
-            },
-        )
 
     def drain(self) -> list[dict]:
         """Atomically take the whole queue: read all entries, then truncate.
@@ -338,7 +334,7 @@ class PendingQueue:
            the processing file that the settled file does not list) and the queue; stamp every entry with a fresh
            ``_claim_id`` (so ids left over in an old settled file can never match a new batch);
         2. write the processing file (atomically) FIRST, then reset the settled file, THEN empty the queue. A crash after
-           the first write leaves the entries in both files (the next claim sees them twice; the gate drops an exact candidate repeat, and reads a doubled re-read twice),
+           the first write leaves the entries in both files (the next claim sees them twice; the gate drops an exact repeat),
            never in neither.
 
         Leftovers come first, then the queue. A processing file left over with the queue file absent is recovered too (unlike

@@ -74,8 +74,8 @@ def test_a_run_judges_every_item_of_both_kinds_alone_in_one_process_per_kind(per
     first, second = _stored(store, "stored memory one"), _stored(store, "stored memory two")
     for text in (A, B, C):
         queue.enqueue(_mem(text), source="dream")
-    queue.enqueue_reread({"memory_id": first.id})  # no stamp: due at once
-    queue.enqueue_reread({"memory_id": second.id})
+    queue.enqueue_reappraisal(first.id, source="recall")
+    queue.enqueue_reappraisal(second.id, source="recall")
 
     result = _run(tmp, store, heb)
 
@@ -88,7 +88,7 @@ def test_a_run_judges_every_item_of_both_kinds_alone_in_one_process_per_kind(per
     # No earlier item in context: every answer was given by a process that held exactly one message.
     assert all(len(a["held"]) == 1 for a in answers)
     # ... and it was that item's own message.
-    # (The new candidates run first, then the re-reads, in queue order.)
+    # (The new candidates run first, then the re-checks, in queue order.)
     own = [A, B, C, "stored memory one", "stored memory two"]
     assert [text in answer["held"][0] for text, answer in zip(own, answers, strict=True)] == [True] * 5
     # The step is over: both processes are gone.

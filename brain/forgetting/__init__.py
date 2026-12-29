@@ -20,6 +20,7 @@ from brain.forgetting import graveyard, policy, salience, tombstone
 from brain.forgetting.policy import Transition
 from brain.health.json_io import read_json, write_json
 from brain.memory.hebbian import HebbianMatrix
+from brain.memory.pending import PendingQueue
 from brain.memory.store import MemoryStore, _row_to_memory
 
 log = logging.getLogger(__name__)
@@ -149,7 +150,10 @@ def run_pass(
     summary: dict[str, int] = {"faded": 0, "unfaded": 0, "lost": 0, "exempt": 0, "total": 0}
     try:
         crystallised_ids, under_review_ids = _load_soul_linked_ids(persona_dir)
-    except SoulExemptionsUnavailableError as exc:
+        # A shown memory is exempt until its step has reset its date (#1065). Accepted (P4): a showing made while this pass runs
+        # is not seen by it, and a shown memory that is already fading stays so for the 30 days after the reset.
+        crystallised_ids |= PendingQueue(persona_dir).waiting_showings()
+    except (SoulExemptionsUnavailableError, OSError) as exc:
         # Fail closed (#392): without the exemption sets the pass cannot tell which memories the soul
         # depends on, and losing one is irreversible. Change nothing; the next pass tries again.
         log.warning("forgetting: %s; skipping this pass so no memory is changed on a guess", exc)

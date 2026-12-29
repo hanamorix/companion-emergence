@@ -88,9 +88,9 @@ def _pending(persona_dir: Path) -> list[str]:
 
 def _reappraise(store, tmp, mem, reply, *, on_call=None):
     provider = FakeProvider(reply, on_call=on_call)
-    PendingQueue(tmp).enqueue_reread({"memory_id": mem.id})  # no stamp: due at once
+    PendingQueue(tmp).enqueue_reappraisal(mem.id, source="recall")
     run_consolidation(
-        store, persona_dir=tmp, provider=provider, classifier=lambda c, x: Decision("new"), emotion_tagger=lambda _m: {}
+        store, persona_dir=tmp, provider=provider, classifier=lambda c, x: Decision("new")
     )
     return provider
 
@@ -312,11 +312,10 @@ def test_n16_no_update_no_removal_and_malformed_not_names_cost_nothing(persona):
 def test_n16_a_bare_number_reappraiser_is_skipped(persona, caplog):
     tmp, store, _h = persona
     mem = _setup_tuesday(tmp, store)
-    PendingQueue(tmp).enqueue_reread({"memory_id": mem.id})
+    PendingQueue(tmp).enqueue_reappraisal(mem.id, source="recall")
     res = run_consolidation(store, persona_dir=tmp, reappraiser=lambda m: 9.0,
                             classifier=lambda c, x: Decision("new"))
     assert res.reappraised == 0 and store.get(mem.id, bump=False).importance == 3.0
-    assert res.quarantined == 1  # an item failure of a re-read is set aside
 
 
 def test_n17_a_tool_add_inside_the_window_is_never_removed(persona):
