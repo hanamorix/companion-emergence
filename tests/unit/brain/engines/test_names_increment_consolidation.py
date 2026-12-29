@@ -316,6 +316,7 @@ def test_n16_a_bare_number_reappraiser_is_skipped(persona, caplog):
     res = run_consolidation(store, persona_dir=tmp, reappraiser=lambda m: 9.0,
                             classifier=lambda c, x: Decision("new"))
     assert res.reappraised == 0 and store.get(mem.id, bump=False).importance == 3.0
+    assert res.quarantined == 1  # an item failure of a re-read is set aside
 
 
 def test_n17_a_tool_add_inside_the_window_is_never_removed(persona):

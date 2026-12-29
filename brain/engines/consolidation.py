@@ -1081,7 +1081,7 @@ def _write_back_faded_emotions(store: MemoryStore, persona_dir: Path, memory: Me
             return
         fresh = store.get(memory.id, bump=False)  # a maintenance read, not an access
         if fresh is None:
-            return  # hard-deleted since the importance update: nothing to write
+            return  # hard-deleted since the caller's read: nothing to write
         row = replace(fresh, importance=memory.importance)
         # The engine's one read: faded, held to 0-10, canonical names. `refresh_faded_emotions` replaces the row's whole map, so a
         # stored name the read leaves out (a value that is not a finite number, or a fade that failed, with a warning from the

@@ -334,11 +334,11 @@ class PendingQueue:
         ``drain`` empties the queue BEFORE any item is processed, so a kill, or an exception, during the slow per-item work
         loses every item not yet dealt with. ``claim`` keeps the batch in a processing file until each item is settled:
 
-        1. under ``file_lock`` (the one ``enqueue`` takes): read the leftovers of an earlier, interrupted claim (the entries of
+        1. under ``file_lock`` (the one ``enqueue`` takes): read the leftovers of earlier claims, interrupted or waiting (the entries of
            the processing file that the settled file does not list) and the queue; stamp every entry with a fresh
            ``_claim_id`` (so ids left over in an old settled file can never match a new batch);
         2. write the processing file (atomically) FIRST, then reset the settled file, THEN empty the queue. A crash after
-           the first write leaves the entries in both files (the next claim sees them twice; the gate drops an exact repeat),
+           the first write leaves the entries in both files (the next claim sees them twice; the gate drops an exact candidate repeat, and reads a doubled re-read twice),
            never in neither.
 
         Leftovers come first, then the queue. A processing file left over with the queue file absent is recovered too (unlike
