@@ -404,6 +404,7 @@ _REMOVED_LINES = [  # (file, backups, live, settings in the file afterwards, the
     (_PERSONA, (_LINK,), b'{"provider": "ollama", "searcher": "noop", "user_pronouns": {}, "user_pronouns": {}}',
      {"kindled_link_enabled": False}, _LOST + _OFF),
     (_PERSONA, (_OPENED,), _LINK, {"last_opened_at": None}, None),
+    (_PERSONA, ({**_LINK, "last_main_number": 7},), _LINK, {"last_main_number": 0}, None),
     # a backup that is merged from keeps its own values: the link comes from the second one, not from the standard
     (_PERSONA, ({**_BASE, "user_name": 5}, _LINK), b"\0" * 40, {"kindled_link_enabled": True}, ...),
     (_HEART, ({"reflex_enabled": False, "gc_threshold": 0.5},), {"gc_threshold": 0.5}, {"reflex_enabled": True},
@@ -412,7 +413,7 @@ _REMOVED_LINES = [  # (file, backups, live, settings in the file afterwards, the
 
 
 @pytest.mark.parametrize(("name", "backups", "live", "after", "said"), _REMOVED_LINES,
-                         ids=["link", "provider", "and-wrong-value", "and-lost", "last-opened", "from-backups", "heartbeat"])
+                         ids=["link", "provider", "and-wrong-value", "and-lost", "last-opened", "main-number", "from-backups", "heartbeat"])
 def test_a_removed_settings_line_takes_its_standard_value(tmp_path: Path, name, backups, live, after, said):
     path = tmp_path / name
     for n, content in enumerate((live, *backups)):

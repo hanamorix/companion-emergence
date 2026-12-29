@@ -18,7 +18,12 @@ import time
 from collections.abc import Callable
 from pathlib import Path
 
-from brain import __version__, dev_constants, prompt_strings
+from brain import (
+    __version__,
+    dev_constants,
+    folder_updates,  # noqa: F401 - imported early, see APP_NUMBER there
+    prompt_strings,
+)
 from brain.bridge import state_file, stop_watch
 from brain.bridge.provider import get_provider
 from brain.emotion import engine as emotion_engine
@@ -1229,6 +1234,8 @@ def _dream_handler(args: argparse.Namespace) -> int:
     # prettier but stores don't implement __enter__/__exit__ yet.
     from brain.engines.dream import NoSeedAvailable
 
+    if (refused := _update_folder_or_refuse(persona_dir, args.dry_run)) is not None:
+        return refused
     reads = DryRunReads.of(args.dry_run, getattr(args, "dry_reads", None), persona_dir)  # a dry run reads without repairing (#838 S99)
     provider_name, _ = _resolve_routing(persona_dir, args, reads)
     store = MemoryStore(db_path=persona_dir / "memories.db", dry_reads=reads)
@@ -1299,6 +1306,15 @@ def _drain_emotion_engine(persona_dir: Path) -> None:
     emotion_engine.engine_for(persona_dir).note_active(datetime.now(UTC))
 
 
+def _update_folder_or_refuse(persona_dir: Path, dry_run: bool) -> int | None:
+    """None to go on, or an exit code. Call before the folder is first read or written; a dry run runs no update."""
+    if dry_run:
+        return None
+    from brain.bridge import daemon
+
+    return daemon.run_update_step(persona_dir)
+
+
 def _engine_ready_or_refuse(persona_dir: Path, dry_run: bool) -> int | None:
     """Make the emotion engine ready before a command's work (Engine 6, spec 3.1 S6, S107): None to go on, or an exit code to return.
 
@@ -1348,6 +1364,8 @@ def _heartbeat_handler(args: argparse.Namespace) -> int:
             f"Otherwise create {persona_dir} manually to start a fresh persona."
         )
     default_arcs_path = Path(__file__).parent / "engines" / "default_reflex_arcs.json"
+    if (refused := _update_folder_or_refuse(persona_dir, args.dry_run)) is not None:
+        return refused
     reads = DryRunReads.of(args.dry_run, getattr(args, "dry_reads", None), persona_dir)
     provider_name, searcher_name = _resolve_routing(persona_dir, args, reads)
     searcher = get_searcher(searcher_name)
@@ -1477,6 +1495,8 @@ def _reflex_handler(args: argparse.Namespace) -> int:
         )
 
     default_arcs_path = Path(__file__).parent / "engines" / "default_reflex_arcs.json"
+    if (refused := _update_folder_or_refuse(persona_dir, args.dry_run)) is not None:
+        return refused
     reads = DryRunReads.of(args.dry_run, getattr(args, "dry_reads", None), persona_dir)
     provider_name, _ = _resolve_routing(persona_dir, args, reads)
 
@@ -1539,6 +1559,8 @@ def _research_handler(args: argparse.Namespace) -> int:
             f"Otherwise create {persona_dir} manually to start a fresh persona."
         )
 
+    if (refused := _update_folder_or_refuse(persona_dir, args.dry_run)) is not None:
+        return refused
     reads = DryRunReads.of(args.dry_run, getattr(args, "dry_reads", None), persona_dir)
     provider_name, searcher_name = _resolve_routing(persona_dir, args, reads)
     store = MemoryStore(db_path=persona_dir / "memories.db", dry_reads=reads)
@@ -2194,6 +2216,8 @@ def _soul_review_handler(args: argparse.Namespace) -> int:
             f"No persona directory at {persona_dir}. Persona {args.persona!r} does not exist."
         )
 
+    if (refused := _update_folder_or_refuse(persona_dir, args.dry_run)) is not None:
+        return refused
     reads = DryRunReads.of(args.dry_run, getattr(args, "dry_reads", None), persona_dir)
     provider_name, _ = _resolve_routing(persona_dir, args, reads)
     store = MemoryStore(db_path=persona_dir / "memories.db", dry_reads=reads)
@@ -2533,6 +2557,8 @@ def _chat_direct_mode(args: argparse.Namespace) -> int:
             f"Otherwise create {persona_dir} manually to start a fresh persona."
         )
 
+    if (refused := _update_folder_or_refuse(persona_dir, False)) is not None:
+        return refused
     provider_name, _ = _resolve_routing(persona_dir, args)
 
     one_shot = bool(getattr(args, "message", None))
@@ -3113,29 +3139,30 @@ def _model_show_handler(args: argparse.Namespace) -> int:
 
     if (get_home() / LEGACY_FILE_NAME).exists():
         print(
-            f"note: an old {LEGACY_FILE_NAME} is still in the data folder; it is folded into tunables.toml the next time a "
-            "bridge starts or `nell model set`, `set-tier`, `clear-tier` or `init` runs"
+            f"note: an old {LEGACY_FILE_NAME} is still in the data folder. Its settings are moved into tunables.toml the "
+            "next time a kindled's brain starts. Some `nell` commands do it earlier."
         )
     if pending_legacy():
         print(
-            "note: a persona still holds a model from before this setting was shared; it is moved into the "
-            "shared setting (where the setting still equals the shipped default) the next time `nell model set`, "
-            "`set-tier`, `clear-tier` or `init` runs, or that persona's bridge starts"
+            "note: a kindled still holds a model from before this setting was shared. It is moved into the shared "
+            "setting the next time that kindled's brain starts, if the setting is still at its standard value. Some "
+            "`nell` commands do it earlier."
         )
     return 0
 
 
-def _run_model_migration() -> None:
-    """Bring older settings forward before a write command changes anything (each step is a no-op once done): the old
-    JSON settings file, if there is one, is folded into tunables.toml (all-or-nothing from here: this command registers only the keys it
-    imported, so the bridge finishes a fold this command cannot), then a persona's saved model moves into the
-    install-wide setting."""
+def _run_model_migration() -> bool:
+    """Bring older settings forward before anything is changed (each step is a no-op once done). The old JSON settings fold
+    is all-or-nothing from here (this command registers only the keys it imported, so the bridge finishes a fold it
+    cannot). True while the model move's decision is still owed."""
     from brain.model_migration import migrate_persona_models
     from brain.paths import get_home
+    from brain.tunables import sync_file
     from brain.tunables_migration import migrate_legacy_json
 
     migrate_legacy_json(get_home(), complete_registry=False)
-    migrate_persona_models(get_home(), None)
+    sync_file()  # a model setting nobody changed is at today's default when the decision compares it
+    return migrate_persona_models(get_home(), None)
 
 
 def _model_write(updates: dict[str, str | None]) -> dict[str, str] | None:

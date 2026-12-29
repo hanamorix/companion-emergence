@@ -21,7 +21,8 @@ REPO = Path(__file__).resolve().parents[3]
 SHA = "1a2b3c4d5e6f" + "0" * 28
 # Everything an identity may ever say. A path, a user name or a host name does not fit.
 LABEL = re.compile(
-    r"[0-9][0-9a-z.]*[+.](unknown|g[0-9a-f]{12}(\.modified)?)( \(built [0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:]{8}Z\))?"
+    r"[0-9][0-9a-z.]*[+.](unknown|g[0-9a-f]{12}(\.modified)?)( \(main ([0-9]+|unknown)(, side branch)?\))?"
+    r"( \(built [0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:]{8}Z\))?"
 )
 
 
@@ -38,8 +39,9 @@ def checkout(tmp_path: Path) -> Path:
     (root / "brain").mkdir(parents=True)
     (root / "brain" / "__init__.py").write_text("", encoding="utf-8")
     shutil.copy(REPO / "brain" / "build_identity.py", root / "brain")
+    (root / "brain" / build_identity.MAIN_NUMBER_FILE).write_text("12", encoding="utf-8")
     (root / "notes.md").write_text("one\n", encoding="utf-8")
-    _git(root, "init", "-q")
+    _git(root, "init", "-q", "-b", "main")
     _git(root, "add", ".")
     _git(root, "commit", "-q", "-m", "one")
     return root
@@ -48,12 +50,19 @@ def checkout(tmp_path: Path) -> Path:
 # --- a checkout -------------------------------------------------------------
 
 
-def test_a_clean_checkout_reports_its_commit(checkout: Path):
+@pytest.mark.parametrize(
+    ("switch", "mark"),
+    [(["-B", "main"], ""), (["--detach"], ""), (["-b", "bob-own-branch"], ", side branch")],
+    ids=["main", "detached", "side"],
+)
+def test_a_clean_checkout_reports_its_commit(checkout: Path, switch: list[str], mark: str):
+    _git(checkout, "checkout", "-q", *switch)
     # A changed file that no build packages does not make the brain "modified".
     (checkout / "notes.md").write_text("two\n", encoding="utf-8")
     got = build_identity.load(checkout / "brain")
     assert (got.commit, got.modified, got.built_at) == (_git(checkout, "rev-parse", "HEAD"), False, None)
-    assert LABEL.fullmatch(str(got)), got
+    assert str(got) == f"{got.version}+g{got.commit[:12]} (main 12{mark})"
+    assert "bob-own-branch" not in str(build_identity.read_checkout(checkout, 30.0))  # the stamp is made from this
 
 
 @pytest.mark.parametrize("name", ["__init__.py", "added.py"])
@@ -63,7 +72,7 @@ def test_a_changed_or_new_brain_file_makes_it_modified(checkout: Path, name: str
     (checkout / "brain" / name).write_text("x = 1\n", encoding="utf-8")
     got = build_identity.load(checkout / "brain")
     assert got.modified is True
-    assert str(got).endswith(f"+g{got.commit[:12]}.modified")
+    assert str(got).endswith(f"+g{got.commit[:12]}.modified (main 12)")
 
 
 def test_a_git_hook_environment_does_not_redirect_it(checkout: Path, tmp_path: Path, monkeypatch):
@@ -89,7 +98,7 @@ def test_a_checkout_asks_git_once_per_process_with_a_time_limit(checkout: Path, 
     monkeypatch.setattr(build_identity.subprocess, "run", fake_run)
     build_identity.current.cache_clear()
     try:
-        assert str(build_identity.current()).endswith("+unknown")
+        assert str(build_identity.current()).endswith("+unknown (main 12)")
         build_identity.current()
     finally:
         build_identity.current.cache_clear()
@@ -113,10 +122,11 @@ def test_an_installed_build_reads_its_stamp_and_never_starts_git(tmp_path: Path,
     package = tmp_path / "site-packages" / "brain"
     package.mkdir(parents=True)
     (package / build_identity.STAMP_FILE).write_text(
-        json.dumps({"commit": SHA, "modified": True, "built_at": "2026-12-24T01:02:03Z"}), encoding="utf-8")
+        json.dumps({"commit": SHA, "modified": True, "built_at": "2026-12-24T01:02:03Z", "side": True}), encoding="utf-8")
+    (package / build_identity.MAIN_NUMBER_FILE).write_text("12", encoding="utf-8")
     got = build_identity.load(package)
     assert (got.commit, got.modified, got.built_at) == (SHA, True, "2026-12-24T01:02:03Z")
-    assert str(got) == f"{got.version}+g1a2b3c4d5e6f.modified (built 2026-12-24T01:02:03Z)"
+    assert str(got) == f"{got.version}+g1a2b3c4d5e6f.modified (main 12, side branch) (built 2026-12-24T01:02:03Z)"
     assert Version(str(got).split(" ")[0]).local == "g1a2b3c4d5e6f.modified"
 
 
@@ -141,7 +151,7 @@ def test_a_missing_or_garbage_stamp_says_unknown(tmp_path: Path, monkeypatch, st
         (package / build_identity.STAMP_FILE).write_text(stamp, encoding="utf-8")
     got = build_identity.load(package)
     assert (got.commit, got.modified, got.built_at) == (None, None, None)
-    assert str(got) == f"{got.version}+unknown"
+    assert str(got) == f"{got.version}+unknown (main unknown)"
     # the package's own file is never repaired
     assert [p.read_text(encoding="utf-8") for p in package.iterdir()] == ([] if stamp is None else [stamp])
 
@@ -207,7 +217,7 @@ def test_a_build_outside_a_checkout_is_stamped_unknown_with_its_date(checkout: P
     shutil.copy(REPO / "brain" / "build_identity.py", root / "brain")
     got = build_identity.load(_build(_hook_class(monkeypatch), root, tmp_path / "site"))
     assert got.commit is None and got.built_at is not None
-    assert str(got) == f"{got.version}+unknown (built {got.built_at})"
+    assert str(got) == f"{got.version}+unknown (main unknown) (built {got.built_at})"
 
 
 def test_an_editable_install_gets_no_stamp(checkout: Path, monkeypatch):
@@ -222,7 +232,7 @@ def test_an_editable_install_gets_no_stamp(checkout: Path, monkeypatch):
 
 
 def _pretend(monkeypatch, commit: str) -> build_identity.BuildIdentity:
-    identity = build_identity.BuildIdentity("0.0.42", commit, False, "2026-12-24T01:02:03Z")
+    identity = build_identity.BuildIdentity("0.0.42", commit, False, "2026-12-24T01:02:03Z", 12, True)
     monkeypatch.setattr(build_identity, "current", lambda: identity)
     return identity
 
@@ -234,7 +244,7 @@ def test_each_start_is_appended_and_read_back(tmp_path: Path, monkeypatch):
     build_identity.record_start(tmp_path, "2026-12-24T03:00:00+00:00")
     assert read_jsonl(tmp_path / build_identity.STARTS_FILE)[0] == {
         "at": "2026-12-24T02:00:00+00:00", "version": "0.0.42", "commit": SHA, "modified": False,
-        "built_at": "2026-12-24T01:02:03Z",
+        "built_at": "2026-12-24T01:02:03Z", "main_number": 12, "side": True,
     }
     assert build_identity.recent_starts(tmp_path, 5) == [
         ("2026-12-24T02:00:00+00:00", one), ("2026-12-24T03:00:00+00:00", two)]
@@ -254,8 +264,8 @@ def test_the_record_stays_small(tmp_path: Path, monkeypatch):
 
 def test_a_row_from_another_version_is_read_without_trusting_it(tmp_path: Path):
     (tmp_path / build_identity.STARTS_FILE).write_text(
-        '{"at": "2026-12-24T02:00:00+00:00", "later_field": 1}\n{"commit": "/home/x", "version": 3}\nbroken\n',
+        '{"at": "2026-12-24T02:00:00+00:00", "later_field": 1}\n{"commit": "/home/x", "version": 3}\nbroken\n{"version": "4", "main_number": null}\n',
         encoding="utf-8",
     )
     assert [(at, str(build)) for at, build in build_identity.recent_starts(tmp_path, 5)] == [
-        ("2026-12-24T02:00:00+00:00", "unknown+unknown"), ("unknown", "3+unknown")]
+        ("2026-12-24T02:00:00+00:00", "unknown+unknown"), ("unknown", "3+unknown"), ("unknown", "4+unknown (main unknown)")]

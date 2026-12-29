@@ -67,7 +67,7 @@ logger = logging.getLogger(__name__)
 #: The persona's files whose settings the user makes: a repair of one is told (#838 6.5, decided by file).
 USER_SETTINGS_FILES = ("persona_config.json", "heartbeat_config.json", "gate_thresholds.json")
 #: Fields of their loaded form that are no setting the user makes.
-_NOT_THE_USERS = frozenset({"last_opened_at", "legacy_model_settings", "extra"})
+_NOT_THE_USERS = frozenset({"last_opened_at", "last_main_number", "legacy_model_settings", "extra"})
 
 FOUND_ONCE = "found_once"
 ASK = "ask"

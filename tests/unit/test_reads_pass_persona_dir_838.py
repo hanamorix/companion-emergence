@@ -77,6 +77,7 @@ ALLOWED = {
     ("brain/files/protected_memory.py", "load", "read_json"): _HOME,
     ("brain/files/protected_memory.py", "remember", "read_json"): _HOME,
     ("brain/build_identity.py", "load", "read_json"): _HOME,
+    ("brain/build_identity.py", "read_main_number", "read_json"): _HOME,
     ("brain/update/overlay.py", "_read", "read_json"): _HOME,
     ("brain/model_migration.py", "_marker_considered", "read_json_result"): _HOME,
     ("brain/tunables.py", "_read_marker", "read_json"): _HOME,

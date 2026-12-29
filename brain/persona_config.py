@@ -61,6 +61,7 @@ def _default_persona_config_dict() -> dict:
         "notes_folder": None,
         "kindled_link_enabled": False,
         "kindled_relay_url": None,
+        "last_main_number": 0,
     }
 
 
@@ -107,6 +108,14 @@ def _pronouns(raw: object) -> dict | None:
     return raw
 
 
+def _main_number(raw: object) -> int:
+    if raw is None:
+        return 0
+    if type(raw) is int and raw >= 0:  # type(): `true` is an int too
+        return raw
+    raise ValueError(f"not a number of main: {raw!r}")
+
+
 _SETTINGS: dict[str, Callable[[object], object]] = {
     "provider": _known(KNOWN_PROVIDERS, DEFAULT_PROVIDER),
     "searcher": _known(KNOWN_SEARCHERS, DEFAULT_SEARCHER),
@@ -118,6 +127,7 @@ _SETTINGS: dict[str, Callable[[object], object]] = {
     "notes_folder": _optional_text,
     "kindled_link_enabled": bool,
     "kindled_relay_url": _optional_text,
+    "last_main_number": _main_number,
 }
 
 
@@ -128,7 +138,9 @@ def _entries() -> Parts:
     defaults = _default_persona_config_dict()
     parts = {}
     for name, convert in _SETTINGS.items():
-        written = {"notes_enabled": (bool,), "kindled_link_enabled": (bool,), "user_pronouns": (dict,)}.get(name, (str,))
+        written = {
+            "notes_enabled": (bool,), "kindled_link_enabled": (bool,), "user_pronouns": (dict,), "last_main_number": (int,)
+        }.get(name, (str,))
         first = name in ("provider", "searcher")
         value = partial(defaults.get, name)
         parts[name] = Value(
@@ -188,6 +200,8 @@ class PersonaConfig:
     notes_folder: str | None = None  # resolved cross-platform path, set on enable
     kindled_link_enabled: bool = False
     kindled_relay_url: str | None = None  # relay where this Kindled's mailbox lives; None = not wired
+    # Main's number (#594) of the code that last ran on this folder. 0: from before this existed.
+    last_main_number: int = 0
     # PERMANENT backward compatibility (an install can upgrade from any earlier version, now or later): the raw values
     # of the retired per-persona model keys (`model`, `tier_models`, `derived_unavailable`) exactly as the file holds
     # them, never interpreted. `save()` rebuilds the file from this dataclass, and the bridge's first config touch is
@@ -252,6 +266,7 @@ class PersonaConfig:
             "notes_folder": self.notes_folder,
             "kindled_link_enabled": self.kindled_link_enabled,
             "kindled_relay_url": self.kindled_relay_url,
+            "last_main_number": self.last_main_number,
         }
         payload.update(self.legacy_model_settings)  # permanent pass-through, see the field's comment
         treatment = compute_treatment(path.parent, path.name)
