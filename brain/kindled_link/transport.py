@@ -16,12 +16,13 @@ from brain import dev_constants
 from brain.kindled_link.audit import log_transport
 from brain.kindled_link.identity import KindledIdentity
 from brain.kindled_link.protocol import (
+    RejectReason,
     build_envelope,
     parse_key_rotation_notice,
     verify_and_open,
 )
 from brain.kindled_link.relay_client import RelayClient, RelayUnavailableError
-from brain.kindled_link.session import complete_session, on_session_open
+from brain.kindled_link.session import complete_session, on_session_open, renew_sessions
 from brain.kindled_link.store import KindledLinkStore
 
 logger = logging.getLogger(__name__)
@@ -147,8 +148,9 @@ def _handle_key_rotation_notice(
     # Idempotent: already applied
     if new_pub_hex == peer["identity_pub"]:
         return
-    # Rollback attack: new == previous key
-    if new_pub_hex == (peer.get("previous_identity_pub") or ""):
+    # Rollback attack: new == previous key. Or the key of another peer we know: moving this one onto it would raise, and
+    # stop this poll and every later one.
+    if new_pub_hex == (peer.get("previous_identity_pub") or "") or store.get_peer(new_key_id) is not None:
         log_transport(
             persona_dir,
             event="rotation_rollback_rejected",
@@ -190,13 +192,16 @@ def poll_and_ingest(
     # Group by sender_key_id — flood cap is per peer-group. The relay is
     # UNTRUSTED: a malformed item (missing 'envelope'/'id', wrong type) must be
     # skipped, not crash the whole tick's inbound (#8 hostile-relay DoS). After
-    # this guard every grouped item has a dict 'envelope' and a str 'id'.
+    # this guard every grouped item has a dict 'envelope' and a str 'id', and the two ids that are
+    # looked up before any signature is checked are absent or plain text.
     groups: dict[str, list[dict]] = {}
     for item in fetched:
         if (
             not isinstance(item, dict)
             or not isinstance(item.get("envelope"), dict)
             or not isinstance(item.get("id"), str)
+            or not all(isinstance(v := item["envelope"].get(key, ""), str) and v.isascii()
+                       for key in ("sender_key_id", "session_id"))
         ):
             log_transport(persona_dir, event="malformed_item", now=now)
             continue
@@ -299,6 +304,7 @@ def poll_and_ingest(
                     session_id=session_id,
                     now=now,
                 )
+                renew_sessions(store, identity, envelope=env, cause="no key", now=now)
                 to_ack.append(env_id)  # terminal — would re-poll forever
                 continue
 
@@ -325,6 +331,8 @@ def poll_and_ingest(
                     reject_reason=reason.name,
                     now=now,
                 )
+                if reason is RejectReason.AEAD_FAILURE:
+                    renew_sessions(store, identity, envelope=env, cause="unreadable", now=now)
                 to_ack.append(env_id)  # terminal — replay/expired/tampered
                 continue
 

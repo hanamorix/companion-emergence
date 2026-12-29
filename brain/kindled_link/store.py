@@ -669,10 +669,9 @@ class KindledLinkStore:
         drafts go; a paired peer is paused, and any other that is not paused, revoked or blocked is revoked. The time stays,
         so that a handshake signed before it opens no session (`session.on_session_open`).
 
-        Accepted edges (#838 B103, P4). In the first two, messages with that peer are lost until a new session opens, which may
-        not happen by itself; no key or number is used again and nothing is disclosed:
-        - a handshake from before, from a peer whose clock is ahead by more than its age here, gets in when a relay serves it again;
-        - a peer that answers only now an opening of ours from before: its answer reads as an opening of its own;
+        Accepted edges (#838 B103, P4); those of the new session that follows are at `session.renew_sessions`:
+        - a handshake from before, from a peer whose clock is ahead by more than its age here, gets in when a relay serves it
+          again: messages are lost until the peer writes on that session; no key or number is used again, nothing is disclosed;
         - a peer whose clock is behind has its openings refused for that long, and with our clock ahead now, every peer's until
           that time; ours still work;
         - a link has to be made again when the peer's notice of its new key came while it was paused, when our key changes
@@ -792,6 +791,13 @@ class KindledLinkStore:
             "peer_role": int(row["peer_role"]),
             "established_at": row["established_at"],
         }
+
+    def knows_session(self, session_id: str) -> bool:
+        """True if a session key or a waiting handshake of any peer has this id."""
+        return self._conn.execute(
+            "SELECT 1 FROM session_keys WHERE session_id = ? UNION ALL SELECT 1 FROM pending_handshakes WHERE session_id = ?",
+            (session_id, session_id),
+        ).fetchone() is not None
 
     def next_outbound_sequence(self, peer_id: str, session_id: str) -> int:
         """Return the next strictly-increasing per-(peer, session) sequence number.
