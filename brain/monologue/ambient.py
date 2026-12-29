@@ -109,7 +109,7 @@ def build_interior_continuity_block(
         # monologue_trace is now GATED — traces live in the pending-candidate
         # queue (not memories.db), so interior-continuity reads them there. The
         # limit (_AMBIENT_LIMIT=5) and rendering semantics are unchanged; only
-        # the read source moves. TEMP (Root 2 stopgap; ≤2-thought rework → Phase 4).
+        # the read source moves.
         traces = PendingQueue(store.persona_dir).read_recent(
             MONOLOGUE_TRACE_TYPE, limit=limit
         )

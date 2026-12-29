@@ -740,9 +740,10 @@ def test_next_prompt_holds_the_last_thoughts_whole_then_their_notes(
     provider.chat = chat
     for now, sees in [  # this turn's thoughts, and what its own prompt held
         (["a\none", "two"], []),
-        (["b"], ["two", "a one"]),
-        (["lost"], ["b", "note two", "note a one"]),
-        ([], ["lost", "note b"]),
+        (["lost"], ["two", "a one"]),
+        (["b"], ["lost", "note two", "note a one"]),
+        ([], ["b"]),
+        ([], ["note b"]),
         ([], []),
     ]:
         thinks[:] = now
