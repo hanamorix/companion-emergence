@@ -16,7 +16,9 @@ turn's whole thoughts, then the turn before's notes, held in memory only.
 from __future__ import annotations
 
 import logging
+import re
 import threading
+from collections.abc import Iterable
 from datetime import datetime
 from pathlib import Path
 
@@ -39,6 +41,19 @@ _FOOTER_TEMPLATE = prompt_strings.register("monologue.ambient.footer_template")
 # Per persona folder, the last two replies' (whole thoughts, short notes), newest first.
 _windows: dict[Path, list[tuple[list[str], list[str]]]] = {}
 _windows_lock = threading.Lock()
+
+# Stray tool-call markup, cut from the prompt copy only. The capture side's pattern for a leaked summary is not reused:
+# it splits the summary out and misses the nested invoke shape. Accepted: a text that itself quotes such a pair of tags,
+# or ends on one of these four closing tags, loses that part here.
+_STRAY = re.compile(
+    r'(?:</(?:\w+:)?\w+>|<(?:\w+:)?invoke name="[^"<>]*">)(?=\s*<(?:\w+:)?(?:parameter|invoke|surface|feed_digest)\b)'
+    r"|(?:</(?:\w+:)?(?:monologue|parameter|invoke|function_calls)>\s*+)++\Z"
+)
+
+
+def _shown(texts: Iterable[str]) -> list[str]:
+    """Each text on one line, stray markup cut; one left empty is dropped."""
+    return [line for t in texts if (line := " ".join(_STRAY.split(t, maxsplit=1)[0].split()))]
 
 
 def remember_turn(store: MemoryStore, thoughts: list[str], since: datetime) -> None:
@@ -102,7 +117,7 @@ def build_interior_continuity_block(
         if window is not None:
             # Calls come oldest first; the queue's notes are already newest first.
             held = [*reversed(window[0][0]), *(window[1][1] if len(window) > 1 else [])]
-            lines = [f"· {' '.join(t.split())}" for t in held]
+            lines = [f"· {t}" for t in _shown(held)]
             footer = _FOOTER_TEMPLATE.format(user_name=user_name)
             return "\n".join([_HEADER_LIVE, *lines, footer]) if lines else ""
     try:
@@ -115,10 +130,10 @@ def build_interior_continuity_block(
         )
     except Exception:  # noqa: BLE001
         return ""
-    if not traces:
-        return ""
     traces = sorted(traces, key=lambda m: m.created_at, reverse=True)[:limit]
-    texts = [" ".join(m.content.split()) for m in traces]  # collapse whitespace
+    texts = _shown(m.content for m in traces)
+    if not texts:
+        return ""
     if live:
         lines = [f"· {t}" for t in texts]  # newest first
         body = (_HEADER_LIVE + "\n" + lines[0])[:char_cap]
