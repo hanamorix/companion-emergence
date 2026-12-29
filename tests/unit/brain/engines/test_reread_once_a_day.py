@@ -108,7 +108,7 @@ def test_a_chat_stops_the_rereads_before_the_next_one(world, monkeypatch):
 def test_a_failed_reread_goes_behind_the_others_with_its_stamp_and_ends_the_rereads(world):
     tmp, store, queue = world
     first, second = _memory(store, "alpha"), _memory(store, "bravo")
-    stamp = (_NOON - timedelta(days=1)).isoformat()
+    stamp = (_NOON - timedelta(hours=13)).isoformat()  # 11 PM yesterday: due by the day, not by 24 hours
     for mem in (first, second):
         queue.enqueue_reread({"memory_id": mem.id, "_source": "recall", "_enqueued_at": stamp})
 
