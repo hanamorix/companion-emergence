@@ -1218,7 +1218,7 @@ def cmd_run(args) -> int:
         start_look(persona_dir, marked_within_s=_READINESS_BUDGET_S)
         if _stopped_for_repair(persona_dir):  # a yes the look carried out wrote a note
             return 0
-        _run_folder_updates(persona_dir)  # after both refusals, so a run told not to start writes nothing (#594)
+        _run_folder_updates(persona_dir)  # after the refusals, so a run told not to start writes nothing (#594)
         if _rebuild_needed(persona_dir, False):
             # The rebuild step (S107, HS6 (b)), the one a service start makes because it does not pass through cmd_start. A failed
             # step counts as a start the back-off must see: start_backoff counts only noted starts, and without this systemd's
