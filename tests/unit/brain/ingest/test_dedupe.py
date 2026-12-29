@@ -54,11 +54,11 @@ class _NamedFakeProvider(embeddings_mod.FakeEmbeddingProvider):
         return self._model_id_override
 
 
-def _seed_embedded_memory(store: MemoryStore, content: str) -> str:
+def _seed_embedded_memory(store: MemoryStore, content: str, *, memory_type: str = "episodic") -> str:
     """Create + commit a memory AND embed its row (simulating embed-on-write
     at pending-queue -> committed-memory promotion, F1 #259 step 4) so it is
     visible to the warm matrix `is_duplicate` reads from."""
-    m = Memory.create_new(content=content, memory_type="episodic", domain="chat", emotions={})
+    m = Memory.create_new(content=content, memory_type=memory_type, domain="chat", emotions={})
     store.create(m)
     store.embed_row(m.id, m.content)
     return m.id
@@ -99,6 +99,18 @@ def test_is_duplicate_returns_true_for_a_near_duplicate(
     _seed_embedded_memory(store, text)
 
     assert is_duplicate(text, store=store, threshold=DEFAULT_DEDUP_THRESHOLD) is True
+
+
+def test_is_duplicate_skips_memories_that_are_never_retrieved(
+    store: MemoryStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _use_384_fake_provider(monkeypatch)
+    text = "Bob keeps bees behind the shed"
+    _seed_embedded_memory(store, text, memory_type="monologue_trace")
+    assert is_duplicate(text, store=store) is False
+
+    _seed_embedded_memory(store, text)  # compared after the trace: the scan goes on past it
+    assert is_duplicate(text, store=store) is True
 
 
 def test_is_duplicate_returns_false_for_a_non_duplicate(

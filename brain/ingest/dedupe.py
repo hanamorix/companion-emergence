@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import logging
 
+from brain.dev_constants import MONOLOGUE_UNRETRIEVED_TYPES
 from brain.memory import embeddings as embeddings_mod
 from brain.memory.embedding_matrix import build_embedding_matrix
 from brain.memory.embeddings import cosine_similarity
@@ -51,7 +52,7 @@ def is_duplicate(
        If none exist yet (cold-start / pre-backfill), return False.
     2. Embed ``text`` directly through the production provider (no cache
        row written).
-    3. Return True if max cosine similarity against the snapshot >= threshold.
+    3. Return True if a retrievable memory's cosine similarity is >= threshold.
 
     Any exception during the process is caught and logged; we return False
     on failure (safe default — at worst we commit a near-duplicate).
@@ -67,15 +68,14 @@ def is_duplicate(
         # In the bridge this never waits for the model's download: not built yet raises at once (#833).
         candidate = embeddings_mod.get_ready_embedding_provider().embed(text).astype("float32")
 
-        max_sim = 0.0
-        for stored_vec in existing.values():
-            sim = cosine_similarity(candidate, stored_vec)
-            if sim > max_sim:
-                max_sim = sim
-            if max_sim >= threshold:
-                return True
+        for memory_id, stored_vec in existing.items():
+            if cosine_similarity(candidate, stored_vec) >= threshold:
+                # A row that is never retrieved must not cost the new fact (#550).
+                row = store.get(memory_id, bump=False)
+                if row is not None and row.memory_type not in MONOLOGUE_UNRETRIEVED_TYPES:
+                    return True
 
-        return max_sim >= threshold
+        return False
 
     except embeddings_mod.EmbeddingNotReadyError:
         logger.debug("is_duplicate: the embedding model is not built yet, letting item through")
