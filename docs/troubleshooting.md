@@ -88,6 +88,8 @@ It holds no path, user name or computer name, so it is safe to paste into a bug 
 
 The app keeps two backups of each database in the kindled's folder, beside the database. `<database>.bak1` is made about once an hour. `<database>.bak2` is taken from it about once a day. The date on a `.bak2` file is when it was taken. What is in it is older: about an hour of use, or longer if the app was off. The app never puts a `.bak2` back by itself. When the disk is nearly full, the app takes no new `.bak2`. If there is no room for a new `.bak1`, and deleting the `.bak2` would make enough, the app deletes it and says so in the damage report. So a `.bak2` can be much older, or not there at all.
 
+Do not copy a `.bak2` back for `kindled_link.db`. The app does not notice that the file is old, so a link you have since blocked can work again, and a message number can be used twice.
+
 1. Check that the `.bak2` files are there. For memories and links you need both `memories.db.bak2` and `hebbian.db.bak2`.
 2. Quit the app and stop the background service: `nell supervisor stop --persona <name>`
 3. Move these out of the folder and keep them. If `database_damage.json` is there, move it first.
@@ -98,8 +100,6 @@ The app keeps two backups of each database in the kindled's folder, beside the d
 
 4. Copy (do not rename) each `.bak2` to the database's own name. For example, copy `memories.db.bak2` to `memories.db`.
 5. Start the app. If it does not start, a repair that failed may still be waiting to try again. Wait 10 minutes and start it again.
-
-Do not copy a `.bak2` back for `kindled_link.db`. The app does not notice that the file is old, so a link you have since blocked can work again, and a message number can be used twice.
 
 After putting back memories and links, the health report (`nell health show`) has a line for each of the two change logs, marked `alarmed_unrecoverable`. That is expected.
 
