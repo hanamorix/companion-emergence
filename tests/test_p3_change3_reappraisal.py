@@ -189,9 +189,9 @@ def test_c3_3_batch_enqueue_empty_list_is_a_noop(tmp_path):
 def test_a_shown_memory_waits_for_a_later_day_and_an_idle_chat(tmp_path, monkeypatch):
     monkeypatch.setattr("brain.engines.consolidation.day_of", day_of)  # the real day
     store = MemoryStore(tmp_path / "memories.db")
-    today, earlier = _mem("Bob keeps bees"), _mem("Bob sold a boat")
-    PendingQueue(tmp_path).enqueue_reappraisal(store.create(today), source="recall")
-    PendingQueue(tmp_path).enqueue_reappraisal(store.create(earlier), source="recall", stamp="2020-01-01")
-    for idle, done in [(False, 0), (True, 1), (True, 0)]:
-        monkeypatch.setattr("brain.bridge.cli_throttle.is_chat_idle", lambda idle=idle: idle)
+    for text, stamp in [("Bob keeps bees", None), ("Bob sold a boat", "2020-01-01"), ("Bob has a dog", "2020-01-01")]:
+        PendingQueue(tmp_path).enqueue_reappraisal(store.create(_mem(text)), source="recall", stamp=stamp)  # None: now
+    # The answers to "is the chat idle" in each run: one for each item that is due, none for today's.
+    for idle, done in [([False], 0), ([True, False], 1), ([True], 1), ([], 0)]:
+        monkeypatch.setattr("brain.bridge.cli_throttle.is_chat_idle", iter(idle).__next__)
         assert run_consolidation(store, persona_dir=tmp_path).reappraised == done

@@ -279,7 +279,7 @@ def run_consolidation(
     the lock. Does not raise on a bad candidate: the batch is CLAIMED (kept in a
     processing file until each item is settled), and an item whose work raises is
     requeued (the failure depends on the store or filesystem; the pass then ends and
-    the rest wait for the next run), quarantined in ``consolidation_quarantine.jsonl``
+    the rest of its kind, new or shown, wait for the next run), quarantined in ``consolidation_quarantine.jsonl``
     (it would fail the same way again), or left alone (already saved). A deferred
     Claude call (expired login) means "not now": nothing is promoted unclassified, the
     item and the rest stay for the next run. A run killed midway is recovered by the
@@ -430,8 +430,8 @@ def _run_locked(
                 raise  # it answered, with nothing usable: an ITEM failure, quarantined by the settle path
             except Exception as call_exc:
                 # The classifier call failed for ANY reason (the one call let through during an expired login, a CLI error, a
-                # timeout): the candidate was not classified, so it is NOT promoted. It is kept for a later run and the pass
-                # ends. A reply that arrives but gives no usable verdict never gets here: it is
+                # timeout): the candidate was not classified, so it is NOT promoted. It is kept for a later run and this
+                # loop ends. A reply that arrives but gives no usable verdict never gets here: it is
                 # `UnusableClassifierReply`, re-raised above, and the candidate is quarantined.
                 raise ServiceCallFailed(f"classifier call failed: {type(call_exc).__name__}: {call_exc}") from call_exc
             decision = _clean_decision(decision)
@@ -965,8 +965,8 @@ def _handle_reappraisals(
     environment failure or a deferred call); the unsettled items stay in the processing file.
 
     Once a day (#1065): an item waits until the local day of its showing has ended. Accepted (P4): a memory without feelings
-    shown three times or more before its step moves the mood less than it would with feelings; and a call that always fails is
-    tried once in each quiet run with no end, its memory not fading meanwhile.
+    gets them only here, so from its third showing before then the mood stays lower than if it had them sooner; and a call
+    that always fails is tried once in each quiet run with no end, its memory not fading meanwhile.
     """
     for entry in entries:
         try:
