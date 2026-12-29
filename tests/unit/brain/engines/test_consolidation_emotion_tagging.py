@@ -306,6 +306,7 @@ def test_a_provider_builds_the_tagger_and_its_reply_tags_the_row(persona):
     queue.enqueue(cand, source="x")
     run_consolidation(store, persona_dir=tmp, hebbian=hebbian, classifier=lambda c, _ctx: Decision("new"), provider=provider)
     assert len(provider.prompts) == 1 and cand.content in provider.prompts[0]
+    assert f"The memory belongs to {tmp.name}," in provider.prompts[0]  # the persona folder's name
     assert _emotions(store, cand.id) == {"joy": 5.0}
 
 

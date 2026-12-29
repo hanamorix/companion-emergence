@@ -7,7 +7,7 @@ tagged when the gate touches it, so the database is fixed in time by the rows th
 
 Public surface
 --------------
-make_emotion_tagger(provider) -> Callable[[Memory], dict[str, float]]
+make_emotion_tagger(provider, name) -> Callable[[Memory], dict[str, float]]
 tag_if_feelingless(store, tagger, memory) -> bool
 """
 
@@ -72,7 +72,7 @@ _TAGGER_SYSTEM_PROMPT = prompt_strings.register("ingest.emotion_tagger.tagger_sy
 _TAGGER_PROMPT_SEGMENTS = prompt_strings.register_segments("ingest.emotion_tagger.tagger_prompt_segments")
 
 
-def make_emotion_tagger(provider: LLMProvider) -> EmotionTagger:
+def make_emotion_tagger(provider: LLMProvider, name: str) -> EmotionTagger:
     """Return a tagger closure that makes one ``provider.generate`` call per memory.
 
     ``provider`` is the background-classifier tier provider the consolidation gate already holds. The reply is read with the
@@ -88,7 +88,7 @@ def make_emotion_tagger(provider: LLMProvider) -> EmotionTagger:
             vocab = _load_vocab()
             vocab_str = ", ".join(sorted(vocab)) if vocab else "(any emotion name)"
             seg = _TAGGER_PROMPT_SEGMENTS
-            prompt = seg[0] + vocab_str + seg[1] + memory.content + seg[2]
+            prompt = seg[0] + vocab_str + seg[1].replace("{name}", name) + memory.content + seg[2]
             raw_text = provider.generate(prompt, system=_TAGGER_SYSTEM_PROMPT)
             block = find_json_object_block(raw_text)
             if block is None:
