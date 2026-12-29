@@ -537,6 +537,14 @@ _HID = ("Bread.", "I felt warm.", False)
         _row("quote_with_note", _QUOTE, "n", want=(_QUOTE, "n", True), marks=_KEPT),
         _row("quote_no_note", _QUOTE),
         _row("no_note", "Bread.</monologue>"),
+        *[
+            _row(f"tag{i}", f"B {tag}", "n", want=(f"B {tag}", "n", False))
+            for i, tag in enumerate(
+                ["<ns:surface>false", "<parameter:surface>false", "<set_surface>false", "<xsurface>false"]
+                + ["<_surface>false", "</surface>false", "< surface>false", "<\nsurface>false"]
+                + ["<surf", '<parameter name="surf']
+            )
+        ],
     ],
 )
 def test_leaked_fields_are_taken_apart(tmp_path: Path, args: dict, want: tuple | None):

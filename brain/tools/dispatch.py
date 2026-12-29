@@ -174,12 +174,16 @@ _DISPATCH: dict[str, Any] = {
 # no other "<" after them, is cut there and the rest is shown in the Feed as the summary. Also left: a quote of this
 # markup can keep a note off the Feed or cut a brought summary short, and other stray markup in a thought that came
 # with its summary is stored as written.
-_SURFACE_OPEN = r"<(?i:(?:[\w:]++[^<>]*?)??surface)"
+_SURFACE_OPEN = r"<(?i:(?=[\w:])[^<>]*?surface)"
 _SUMMARY_OPEN = r'<(?:parameter name="feed_digest"|feed_digest(?: name="feed_digest"|")?+)>'
 _LEAK = re.compile(rf"</[\w:]++>\s*+(?={_SUMMARY_OPEN}|{_SURFACE_OPEN})")
 _AROUND = rf"""(?:\s|</[\w:]++>|{_SURFACE_OPEN}["']?+>?+\s*+\w*+)*+"""
 _LEAKED_SUMMARY = re.compile(rf"{_AROUND}{_SUMMARY_OPEN}(?P<digest>[^<]*+){_AROUND}")
-_HIDDEN = re.compile(rf'(?!<(?:(?:\w+:)?+parameter name="surface"|surface)>\s*+true\s*+(?:<|\Z)){_SURFACE_OPEN}')
+_HIDDEN = re.compile(
+    rf'(?!<(?:(?:\w+:)?+parameter name="surface"|surface)>\s*+true\s*+(?:<|\Z)){_SURFACE_OPEN}'
+    r'|(?i:<\s++(?:parameter name="?)?+surface|</surface>\s*+false'
+    r'|<(?:parameter name="?)?+s(?:u(?:r(?:f(?:a(?:ce?)?)?)?)?)?\Z)'
+)
 _CLOSING_TAGS = re.compile(r"(?<!\s)(?:\s*+</[\w:]++>)++\s*+")
 
 
