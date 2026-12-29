@@ -7,7 +7,7 @@ keeps today's size), C9f (the graveyard is fed exactly today's capped token
 set) and the cap removal / short-token admission (S9, S36, S52).
 
 Drives the REAL `_build_recall_block` against a real store; the semantic result
-is a hand-built `SemanticRecallResult` (and the recall budget of #550) (patched in as `run_semantic_recall`'s
+is a hand-built `SemanticRecallResult` (patched in as `run_semantic_recall`'s
 return value) so the assembly is exercised on exact, deterministic inputs.
 Synthetic data only (user "Bob", persona label "Canary").
 """
@@ -129,7 +129,7 @@ def _seed_keyword_hits(store: MemoryStore, n: int, *, importance: float = 5.0) -
         pytest.param([100] * 9, [100] * 9, True, 12, 8, id="equal-bodies"),
         pytest.param([100] * 6 + [200] + [100] * 2, [100] * 20, True, 22, 15, id="longer-full-body"),
         pytest.param([30] * 6 + [1000] * 3, [30] * 5, True, 9, 6, id="never-cut"),
-        pytest.param([100] * 3, [100] * 9, False, 9, 9, id="snippets-off"),
+        pytest.param([100] * 8 + [300], [100] * 20, False, 25, 25, id="snippets-off"),
     ],
 )
 def test_as_many_meaning_results_as_fit_the_budget(

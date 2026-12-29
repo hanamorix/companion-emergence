@@ -287,7 +287,7 @@ SINGLE_QUERY_PARAGRAPH = 0
 
 @dataclass(frozen=True)
 class SemanticHit:
-    """One surfaced semantic result, tagged for the final assembly (plan R3
+    """One cleared semantic result, tagged for the final assembly (plan R3
     row, P-10): its `path` ("reranked" / "cosine"), the `paragraph` that
     produced it, the `score` on that path's scale, and whether it belongs to
     the monologue family (spec §4)."""

@@ -507,15 +507,15 @@ def test_calibration_log_write_failure_does_not_break_recall(
 def test_run_semantic_recall_uses_the_calibrated_floor_to_keep_a_candidate(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    """A candidate scoring ABOVE the persisted calibrated floor is surfaced
-    — proves the floor value written via `store.write_reranker_floor` is
-    the one actually consulted (not some other value/the deleted constant)."""
-    content = "a memory scored just above the calibrated floor"
+    """A candidate scoring AT the persisted calibrated floor is surfaced (the
+    gate is >=) — proves the floor value written via `store.write_reranker_floor`
+    is the one actually consulted (not some other value/the deleted constant)."""
+    content = "a memory scored exactly at the calibrated floor"
     seeded_floor = 2.5  # an arbitrary value, deliberately far from _TEST_FLOOR,
     # so this test could not pass by accident against a stale/wrong floor.
     monkeypatch.setattr(
         "brain.memory.reranker.build_reranker_provider",
-        lambda **kwargs: FakeRerankerProvider(scores={**_ANCHORS_AT_ZERO, content: seeded_floor + 0.01}),
+        lambda **kwargs: FakeRerankerProvider(scores={**_ANCHORS_AT_ZERO, content: seeded_floor}),
     )
     _align_embedding_tier(monkeypatch)
 
@@ -527,7 +527,7 @@ def test_run_semantic_recall_uses_the_calibrated_floor_to_keep_a_candidate(
 
     result = run_semantic_recall(store, tmp_path, "any query")
 
-    assert result is not None, "a score just above the SEEDED floor must surface, not abstain"
+    assert result is not None, "a score at the SEEDED floor must surface, not abstain"
     assert mem.id in [m.id for m in result.standouts]
 
 
