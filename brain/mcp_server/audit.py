@@ -59,6 +59,9 @@ _SENSITIVE_KEYS = {
     "emotion_half_lives",
     "all",
     "body_emotions",
+    "emotion_at_ingest",
+    # Keys are love types, which a migrated soul may word itself.
+    "by_love_type",
 }
 
 

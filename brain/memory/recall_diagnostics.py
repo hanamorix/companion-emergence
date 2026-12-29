@@ -17,7 +17,9 @@ Record shape (one JSON object per line)::
                      "scores": [float | null, ...]}, ...],     # best first, passed or not
      "no_vector": int, "damaged_vector": int}          # only as far as the search got
 
-``no_vector`` also counts a vector the search never loaded: another model's, or one that does not decode.
+``no_vector`` also counts a vector the search never loaded: another model's, or one that does not decode. It leaves
+out memories too short to be embedded. A vector of another length fails the search, and ``damaged_vector`` alone then
+says how many.
 
 Concurrency: every writer (append, prune) holds the same OS-level
 ``file_lock`` on the log path, so a prune's read -> rewrite window can never

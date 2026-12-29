@@ -285,6 +285,7 @@ MONOLOGUE_FAMILY_TYPES: frozenset[str] = frozenset(
 # `feed_digest`.
 AUDIT_PLAIN_KEYS: frozenset[str] = frozenset(
     {"capability", "mode", "order", "resolved_order", "auto_link_error", "monologue", "feed_digest", "monologue_text"}
+    | {"status", "op", "action", "match_type"}  # the app's own fixed words
 )
 
 # --- same-type merges (#619) ---------------------------------------------------

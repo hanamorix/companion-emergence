@@ -88,6 +88,7 @@ import logging
 import re
 import threading
 import time
+from collections import Counter
 from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -99,6 +100,7 @@ from brain.dev_constants import MONOLOGUE_FAMILY_TYPES, RERANK_MIN_REAL_CANDIDAT
 from brain.memory import cost_series, floor_startup, recall_diagnostics
 from brain.memory import embeddings as embeddings_mod
 from brain.memory import reranker as reranker_mod
+from brain.memory.embedding_backfill import MIN_CHARS_TO_EMBED
 from brain.memory.embedding_matrix import EmbeddingMatrix, build_embedding_matrix
 from brain.memory.relevance import CANDIDATE_POOL
 from brain.memory.store import (
@@ -1338,13 +1340,20 @@ def search_paragraphs(
     before_build = _clock()
     matrix.ensure_built()
     one_time = _clock() - before_build
-    ids, unit = matrix.stacked()
-    types = store.active_state_memory_types()
+    try:
+        ids, unit = matrix.stacked()
+    except ValueError:
+        # A stored vector cut to another length: the search still fails, the record says why.
+        if vectors is not None:
+            lengths = Counter(len(v) for v in matrix.snapshot().values())
+            vectors["damaged_vector"] = lengths.total() - max(lengths.values())
+        raise
+    types, short = store.active_state_memory_types(MIN_CHARS_TO_EMBED)
     excluded = frozenset(exclude)
     searched_ids = types.keys() if only_ids is None else types.keys() & frozenset(only_ids)
     rows = [i for i, mid in enumerate(ids) if mid in searched_ids and mid not in excluded]
     if vectors is not None:
-        vectors["no_vector"] = len(searched_ids - excluded) - len(rows)
+        vectors["no_vector"] = len(searched_ids - excluded - short - {ids[i] for i in rows})
     if not rows:
         return None
     row_index = np.asarray(rows, dtype=np.intp)

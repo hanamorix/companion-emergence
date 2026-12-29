@@ -169,7 +169,9 @@ def test_redacted_row_holds_no_private_word(persona_dir: Path, fake_stores) -> N
 
     word, gone = "orchard", "[REDACTED]"
     kept = {"capability": "memory", "monologue_text": "t", "reason": "too weak", "limit": 5, "surface": True, "after": ""}
-    maps = {key: {word: 1} for key in ("emotions", "emotion_half_lives", "all", "body_emotions")}
+    kept |= {"status": "written", "op": "append", "action": "accept", "match_type": "exact"}
+    feelings = ("emotions", "emotion_half_lives", "all", "body_emotions", "by_love_type", "emotion_at_ingest")
+    maps = {key: {word: 1} for key in feelings}
     nested = {"moment": word, "hits": [{"note": word, "score": 2}], "names": [word]}
     result = {"emotion_filter": word, "memories": [{"content": word * 40}], "reason": "too weak"}
     server = Server("brain-tools")

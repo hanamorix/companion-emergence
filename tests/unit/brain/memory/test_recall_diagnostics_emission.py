@@ -452,7 +452,7 @@ def test_tool_lexical_request_writes_one_record_with_no_paragraphs(
     assert _cal_count(store) == before
 
 
-_VECTORS = {"good": _vec({0: 0.123456}), "nan": np.full(_DIM, np.nan), "zeros": np.zeros(_DIM)}
+_VECTORS = {"good": _vec({0: 0.123456}), "nan": np.full(_DIM, np.nan), "zeros": np.zeros(_DIM), "cut": np.ones(_DIM - 1)}
 
 
 @pytest.mark.parametrize(
@@ -461,6 +461,8 @@ _VECTORS = {"good": _vec({0: 0.123456}), "nan": np.full(_DIM, np.nan), "zeros": 
         (["good", "nan", "zeros"], {"no_vector": 0, "damaged_vector": 2}, [0.1235, 0.0, None]),
         (["good"] * 10 + [None], {"no_vector": 1, "damaged_vector": 0}, [0.1235] * 9),
         ([None], {"no_vector": 1}, []),
+        (["good", "short", "short good"], {"no_vector": 0, "damaged_vector": 0}, [0.1235, 0.1235]),
+        (["good", "good", "cut"], {"damaged_vector": 1}, []),
     ],
 )
 def test_a_search_records_match_numbers_and_unusable_embeddings(
@@ -471,10 +473,11 @@ def test_a_search_records_match_numbers_and_unusable_embeddings(
     _cosine_floor(store, -1.0)
     _no_reranker(monkeypatch)
     for name in [*stored, None]:  # the last one is excluded, so no count may see it
-        memory = Memory.create_new(content="a memory", memory_type="event", domain="d")
+        content = "tiny" if name and name.startswith("short") else "a memory long enough to embed"
+        memory = Memory.create_new(content=content, memory_type="event", domain="d")
         store.create(memory)
-        if name:
-            _put_vector(store, memory.id, _VECTORS[name])
+        if name and name != "short":
+            _put_vector(store, memory.id, _VECTORS[name.removeprefix("short ")])
 
     dispatch("search_memories", {"query": _QUERY, "exclude_ids": [memory.id]}, **_ctx(tmp_path, store))
 
