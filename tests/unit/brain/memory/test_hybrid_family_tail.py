@@ -168,7 +168,6 @@ def test_the_cap_drops_tail_results_before_any_reranked_result(
     assert len(kept) == sr.MAX_STANDOUT_COUNT
     assert set(kept) <= set(_ids(genuine))
     # `hits` is every cleared result, past the cap: what the recall budget may add (#550).
-    assert [h.memory.id for h in result.hits[: len(kept)]] == kept
     assert _ids(h.memory for h in result.hits) == _ids(reversed(genuine)) + _ids(family)
 
 

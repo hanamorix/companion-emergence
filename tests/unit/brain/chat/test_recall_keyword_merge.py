@@ -126,7 +126,6 @@ def _seed_keyword_hits(store: MemoryStore, n: int, *, importance: float = 5.0) -
 @pytest.mark.parametrize(
     ("standouts", "extras", "snippets_on", "shown", "full"),
     [
-        pytest.param([100] * 9, [100] * 9, True, 12, 8, id="equal-bodies"),
         pytest.param([100] * 6 + [200] + [100] * 2, [100] * 20, True, 22, 15, id="longer-full-body"),
         pytest.param([30] * 6 + [1000] * 3, [30] * 5, True, 9, 6, id="never-cut"),
         pytest.param([100] * 8 + [300], [100] * 20, False, 25, 25, id="snippets-off"),

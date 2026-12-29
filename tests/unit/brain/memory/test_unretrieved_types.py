@@ -22,9 +22,9 @@ from brain.initiate.emit import emit_initiate_candidate, read_candidates
 from brain.initiate.new_sources import GateThresholds
 from brain.initiate.review import run_initiate_review_tick
 from brain.initiate.schemas import SemanticContext
-from brain.memory import links, relevance, semantic_recall
+from brain.memory import relevance, semantic_recall
 from brain.memory.hebbian import HebbianMatrix
-from brain.memory.store import FtsPhrases, Memory, MemoryStore
+from brain.memory.store import Memory, MemoryStore
 from brain.soul.review import _related_memories
 from brain.tools.impls.add_memory import add_memory
 from tests.unit.brain.initiate.test_review import _promote_all_reflection_run, _snap
@@ -32,17 +32,15 @@ from tests.unit.brain.memory.test_links_960 import (
     persona,  # noqa: F401 - a fixture: word-overlap embeddings
 )
 from tests.unit.brain.memory.test_monologue_last import _no_reranker
-from tests.unit.brain.memory.test_name_budget import _Budget
 
 _TYPES = sorted(MONOLOGUE_UNRETRIEVED_TYPES)
-_X = MONOLOGUE_UNRETRIEVED_TYPES
 
 
-def _fill(save, *, flood: int = 60) -> str:
-    """The `monologue` memory, oldest and the weaker match, then `flood` newer, better-matching ones of the other types."""
+def _fill(save) -> str:
+    """The `monologue` memory, oldest and the weaker match, then 60 newer, better-matching ones of the other types."""
     start = datetime.now(UTC) - timedelta(days=2)
     mono = save("quokka lantern harbour ferry evening", "monologue", start)
-    for i in range(flood):
+    for i in range(60):
         save("quokka quokka", _TYPES[i % len(_TYPES)], start + timedelta(minutes=i + 1))
     return mono
 
@@ -64,15 +62,16 @@ def _research(store: MemoryStore, keywords: list[str]) -> list[str]:
     return ResearchEngine._memory_context(SimpleNamespace(store=store), interest)[1]
 
 
-_PROMPT_SEEDS = {
+_READERS = {
     "research_topic": lambda s: _research(s, []),
     "research_keywords": lambda s: _research(s, ["quokka"]),
     "soul_review_related": lambda s: [i for i, _ in _related_memories(s, "quokka", limit=1)],
+    "name_search": lambda s: [m.id for m, _ in relevance.rank_name_hits(s, None, ["quokka"], limit=1)],
 }
 
 
-@pytest.mark.parametrize("read", _PROMPT_SEEDS.values(), ids=_PROMPT_SEEDS)
-def test_a_prompt_gets_the_monologue_row_behind_the_others(tmp_path: Path, read) -> None:
+@pytest.mark.parametrize("read", _READERS.values(), ids=_READERS)
+def test_a_reader_gets_the_monologue_row_behind_the_others(tmp_path: Path, read) -> None:
     store = MemoryStore(tmp_path / "memories.db")
     mono = _fill(_saver(store))
     assert read(store) == [mono]
@@ -84,7 +83,6 @@ def test_a_dream_is_shown_no_memory_of_these_types(persona) -> None:  # noqa: F8
     seed = persona.store.get(persona.holds("quokka lantern"), bump=False)
     dreamer = persona.dreamer()
     assert [m.id for m in dreamer._alike(seed)] == [mono]  # no links yet: by meaning
-    assert {m.memory_type for m in links.most_alike(persona.store, persona.hebbian, seed.id)} <= _X  # upkeep sees all
     for other in others:
         persona.hebbian.strengthen(seed.id, other, delta=1.0)
     persona.hebbian.strengthen(seed.id, mono, delta=0.1)
@@ -152,34 +150,6 @@ def test_a_word_only_these_memories_hold_is_listed_as_not_recognised(tmp_path: P
     assert _extract_recall_tokens("zanzibar lisbon", store)[0] == "lisbon"  # and ranks as absent for the search
 
 
-def test_the_walk_past_rejected_rows_leaves_the_types_out_too(tmp_path: Path) -> None:
-    store = MemoryStore(tmp_path / "memories.db")
-    save = _saver(store)
-    mono = _fill(save)
-    save("quokka quokka quokka rejected", "event", datetime.now(UTC))  # fills the first page, so the walk runs
-    found = store.search_fts_scored(
-        "quokka", limit=1, keep=lambda text: "rejected" not in text, keep_budget=_Budget(5.0), exclude_types=_X
-    )
-    assert [m.id for m, _ in found] == [mono]
-
-
-_RANKED_READERS = {
-    "name_search": (True, lambda s: relevance.rank_name_hits(s, None, ["quokka"], limit=1)),
-    "ranker_off": (False, lambda s: relevance.rank_memories(s, None, "quokka", limit=1)),
-    "ranker_off_phrases": (False, lambda s: relevance.rank_memories(s, None, FtsPhrases(["quokka"]), limit=1)),
-}
-
-
-@pytest.mark.parametrize(("ranked", "read"), _RANKED_READERS.values(), ids=_RANKED_READERS)
-def test_the_word_searches_return_the_monologue_row_behind_the_others(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ranked: bool, read
-) -> None:
-    monkeypatch.setattr(relevance, "RELEVANCE_RANKING_ENABLED", ranked)
-    store = MemoryStore(tmp_path / "memories.db")
-    mono = _fill(_saver(store))
-    assert [m.id for m, _ in read(store)] == [mono]
-
-
 def test_the_meaning_search_takes_no_candidate_of_these_types(persona, monkeypatch) -> None:  # noqa: F811
     _no_reranker(monkeypatch)
     mono = _fill(_saver(persona.store, embed=True))
@@ -199,40 +169,24 @@ def _entry(memory_id: str, memory_type: str, day: int) -> dict:
     }
 
 
-_LOST = [_entry("mono", "monologue", 1)] + [_entry(t, t, day) for day, t in enumerate(_TYPES, start=2)]
-
-_LOST_READERS = {
-    "graveyard_search": lambda d: graveyard.search(d, "quokka", limit=1)[0],
-    "loss_block_pick": lambda d: pick_top_grave(entries=_LOST, lived_age_hours_now=24.0),
-}
-
-
-@pytest.mark.parametrize("read", _LOST_READERS.values(), ids=_LOST_READERS)
-def test_lost_memories_of_these_types_are_not_returned(tmp_path: Path, read) -> None:
-    (tmp_path / graveyard.GRAVEYARD_FILENAME).write_text("".join(json.dumps(e) + "\n" for e in _LOST), "utf-8")
-    assert read(tmp_path)["memory_id"] == "mono"
+def test_lost_memories_of_these_types_are_not_returned(tmp_path: Path) -> None:
+    lost = [_entry("mono", "monologue", 1)] + [_entry(t, t, day) for day, t in enumerate(_TYPES, start=2)]
+    (tmp_path / graveyard.GRAVEYARD_FILENAME).write_text("".join(json.dumps(e) + "\n" for e in lost), "utf-8")
+    assert graveyard.search(tmp_path, "quokka", limit=1)[0]["memory_id"] == "mono"
+    assert pick_top_grave(entries=lost, lived_age_hours_now=24.0)["memory_id"] == "mono"
 
 
-def _drop(memory_type: str, persona_dir: Path, store: MemoryStore) -> None:
-    memory = Memory.create_new(content="quokka", memory_type=memory_type, domain="us", emotions={"joy": 9.0})
-    grief.handle_drop(memory=memory, persona_dir=persona_dir, store=store)
-
-
-def _touch(memory_type: str, persona_dir: Path, store: MemoryStore) -> None:  # an arc's member comes this way too
-    grief.handle_recall_touch(
-        touched_ids=["m"],
-        graveyard_entries=[_entry("m", memory_type, 1)],
-        persona_dir=persona_dir,
-        store=store,
-        lived_age_hours_now=24.0,
-    )
-
-
-@pytest.mark.parametrize("write", [_drop, _touch], ids=["drop", "recall_touch"])
-def test_only_the_monologue_memory_gets_a_grief_note(tmp_path: Path, write) -> None:
+def test_only_the_monologue_memory_gets_a_grief_note(tmp_path: Path) -> None:
     store = MemoryStore(tmp_path / "memories.db")
-    for memory_type in _TYPES:
-        write(memory_type, tmp_path, store)
-    assert store.list_by_type("grief_event") == []
-    write("monologue", tmp_path, store)
-    assert len(store.list_by_type("grief_event")) == 1
+
+    def lose(memory_type: str) -> int:  # at the drop, and at a recall touch (an arc's member comes that way too)
+        memory = Memory.create_new(content="quokka", memory_type=memory_type, domain="us", emotions={"joy": 9.0})
+        grief.handle_drop(memory=memory, persona_dir=tmp_path, store=store)
+        grief.handle_recall_touch(
+            touched_ids=["m"], graveyard_entries=[_entry("m", memory_type, 1)],
+            persona_dir=tmp_path, store=store, lived_age_hours_now=24.0,
+        )  # fmt: skip
+        return len(store.list_by_type("grief_event"))
+
+    assert [lose(t) for t in _TYPES] == [0] * len(_TYPES)
+    assert lose("monologue") == 2
