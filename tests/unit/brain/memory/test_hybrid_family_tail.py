@@ -23,10 +23,7 @@ from brain.memory.relevance import CANDIDATE_POOL
 from brain.memory.semantic_recall import (
     COSINE_PATH,
     RERANKED_PATH,
-    GatedRanking,
-    gated_cleared,
     run_semantic_recall,
-    select_gated_standouts,
 )
 from brain.memory.store import COSINE_SCORE_SCALE, MemoryStore
 from tests.unit.brain.memory.test_monologue_last import (
@@ -71,7 +68,7 @@ def test_an_unreranked_family_memory_above_the_cosine_floor_surfaces_after_the_r
     result = run_semantic_recall(store, tmp_path, _QUERY)
 
     assert result is not None and result.path == RERANKED_PATH
-    kept = _ids([*result.full, *result.snippet])
+    kept = _ids(result.standouts)
     # reranked genuine (3, best score first), reranked family (2), then the cosine tail (4, by cosine)
     assert kept == _ids(reversed(genuine)) + _ids(family[:2]) + _ids(family[2:6])
     assert [h.path for h in result.hits] == [RERANKED_PATH] * 5 + [COSINE_PATH] * 4
@@ -108,7 +105,7 @@ def test_an_unreranked_family_memory_below_the_cosine_floor_does_not_surface(
     result = run_semantic_recall(store, tmp_path, _QUERY)
 
     assert result is not None
-    assert _ids([*result.full, *result.snippet]) == _ids(reversed(genuine)) + _ids(family[:2])
+    assert _ids(result.standouts) == _ids(reversed(genuine)) + _ids(family[:2])
     assert {h.path for h in result.hits} == {RERANKED_PATH}
     assert set(result.tail_scores) == set(_ids(family[2:])), "examined, not surfaced"
 
@@ -128,7 +125,7 @@ def test_each_result_is_gated_only_by_its_own_scales_floor_never_the_other(
     assert result is not None
     # cosine 0.97..0.94 pass the RERANK floor's number (0.1) but not the cosine floor (0.99)
     assert {h.path for h in result.hits} == {RERANKED_PATH}
-    assert set(_ids([*result.full, *result.snippet])).isdisjoint(_ids(family[2:]))
+    assert set(_ids(result.standouts)).isdisjoint(_ids(family[2:]))
 
 
 def test_a_rerank_floor_no_reranked_score_reaches_leaves_the_tail_as_the_whole_result(
@@ -143,7 +140,7 @@ def test_a_rerank_floor_no_reranked_score_reaches_leaves_the_tail_as_the_whole_r
     result = run_semantic_recall(store, tmp_path, _QUERY)
 
     assert result is not None and result.path == RERANKED_PATH
-    assert _ids([*result.full, *result.snippet]) == _ids(family[2:])
+    assert _ids(result.standouts) == _ids(family[2:])
     assert {h.path for h in result.hits} == {COSINE_PATH}
 
 
@@ -167,10 +164,12 @@ def test_the_cap_drops_tail_results_before_any_reranked_result(
     result = run_semantic_recall(store, tmp_path, _QUERY)
 
     assert result is not None
-    kept = _ids([*result.full, *result.snippet])
+    kept = _ids(result.standouts)
     assert len(kept) == sr.MAX_STANDOUT_COUNT
     assert set(kept) <= set(_ids(genuine))
-    assert {h.path for h in result.hits} == {RERANKED_PATH}
+    # `hits` is every cleared result, past the cap: what the recall budget may add (#550).
+    assert [h.memory.id for h in result.hits[: len(kept)]] == kept
+    assert _ids(h.memory for h in result.hits) == _ids(reversed(genuine)) + _ids(family)
 
 
 def test_a_family_memory_surfaces_semantically_at_fifty_genuine_when_no_genuine_clears(
@@ -191,7 +190,7 @@ def test_a_family_memory_surfaces_semantically_at_fifty_genuine_when_no_genuine_
     result = run_semantic_recall(store, tmp_path, _QUERY)
 
     assert result is not None and result.path == RERANKED_PATH
-    assert _ids([*result.full, *result.snippet]) == _ids(family)
+    assert _ids(result.standouts) == _ids(family)
     assert {h.path for h in result.hits} == {COSINE_PATH}
 
 
@@ -215,7 +214,7 @@ def test_a_reranked_family_memory_below_the_rerank_floor_is_not_rescued_by_its_c
     result = run_semantic_recall(store, tmp_path, _QUERY)
 
     assert result is not None
-    kept = _ids([*result.full, *result.snippet])
+    kept = _ids(result.standouts)
     assert family[1].id not in kept
     assert kept == _ids(reversed(genuine)) + _ids([family[0]]) + _ids(family[2:6])
 
@@ -240,8 +239,8 @@ def test_unreranked_genuine_memories_are_not_part_of_the_tail(
     result = run_semantic_recall(store, tmp_path, _QUERY)
 
     assert result is not None
-    assert _ids([*result.full, *result.snippet]) == _ids(genuine[:5]) + _ids(family)
-    assert set(_ids(genuine[5:])).isdisjoint(_ids([*result.full, *result.snippet]))
+    assert _ids(result.standouts) == _ids(genuine[:5]) + _ids(family)
+    assert set(_ids(genuine[5:])).isdisjoint(_ids(result.standouts))
 
 
 def test_no_tail_when_every_family_memory_was_reranked_and_the_cosine_floor_is_not_read(
@@ -285,7 +284,7 @@ def test_reranked_results_lead_even_when_their_scores_are_below_the_tail_cosines
     assert result is not None
     assert max(result.scores.values()) < min(result.tail_scores.values())
     assert [h.path for h in result.hits] == [RERANKED_PATH] * 5 + [COSINE_PATH] * 4
-    kept = _ids([*result.full, *result.snippet])
+    kept = _ids(result.standouts)
     assert kept[:5] == _ids(reversed(genuine)) + _ids(family[:2])
     assert kept[5:] == _ids(family[2:6])
 
@@ -305,7 +304,7 @@ def test_an_unexpected_tail_failure_keeps_the_reranked_results(
     result = run_semantic_recall(store, tmp_path, _QUERY)
 
     assert result is not None and result.path == RERANKED_PATH
-    assert _ids([*result.full, *result.snippet]) == _ids(reversed(genuine)) + _ids(family[:2])
+    assert _ids(result.standouts) == _ids(reversed(genuine)) + _ids(family[:2])
     assert result.tail_scores == {}
 
 
@@ -322,7 +321,7 @@ def test_a_cosine_floor_failure_keeps_the_reranked_results(
     result = run_semantic_recall(store, tmp_path, _QUERY)
 
     assert result is not None and result.path == RERANKED_PATH
-    assert _ids([*result.full, *result.snippet]) == _ids(reversed(genuine)) + _ids(family[:2])
+    assert _ids(result.standouts) == _ids(reversed(genuine)) + _ids(family[:2])
     assert result.tail_scores == {}
 
 
@@ -337,7 +336,7 @@ def test_a_missing_cosine_floor_keeps_the_reranked_results(
     result = run_semantic_recall(store, tmp_path, _QUERY)
 
     assert result is not None and result.path == RERANKED_PATH
-    assert _ids([*result.full, *result.snippet]) == _ids(reversed(genuine)) + _ids(family[:2])
+    assert _ids(result.standouts) == _ids(reversed(genuine)) + _ids(family[:2])
     assert result.tail_scores == {} and result.tail_scale is None
 
 
@@ -361,54 +360,6 @@ def test_the_family_tail_writes_no_calibration_row(
         "SELECT reranker_model_id FROM calibration_log"
     ).fetchall()
     assert [r["reranker_model_id"] for r in stamped] == ["fake-reranker"]
-
-
-# ---------------------------------------------------------------------------
-# The pure selection helpers
-# ---------------------------------------------------------------------------
-
-
-def _ranking(primary, tail=None, floor=1.0, tail_floor=0.5) -> GatedRanking:
-    tail_rank = (
-        GatedRanking(COSINE_PATH, COSINE_SCORE_SCALE, tail, tail_floor)
-        if tail is not None
-        else None
-    )
-    return GatedRanking(RERANKED_PATH, "normalized", primary, floor, tail=tail_rank)
-
-
-def test_gated_cleared_gates_each_segment_by_its_own_floor_and_keeps_segment_order() -> None:
-    gated = _ranking(
-        [("g1", 5.0), ("g2", 0.9), ("f1", 3.0)],  # 0.9 < 1.0 fails the rerank floor
-        [("t1", 0.9), ("t2", 0.3)],  # 0.9 < the rerank floor's number 1.0 but clears 0.5
-    )
-
-    assert gated_cleared(gated) == [
-        ("g1", 5.0, RERANKED_PATH),
-        ("f1", 3.0, RERANKED_PATH),
-        ("t1", 0.9, COSINE_PATH),
-    ]
-
-
-def test_select_gated_standouts_caps_at_nine_dropping_the_tail_first() -> None:
-    primary = [(f"g{i}", 5.0) for i in range(8)]
-    tail = [(f"t{i}", 0.9) for i in range(4)]
-
-    tiers = select_gated_standouts(_ranking(primary, tail))
-
-    assert tiers is not None
-    assert [*tiers.full_ids, *tiers.snippet_ids] == [f"g{i}" for i in range(8)] + ["t0"]
-    assert len(tiers.full_ids) == 5
-
-
-def test_select_gated_standouts_is_none_when_nothing_clears_its_own_floor() -> None:
-    assert select_gated_standouts(_ranking([("g", 0.5)], [("t", 0.4)])) is None
-
-
-def test_a_ranking_without_a_tail_gates_exactly_as_before() -> None:
-    gated = _ranking([("g", 5.0), ("f", 0.2)])
-
-    assert gated_cleared(gated) == [("g", 5.0, RERANKED_PATH)]
 
 
 # ---------------------------------------------------------------------------

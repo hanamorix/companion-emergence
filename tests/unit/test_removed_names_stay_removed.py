@@ -1027,7 +1027,7 @@ REMOVED: tuple[Removed, ...] = (
     # --- recall queues a re-check only for a memory opened in full (#650 bug round step 6, S72 (b)) ---------------------------
     Removed(
         names=("snippet_enqueue_ids", "snippet_ids"),
-        why="recall no longer queues a re-check for a snippet-surfaced memory (a snippet is bumped fractionally, not opened in full; invariant I5): the snippet id list, its parameter on `_bump_active_entries` and its flush went; only `open_memory`'s full-open ids are queued (`SemanticSurfacing.snippet_ids` in semantic_recall.py is another thing)",
+        why="recall no longer queues a re-check for a snippet-surfaced memory (a snippet is bumped fractionally, not opened in full; invariant I5): the snippet id list, its parameter on `_bump_active_entries` and its flush went; only `open_memory`'s full-open ids are queued",
         ref="#650 bug round step 6, S72 (b) (draft PR #655)",
         kind="code",
         scope=("brain/chat/prompt.py",),
@@ -1039,6 +1039,12 @@ REMOVED: tuple[Removed, ...] = (
         ref="#650 bug round step 7, S79 (draft PR #655)",
         kind="code",
         scope=("brain/attunement/detector.py",),
+    ),
+    Removed(
+        names=("FULL_INJECT_STANDOUT_MAX", "SemanticSurfacing", "_surfacing", "select_standouts", "select_gated_standouts", "gated_cleared"),
+        why="passive recall no longer splits the meaning results into fixed tiers (5 full of at most 9): the recall budget in prompt.py decides how many are shown and which in full",
+        ref="#550 (PR 1062)",
+        whole_word=True,
     ),
 )
 

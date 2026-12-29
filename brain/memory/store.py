@@ -729,7 +729,7 @@ CREATE TABLE IF NOT EXISTS calibration_log_retention_state (
 -- (not yet enough real labeled data — spec's outcome-based cold-start exit)
 -- from a real corpus-derived fit. WRITTEN by
 -- `brain.memory.floor_calibration.derive_and_persist_floor` (inc7, called
--- from the daily calibration tick); READ live by `select_standouts`
+-- from the daily calibration tick); READ live by `_reranked_ranking`
 -- (`brain/memory/semantic_recall.py`) and the reranker precision self-check
 -- (`brain/memory/reranker.py`) as of inc8's cutover — the bare
 -- `RERANK_FLOOR` constant this table replaces no longer exists. A model_id

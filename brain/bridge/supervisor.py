@@ -2943,7 +2943,7 @@ def _run_calibration_tick(
     bootstrap-CI stability gate this docstring used to describe here are
     REMOVED by that same revision, not merely superseded). F2a inc8 (#250
     §7/§8, this cutover) wired the derived floor into
-    ``select_standouts`` (``brain/memory/semantic_recall.py``) — read via
+    the rerank gate (``brain/memory/semantic_recall.py``) — read via
     ``store.get_reranker_floor`` live rather than the deleted
     ``semantic_recall.RERANK_FLOOR`` constant. This tick's own job stays
     unchanged: derive and WRITE the floor to ``memories.db`` (I1).

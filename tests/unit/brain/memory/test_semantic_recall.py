@@ -1,11 +1,10 @@
 """Tests for brain.memory.semantic_recall — Stage 3 (semantic-PRIMARY
-retrieval) + #231 RERANKER RE-ARCHITECTURE (floor-gated standout selection,
-replacing the cosine-era per-persona calibration/shape classifier).
+retrieval) + #231 RERANKER RE-ARCHITECTURE (floor-gated results, replacing
+the cosine-era per-persona calibration/shape classifier).
 
-Covers the pure floor-gating/surfacing-tier logic directly (cheap, exact
-boundary control at 5/6/9/10 candidates) and the candidate-pool builder's
-warm-up/scoring-safety/state-filter contract. The end-to-end #88 case, the
-surfacing tiers wired through the real recall block, and the recall-counter
+Covers the candidate-pool builder's warm-up/scoring-safety/state-filter
+contract and the floor read. The end-to-end #88 case, the full/snippet split
+wired through the real recall block, and the recall-counter
 tick semantics are covered as integration tests through
 `brain.chat.prompt._build_recall_block` in
 `tests/unit/brain/chat/test_semantic_primary_recall.py` — this file is the
@@ -29,11 +28,8 @@ from brain.memory.embedding_matrix import EmbeddingMatrix
 from brain.memory.embeddings import FakeEmbeddingProvider
 from brain.memory.reranker import ANCHOR_POOL, FakeRerankerProvider
 from brain.memory.semantic_recall import (
-    FULL_INJECT_STANDOUT_MAX,
-    MAX_STANDOUT_COUNT,
     build_semantic_candidate_pool,
     run_semantic_recall,
-    select_standouts,
 )
 from brain.memory.store import Memory, MemoryStore
 
@@ -45,12 +41,7 @@ _TEST_MODEL_ID = "fake-test-model"
 # length, so these tests used to seed an unrelated 384.
 _SEED_DIM = FakeEmbeddingProvider().embedding_dim()
 
-# F2a inc8 cutover: `select_standouts` takes the floor as an explicit
-# parameter now (no more module-level `RERANK_FLOOR`) — this is an
-# arbitrary reference value for the pure floor-gating unit tests below, with
-# no production significance (mirrors the deleted constant's numeric value
-# only for continuity with this file's existing test data, not because it
-# means anything here).
+# An arbitrary rerank floor, with no production significance.
 _TEST_FLOOR = -9.25
 # `FakeRerankerProvider().model_id()` is always this literal string
 # (`brain/memory/reranker.py`) — the model_id `run_semantic_recall`/
@@ -137,92 +128,6 @@ def _pad_to_rerank_minimum(store: MemoryStore, have: int) -> list[Memory]:
 
 def _fillers(store: MemoryStore) -> list[Memory]:
     return [m for m in store.list_active() if m.content.startswith(_FILLER_PREFIX)]
-
-
-# ---------------------------------------------------------------------------
-# select_standouts — floor filtering
-# ---------------------------------------------------------------------------
-
-
-def test_nothing_clears_the_floor_returns_none() -> None:
-    scored = [("a", _TEST_FLOOR - 5.0), ("b", _TEST_FLOOR - 1.0)]
-    assert select_standouts(scored, _TEST_FLOOR) is None
-
-
-def test_a_below_floor_candidate_never_enters_the_standout_set() -> None:
-    scored = [("a", _TEST_FLOOR + 1.0), ("b", _TEST_FLOOR - 0.01)]
-    tiers = select_standouts(scored, _TEST_FLOOR)
-    assert tiers is not None
-    assert tiers.full_ids == ["a"]
-    assert tiers.snippet_ids == []
-
-
-def test_a_score_exactly_at_the_floor_clears_it() -> None:
-    """The floor comparison is >=, not > — a candidate scoring exactly at
-    the floor counts as a standout, matching the pre-#231 classifier's own
-    `< calibration.floor` (strict) exclusion rule."""
-    scored = [("a", _TEST_FLOOR)]
-    tiers = select_standouts(scored, _TEST_FLOOR)
-    assert tiers is not None
-    assert tiers.full_ids == ["a"]
-
-
-# ---------------------------------------------------------------------------
-# select_standouts — boundary counts (5 / 6 / 9 / 10+)
-# ---------------------------------------------------------------------------
-
-
-def _above_floor_scores(n: int, *, top: float = 5.0, step: float = 0.5) -> list[float]:
-    """n scores, each clearing `_TEST_FLOOR` (the floor no longer cares
-    about the GAP between them — every above-floor candidate is a
-    standout)."""
-    return [top - i * step for i in range(n)]
-
-
-@pytest.mark.parametrize("n", [1, 5])
-def test_le_5_standouts_all_full(n: int) -> None:
-    scores = _above_floor_scores(n)
-    scored = [(f"m{i}", s) for i, s in enumerate(scores)]
-    tiers = select_standouts(scored, _TEST_FLOOR)
-    assert tiers is not None
-    assert tiers.full_ids == [f"m{i}" for i in range(n)]
-    assert tiers.snippet_ids == []
-
-
-@pytest.mark.parametrize("n", [6, 9])
-def test_6_to_9_standouts_top5_full_rest_snippet(n: int) -> None:
-    scores = _above_floor_scores(n)
-    scored = [(f"m{i}", s) for i, s in enumerate(scores)]
-    tiers = select_standouts(scored, _TEST_FLOOR)
-    assert tiers is not None
-    assert tiers.full_ids == [f"m{i}" for i in range(FULL_INJECT_STANDOUT_MAX)]
-    assert tiers.snippet_ids == [f"m{i}" for i in range(FULL_INJECT_STANDOUT_MAX, n)]
-
-
-def test_10_or_more_above_floor_caps_at_max_standout_count_not_lexical() -> None:
-    """#231 correction: the old cosine-era '10+ = clump -> lexical' bucket
-    is DROPPED. A trustworthy per-candidate reranker floor means 10+
-    above-floor candidates are 10+ genuinely relevant results -- capped at
-    MAX_STANDOUT_COUNT (top 5 full + 4 snippet), never demoted to the
-    lexical fallback."""
-    scores = _above_floor_scores(12)
-    scored = [(f"m{i}", s) for i, s in enumerate(scores)]
-    tiers = select_standouts(scored, _TEST_FLOOR)
-    assert tiers is not None
-    assert tiers.full_ids == [f"m{i}" for i in range(FULL_INJECT_STANDOUT_MAX)]
-    assert tiers.snippet_ids == [f"m{i}" for i in range(FULL_INJECT_STANDOUT_MAX, MAX_STANDOUT_COUNT)]
-    assert len(tiers.full_ids) + len(tiers.snippet_ids) == MAX_STANDOUT_COUNT
-
-
-def test_surfacing_tier_ids_are_in_reranker_selection_order() -> None:
-    """full/snippet ids come out highest-reranker-score-first — presentation
-    re-ordering is the CALLER's job (prompt.py), not this function's."""
-    scores = _above_floor_scores(6)
-    scored = [(f"m{i}", s) for i, s in enumerate(scores)]
-    tiers = select_standouts(scored, _TEST_FLOOR)
-    assert tiers is not None
-    assert tiers.full_ids == sorted(tiers.full_ids, key=lambda mid: -dict(scored)[mid])
-    assert tiers.snippet_ids == sorted(tiers.snippet_ids, key=lambda mid: -dict(scored)[mid])
 
 
 # ---------------------------------------------------------------------------
@@ -586,7 +491,7 @@ def test_calibration_log_write_failure_does_not_break_recall(
     result = run_semantic_recall(store, tmp_path, "any query")
 
     assert result is not None, "a calibration-log write failure must not fall back to lexical"
-    assert mem.id in [m.id for m in result.full]
+    assert mem.id in [m.id for m in result.standouts]
 
 
 # ---------------------------------------------------------------------------
@@ -623,7 +528,7 @@ def test_run_semantic_recall_uses_the_calibrated_floor_to_keep_a_candidate(
     result = run_semantic_recall(store, tmp_path, "any query")
 
     assert result is not None, "a score just above the SEEDED floor must surface, not abstain"
-    assert mem.id in [m.id for m in result.full]
+    assert mem.id in [m.id for m in result.standouts]
 
 
 def test_run_semantic_recall_uses_the_calibrated_floor_to_abstain(

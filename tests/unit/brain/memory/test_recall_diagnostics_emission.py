@@ -554,7 +554,7 @@ def _run_all_three(store: MemoryStore, persona: Path | None) -> dict[str, list[s
         persona_dir=persona,  # type: ignore[arg-type]
     )
     return {
-        "passive": [] if passive is None else [m.content for m in [*passive.full, *passive.snippet]],
+        "passive": [] if passive is None else [m.content for m in passive.standouts],
         "semantic": [m["content"] for m in semantic["memories"]],
         "semantic_mode": [semantic["mode"]],
         "lexical": [m["content"] for m in lexical["memories"]],

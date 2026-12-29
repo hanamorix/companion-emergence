@@ -365,13 +365,13 @@ def test_warmup_empty_vector_store_falls_back_to_lexical(tmp_path: Path) -> None
 
 
 # ---------------------------------------------------------------------------
-# 6-9 standout tier: top 5 full (full tick) + trailing snippet (fractional
+# Two thirds full (full tick) + trailing snippets (fractional
 # tick); a below-floor candidate that was RERANKED but never surfaced stays
 # unbumped (scoring must not tick the counter).
 # ---------------------------------------------------------------------------
 
 
-def test_6_standouts_top5_full_plus_one_snippet_with_correct_ticks(
+def test_6_standouts_two_thirds_full_with_correct_ticks(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     query = "target query"
@@ -422,16 +422,12 @@ def test_6_standouts_top5_full_plus_one_snippet_with_correct_ticks(
     block = _build_recall_block(store, query, persona_dir=tmp_path)
 
     ids = _display_ids(block)
-    assert len(ids) == 6, "5 full + 1 snippet == 6 rendered bullets"
+    assert len(ids) == 6, "4 full + 2 snippets == 6 rendered bullets"
     assert noise_mem.id not in ids, "the below-floor candidate never surfaces"
 
-    # Ranks 0-4 (the 5 highest-scored contents) are the full tier -> +1.0 each.
-    top5 = [m for m in mems if _rc(store, m.id) - before[m.id] == pytest.approx(1.0)]
-    assert len(top5) == 5, "exactly 5 memories get the full (+1.0) tick"
-
-    # Rank 5 is the lone snippet -> +0.8 (n_snip == 1 -> top amount).
-    snippet_mem = [m for m in mems if m not in top5][0]
-    assert _rc(store, snippet_mem.id) - before[snippet_mem.id] == pytest.approx(0.8)
+    # Ranks 0-3 are full (+1.0 each); ranks 4 and 5 are snippets (0.8, then 0.1).
+    ticks = [_rc(store, m.id) - before[m.id] for m in mems]
+    assert ticks == pytest.approx([1.0] * 4 + [0.8, 0.1])
 
     # The noise candidate was reranked (part of the pool) but never
     # selected — must not be bumped at all.
@@ -444,15 +440,14 @@ def test_6_standouts_top5_full_plus_one_snippet_with_correct_ticks(
 
 
 # ---------------------------------------------------------------------------
-# #231 correction: 10+ candidates ALL clearing the floor is capped at
-# MAX_STANDOUT_COUNT (top 5 full + 4 snippet) — NOT demoted to the lexical
-# fallback. The old cosine-era "bunched clump" bucket is gone: a
+# #231 correction: 10+ candidates ALL clearing the floor are shown as far as
+# the recall budget goes — NOT demoted to the lexical fallback. The old cosine-era "bunched clump" bucket is gone: a
 # trustworthy per-candidate reranker floor means 10+ above-floor candidates
 # are 10+ genuinely relevant results.
 # ---------------------------------------------------------------------------
 
 
-def test_10_or_more_standouts_caps_at_9_not_lexical_fallback(
+def test_10_or_more_standouts_fill_the_budget_not_lexical_fallback(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     query = "capped query"
@@ -489,11 +484,8 @@ def test_10_or_more_standouts_caps_at_9_not_lexical_fallback(
     block = _build_recall_block(store, query, persona_dir=tmp_path)
 
     ids = _display_ids(block)
-    assert len(ids) == 9, "capped at MAX_STANDOUT_COUNT (5 full + 4 snippet), not the lexical fallback's top-8"
-    # The 9 surfaced are the 9 HIGHEST-reranked (ranks 0-8), not an
-    # arbitrary/lexical selection.
-    expected_top9_ids = {m.id for m in mems[:9]}
-    assert set(ids) == expected_top9_ids
+    # The 9, then the 10th: the recall budget holds exactly one more of these equal bodies (#550).
+    assert ids == [m.id for m in mems[:10]]
     assert not {m.id for m in filler_mems} & set(ids), "the low-cosine padding never surfaces"
 
 

@@ -295,6 +295,12 @@ MONOLOGUE_MERGE_TYPES: frozenset[str] = frozenset({"monologue_trace", "monologue
 # paragraph's unreranked tail); S97 puts it below the keyword genuine hits.
 RECALL_RESULT_GROUP_ORDER: tuple[str, ...] = ("reranked_genuine", "reranked_family", "cosine_genuine", "keyword_genuine", "cosine_family", "keyword_family")  # fmt: skip
 
+# --- recall budget (#550) ---------------------------------------------------
+# The budget, in multiples of the longest body shown in full. The owner's value, tracked on #645.
+RECALL_BUDGET_LONGEST_MULTIPLE: int = 9
+# The share of the shown memories, from the top, that are in full (the owner's thirds).
+RECALL_FULL_SHARE: float = 2 / 3
+
 # --- cost-series window (name-recall fix S146) ------------------------------
 # Every measured cost series (the rerank, paragraph-embed, recall-setup,
 # paragraph-scan, keyword extra-words and name-matching timings) is a rolling

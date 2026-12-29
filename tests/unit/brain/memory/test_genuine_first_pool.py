@@ -237,7 +237,7 @@ def test_passive_recall_pool_is_the_genuine_then_the_plain_top_fifty_family(
     assert coarse_ids[:3] == _ids(genuine)
     assert coarse_ids[3:] == _ids(family[:CANDIDATE_POOL]), "family: the plain top 50, by cosine"
     assert result is not None and result.path == path
-    assert set(_ids(genuine)) <= set(_ids([*result.full, *result.snippet]))
+    assert set(_ids(genuine)) <= set(_ids(result.standouts))
 
 
 @pytest.mark.parametrize("path", ["cosine", "reranked"])
@@ -280,7 +280,7 @@ def test_a_family_memory_above_the_cosine_floor_still_surfaces_after_fifty_genui
     result = run_semantic_recall(store, tmp_path, _QUERY)
 
     assert result is not None and result.path == "cosine"
-    assert _ids([*result.full, *result.snippet]) == _ids(family)
+    assert _ids(result.standouts) == _ids(family)
 
 
 def test_the_tool_surfaces_the_same_family_memories_on_the_cosine_path(
@@ -372,7 +372,7 @@ def test_with_fifty_genuine_memories_the_rerank_prefix_holds_no_family_memory(
         f.content in call for call in rec.scored_calls() for f in family
     )
     assert result is not None and result.path == "reranked"
-    assert set(_ids([*result.full, *result.snippet])).isdisjoint(_ids(family))
+    assert set(_ids(result.standouts)).isdisjoint(_ids(family))
 
 
 def test_the_tool_removes_excluded_ids_before_the_cut_so_they_take_no_place_in_the_pool(

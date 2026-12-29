@@ -1,4 +1,4 @@
-"""semantic_recall.py — semantic-PRIMARY retrieval + option-4 surfacing.
+"""semantic_recall.py — semantic-PRIMARY retrieval.
 
 Stage 3 of the local-semantic-retrieval build
 (``~/.claude/plans/memory-dream-rework-semantic-retrieval-brief.md``,
@@ -64,17 +64,12 @@ This module owns:
     `reranker.rerank_for_recall`, its width fitted per message to the
     measured rerank cost on this host) and its no-rerank alternative
     (`rank_and_gate`: reranked path or cosine path, one gate per scale)
-  - the floor-gated standout selection (`select_standouts`,
-    `select_gated_standouts` for a reranked paragraph's cosine tail) — replaces
-    `classify_semantic_shape`'s cosine standout/clump judgment
-  - the surfacing-tier decision (which candidate ids are "full" vs
-    "snippet"). Rendering (actual body/snippet text, recall-counter ticks)
-    stays owned by ``brain.chat.prompt``, mirroring how it already
-    renders/bumps the lexical path — this module only decides WHICH ids go
-    in which bucket, in the path's own order (name-recall fix R3, spec §4:
-    genuine memories first, then the monologue family, each by the path's
-    score); the caller renders that order as it is (R4, plan P-11: no
-    presentation re-sort) with the keyword hits merged in below it.
+  - the floor-gated results, in the path's own order (name-recall fix R3,
+    spec §4: genuine memories first, then the monologue family, each by the
+    path's score). How many are shown, which in full, and their rendering and
+    recall-counter ticks stay owned by ``brain.chat.prompt``, which keeps
+    this order (R4, plan P-11: no presentation re-sort) with the keyword hits
+    merged in below it.
 
 Does NOT touch: the lexical/blend fallback itself (untouched, reused
 as-is), the embed-on-write / idle-backfill machinery (Stage 2, unaffected),
@@ -148,93 +143,10 @@ log = logging.getLogger(__name__)
 # branch (a separate, PERSISTED cold-start fit the tick itself computes and
 # writes, distinct from this module's transient, never-persisted bootstrap).
 #
-# `select_standouts` below takes the floor as an explicit parameter rather
-# than reading a module global — the call site (this module's
-# `run_semantic_recall`) is the one place with a `MemoryStore` and a
-# resolved runtime model_id in scope to look it up.
 
-# The largest standout cluster the surfacing rule ever recognises. NOT a
-# tunable, part of the fixed shape of the three-tier surfacing rule.
-# Corrected 2026-09-10 (Fixing finding (i)): the old cosine-era "10+ = clump
-# -> lexical" bucket is DROPPED — a trustworthy per-candidate reranker floor
-# means 10+ above-floor candidates are 10+ genuinely relevant results, not
-# an undifferentiated clump, so they're simply capped at this count instead
-# of demoted to the lexical fallback.
+# The most results of "today's list" (the meaning results merged with the word hits); the recall budget (#550) shows
+# more after it. The cosine calibration rows are cut at it too.
 MAX_STANDOUT_COUNT = 9
-
-# Surfacing-tier boundary (decision 5, option 4) — the fixed SHAPE of the
-# three-tier rule.
-FULL_INJECT_STANDOUT_MAX = 5  # <=5 clear standouts: all rendered in full
-
-
-@dataclass(frozen=True)
-class SemanticSurfacing:
-    """The surfacing-tier id split for a CONCLUSIVE (at least one
-    above-floor candidate) reranked result.
-
-    Both lists are in the path's own order, as handed to `select_standouts`
-    (name-recall fix R3: genuine memories by score, then monologue-family
-    memories by score) — the path decides membership and ranking of the
-    standout set, and the caller renders that order unchanged (name-recall
-    fix R4, plan P-11: the snippet tier is no longer re-sorted).
-    """
-
-    full_ids: list[str]
-    snippet_ids: list[str]
-
-
-def select_standouts(reranked_desc: list[tuple[str, float]], floor: float) -> SemanticSurfacing | None:
-    """Floor-gate a sorted-descending (memory_id, reranker_score) list into
-    surfacing tiers.
-
-    Replaces `classify_semantic_shape`'s cosine-era standout/clump judgment:
-    with a query-conditioned floor on the RERANKER score, every candidate is
-    judged on its OWN merit — there is no more "bunched clump" to detect via
-    a relative-gap scan. Every candidate whose score clears `floor` is a
-    standout.
-
-    `floor` (F2a inc8, #250 §7/§8 cutover) is the CALLER's resolved,
-    per-persona, per-runtime-model calibrated floor
-    (`MemoryStore.get_reranker_floor`) — this function stays a pure,
-    directly-testable comparison, same shape as before the cutover, only the
-    floor's SOURCE changed (out of scope per the spec: "F2a changes what the
-    floor IS ... not where/how it's consulted").
-
-    Returns ``None`` when NOTHING clears the floor — INCONCLUSIVE, the
-    caller falls back to lexical (matching `run_semantic_recall`'s existing
-    contract).
-
-    Tiers (decision 5, option 4 — UNCHANGED by this re-architecture, only
-    the score source and floor mechanism changed):
-      - <=5 standouts: all rendered in full.
-      - 6-9 standouts: top 5 full, the rest snippet.
-      - >=10 standouts: capped at `MAX_STANDOUT_COUNT` (top 5 full + 4
-        snippet) — NOT demoted to lexical (see that constant's docstring).
-
-    `reranked_desc` must already be in the path's final order (the caller's
-    job — this function trusts the ordering, mirroring the old
-    `classify_semantic_shape`/`surfacing_tiers` contract): sorted descending by
-    score, except that (name-recall fix R3, spec §4) `rank_and_gate` places
-    every genuine memory ahead of every monologue-family one, so the
-    `MAX_STANDOUT_COUNT` cut below never drops a floor-clearing genuine
-    memory while keeping a monologue-family one.
-    """
-    return _surfacing([(mid, score) for mid, score in reranked_desc if score >= floor])
-
-
-def _surfacing(standouts: list[tuple[str, float]]) -> SemanticSurfacing | None:
-    """The surfacing tiers of an already floor-cleared, already ordered list
-    (`select_standouts`, `select_gated_standouts`): `None` when empty,
-    otherwise the first `MAX_STANDOUT_COUNT` split 5 full / rest snippet."""
-    if not standouts:
-        return None
-    capped_ids = [mid for mid, _ in standouts[:MAX_STANDOUT_COUNT]]
-    if len(capped_ids) <= FULL_INJECT_STANDOUT_MAX:
-        return SemanticSurfacing(full_ids=capped_ids, snippet_ids=[])
-    return SemanticSurfacing(
-        full_ids=capped_ids[:FULL_INJECT_STANDOUT_MAX],
-        snippet_ids=capped_ids[FULL_INJECT_STANDOUT_MAX:],
-    )
 
 
 def build_semantic_candidate_pool(
@@ -292,13 +204,10 @@ class SemanticRecallResult:
     """A CONCLUSIVE semantic-primary recall — the caller renders this and
     skips the lexical fallback entirely for this turn.
 
-    `full` / `snippet` are Memory lists in the path's own order (name-recall
-    fix R3: genuine memories by score, then monologue-family memories by
-    score; `full` is the first five). `hits` is the SAME list as one ordered,
-    path- and paragraph-tagged sequence, DERIVED from `full` + `snippet` by
-    `run_semantic_recall` (a result built by hand leaves it empty). The
-    R4 prompt assembly reads `full` + `snippet` only, never `hits`, so there is
-    one source of truth.
+    `standouts` are the memories of the capped assembly
+    (`MAX_STANDOUT_COUNT`, guarantees kept); `hits` is every result that
+    cleared its pass mark, `standouts` among them, both in the search's group
+    order (a result built by hand may leave `hits` empty).
     `scores` maps memory_id -> reranker score for callers that want the raw
     number (tests, logging). NOTE: unlike the pre-#231 cosine-era version,
     `scores` only covers candidates that were actually scored (the
@@ -318,8 +227,7 @@ class SemanticRecallResult:
 
     Name-recall fix S82 (spec §4): a RERANKED result can also carry a cosine
     tail, the monologue-family candidates that got no rerank slot, gated by
-    the cosine floor and placed after every reranked result in `full` /
-    `snippet`. `path`, `scale`, `pass_mark` and `scores` describe the
+    the cosine floor and placed after every reranked result. `path`, `scale`, `pass_mark` and `scores` describe the
     result's own (primary) ranking only; the tail's raw cosine scores are in
     `tail_scores` (every examined tail candidate), its scale and cosine
     floor in `tail_scale` / `tail_pass_mark` (all `None` / empty without a
@@ -327,13 +235,8 @@ class SemanticRecallResult:
     surfaced it; the two scales' scores are never compared.
     """
 
-    full: list[Memory]
-    snippet: list[Memory]
+    standouts: list[Memory]
     scores: dict[str, float]
-    # Name-recall fix R3 (plan R3 row): the same standouts as ONE ordered list
-    # (`full` then `snippet`, the path's own order), each tagged with the path
-    # that scored it and the paragraph that produced it (diagnostics and R6's
-    # per-paragraph assembly; the R4 prompt assembly reads `full` + `snippet`).
     hits: list[SemanticHit] = field(default_factory=list)
     # Name-recall fix R2 (spec §2, C2c): which path produced this result, the
     # scale `scores` are on ('normalized' reranker scores or raw 'cosine') and
@@ -364,13 +267,13 @@ class SemanticRecallResult:
     guaranteed_ids: tuple[str, ...] = ()
 
     def grouped(self) -> list[tuple[Memory, str]]:
-        """`full` + `snippet` in order, each with its result group (spec §4,
-        S97): from its hit's path when `hits` has it, else from this result's
-        own `path` (a result built by hand)."""
+        """`standouts` in order, each with its result group (spec §4, S97):
+        from its hit's path when `hits` has it, else from this result's own
+        `path` (a result built by hand)."""
         path_of = {hit.memory.id: hit.path for hit in self.hits}
         return [
             (memory, result_group(path_of.get(memory.id, self.path), is_monologue_family(memory)))
-            for memory in [*self.full, *self.snippet]
+            for memory in self.standouts
         ]
 
 
@@ -499,10 +402,9 @@ class GatedRanking:
     fix R3, spec §4): every genuine memory by descending score, then every
     monologue-family memory by descending score. Scores are normalized
     reranker scores for the reranked path (the fitted prefix only), raw
-    cosine similarities for the cosine path (the whole coarse cut). The
-    caller applies `pass_mark` (`select_gated_standouts` for passive recall,
-    `gated_cleared` in the tool), both of which keep this order. Every
-    ranking is on ONE scale and gated only by that scale's `pass_mark`.
+    cosine similarities for the cosine path (the whole coarse cut). Every
+    ranking is on ONE scale and gated only by that scale's `pass_mark`
+    (`paragraph_result_groups`).
 
     `tail` (name-recall fix, spec §4, S82): on a reranked ranking, the
     monologue-family candidates that got no rerank slot, ranked by cosine and
@@ -526,30 +428,6 @@ class GatedRanking:
     # be gated (no rerank floor yet), since that rerank still used up part of
     # the message's 50 real candidates.
     real_width: int = 0
-
-
-def gated_cleared(gated: GatedRanking) -> list[tuple[str, float, str]]:
-    """`(memory_id, score, path)` for every result that clears its OWN scale's
-    floor, in the spec §4 final order for one paragraph: the ranking's own
-    results (genuine, then family), then its cosine tail's results. Scores of
-    the two segments are never compared."""
-    cleared = [(mid, score, gated.path) for mid, score in gated.ranked if score >= gated.pass_mark]
-    if gated.tail is not None:
-        cleared += [
-            (mid, score, gated.tail.path)
-            for mid, score in gated.tail.ranked
-            if score >= gated.tail.pass_mark
-        ]
-    return cleared
-
-
-def select_gated_standouts(gated: GatedRanking) -> SemanticSurfacing | None:
-    """`select_standouts` for a `GatedRanking` that may carry a cosine tail:
-    the cleared results of `gated_cleared` (each gated only by its own
-    scale's floor), tiered together, capped at `MAX_STANDOUT_COUNT` with the
-    tail last, so the cap drops tail results before any result of the
-    ranking's own scale. `None` when nothing clears."""
-    return _surfacing([(mid, score) for mid, score, _ in gated_cleared(gated)])
 
 
 def _log_calibration_row(
@@ -2036,12 +1914,9 @@ def run_semantic_recall(
         if search is None:
             return None
         assembled, guaranteed_ids = assemble_with_guarantees(search, MAX_STANDOUT_COUNT)
-        tiers = _surfacing([(hit.memory_id, hit.score) for hit in assembled])
-        if tiers is None:
+        if not assembled:
             return None
         pool = search.pool
-        full = [pool[mid][0] for mid in tiers.full_ids]
-        snippet = [pool[mid][0] for mid in tiers.snippet_ids]
         hits = [
             SemanticHit(
                 memory=pool[hit.memory_id][0],
@@ -2050,7 +1925,7 @@ def run_semantic_recall(
                 paragraph=hit.paragraph,
                 monologue_family=hit.monologue_family,
             )
-            for hit in assembled[: len(full) + len(snippet)]
+            for hit in assemble_paragraph_results(search, len(pool))
         ]
         # The legacy single-ranking fields describe the first query that has
         # a gated ranking (the only one on a one-paragraph message); every
@@ -2058,8 +1933,7 @@ def run_semantic_recall(
         primary = next(o.gated for o in search.outcomes if o.gated is not None)
         tail = primary.tail
         return SemanticRecallResult(
-            full=full,
-            snippet=snippet,
+            standouts=[pool[hit.memory_id][0] for hit in assembled],
             scores=dict(primary.ranked),
             hits=hits,
             path=primary.path,

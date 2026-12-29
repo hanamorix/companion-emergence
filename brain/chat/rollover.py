@@ -428,7 +428,7 @@ def maybe_weekly_rollover(
     # is REMOVED — the cold red-team proved deriving a cosine floor/gap from
     # the corpus's own inter-memory spread doesn't generalize. Replaced by a
     # cross-encoder reranker + a floor gate (brain/memory/semantic_recall.py's
-    # `select_standouts`) — originally a fixed module constant, cut over by
+    # `_reranked_ranking`) — originally a fixed module constant, cut over by
     # F2a inc8 (#250 §7/§8) to a floor the DAILY calibration tick derives and
     # persists (brain/memory/floor_calibration.py), so this rollover path
     # still needs no per-persona recalibration pass of its own here.
