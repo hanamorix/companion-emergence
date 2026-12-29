@@ -24,7 +24,6 @@ _RESULT_SUMMARY_MAX_CHARS = 140
 _LOG_FILENAME = "tool_invocations.log.jsonl"
 _MAX_LOG_BYTES = 1_000_000
 _REDACTED = "[REDACTED]"
-_OMITTED = "[OMITTED]"
 _SENSITIVE_KEYS = {
     # Original (P3 baseline) — content-shaped fields
     "content",
@@ -140,25 +139,27 @@ def log_invocation(
         a content HASH (deliberately non-identifying) and metadata, so — like
         ``monologue_text`` — it is written unconditionally, outside the
         privacy-mode branch, and NOT redacted. It is emitted in ``full`` /
-        ``redacted`` / ``metadata`` modes; only ``off`` (which skips all logging)
-        drops it. NEVER contains base64 / image bytes.
+        ``redacted`` / ``minimal`` modes. NEVER contains base64 / image bytes.
     origin:
         ``None`` for a brain-tools call made through this MCP server. The bridge
         passes ``"cli_builtin"`` for a Claude CLI built-in (WebSearch, WebFetch,
         ToolSearch, ...) it saw in the stream (#273). Metadata, written in every
-        mode but ``off``; ``_read_audit_lines_since`` skips such rows so they
-        stay audit-only.
+        mode; ``_read_audit_lines_since`` skips such rows so they stay
+        audit-only.
     """
     mode = _audit_mode(persona_dir)
-    if mode == "off":
-        return
-
     if mode == "full":
         safe_arguments: dict[str, Any] | str = arguments
         safe_summary = result_summary
-    elif mode == "metadata":
-        safe_arguments = _OMITTED
+    elif mode == "minimal":
+        # Only what the app reads back (#1074). Error text can quote paths and typed words.
+        safe_arguments = (
+            {k: v for k, v in arguments.items() if k == "capability"}
+            if name == "reach_for_capability"
+            else {}
+        )
         safe_summary = ""
+        error = None
     elif origin is not None:
         # A CLI built-in's schema is an open set the key denylist was never
         # sized for (TaskCreate.description, SendMessage.to, ...): keep the
