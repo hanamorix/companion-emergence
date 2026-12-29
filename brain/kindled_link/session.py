@@ -16,6 +16,7 @@ All functions take an explicit `now` datetime (no internal clock).
 from __future__ import annotations
 
 import hashlib
+import logging
 import secrets
 from datetime import datetime, timedelta
 
@@ -34,6 +35,8 @@ from brain.kindled_link.protocol import (
 )
 from brain.kindled_link.store import KindledLinkStore
 from brain.utils.time import lenient_utc
+
+logger = logging.getLogger(__name__)
 
 # Default TTL for session_open envelopes (7 days, matching the spec examples).
 _SESSION_OPEN_TTL = timedelta(days=7)
@@ -76,6 +79,7 @@ def renew_sessions(store: KindledLinkStore, identity: KindledIdentity, *, envelo
     while (session := store.get_active_session(peer_id)) is not None:
         store.end_session(peer_id, session["session_id"], now=now, cooldown_until=now)
     _renewed_for.add(case)
+    logger.info("kindled link: sessions with %s ended for a new one (%s)", peer_id, cause)
 
 
 def open_session(

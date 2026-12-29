@@ -671,7 +671,7 @@ class KindledLinkStore:
 
         Accepted edges (#838 B103, P4); those of the new session that follows are at `session.renew_sessions`:
         - a handshake from before, from a peer whose clock is ahead by more than its age here, gets in when a relay serves it
-          again: messages are lost until the peer writes on that session; no key or number is used again, nothing is disclosed;
+          again: messages are lost until the peer writes again; no key or number is used again, nothing is disclosed;
         - a peer whose clock is behind has its openings refused for that long, and with our clock ahead now, every peer's until
           that time; ours still work;
         - a link has to be made again when the peer's notice of its new key came while it was paused, when our key changes

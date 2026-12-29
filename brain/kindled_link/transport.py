@@ -148,9 +148,11 @@ def _handle_key_rotation_notice(
     # Idempotent: already applied
     if new_pub_hex == peer["identity_pub"]:
         return
-    # Rollback attack: new == previous key. Or the key of another peer we know: moving this one onto it would raise, and
-    # stop this poll and every later one.
-    if new_pub_hex == (peer.get("previous_identity_pub") or "") or store.get_peer(new_key_id) is not None:
+    if store.get_peer(new_key_id) is not None:  # another peer's: moving this one onto it would raise and stop every poll
+        log_transport(persona_dir, event="rotation_key_taken", peer_id=sender_id, now=now)
+        return
+    # Rollback attack: new == previous key
+    if new_pub_hex == (peer.get("previous_identity_pub") or ""):
         log_transport(
             persona_dir,
             event="rotation_rollback_rejected",

@@ -16,49 +16,50 @@ from brain.kindled_link.tick import run_kindled_link_tick
 
 
 class _Side:
-    """One kindled, and its relay client. Every look at the time is ten minutes after the last one, of any side."""
+    """One kindled. Every look at the time is ten minutes after the last one, of any side."""
 
-    time = datetime(2026, 12, 1, tzinfo=UTC)
+    time, boxes = datetime(2026, 12, 1, tzinfo=UTC), defaultdict(list)
 
-    def __init__(self, folder, boxes, name):
-        self.folder, self.boxes, self.name, self.sent = folder / name, boxes, name, []
+    def __init__(self, folder, name):
+        self.folder, self.name, self.sent = folder / name, name, []
         self.key, self.db = KindledIdentity(Ed25519PrivateKey.generate()), KindledLinkStore(":memory:")
-        self.id, self.rows = self.key.key_id, lambda sql: [tuple(row) for row in self.db._conn.execute(sql)]
-        self.rows(f"INSERT INTO local_identity VALUES ('relay_mailbox', '{name}')")
+        self.id, self.box = self.key.key_id, self.db.get_or_create_local_mailbox()
 
     def now(self):
         _Side.time += timedelta(minutes=10)
         return _Side.time
 
-    def knows(self, other, state, mailbox):
+    def knows(self, other, state="paired", box=None):
         self.db.upsert_peer(peer_id=other.id, identity_pub_hex=other.key.public_bytes.hex(), fingerprint=other.id,
-                            consent_state=state, relay_url="r", relay_mailbox=mailbox, now=self.now())  # fmt: skip
+                            consent_state=state, relay_url="r", relay_mailbox=box or other.box, now=self.now())  # fmt: skip
+
+    def push(self, envelope):
+        self.sent.append(envelope)
+        self.boxes[envelope["relay_mailbox"]].append(envelope)
 
     def tick(self, *served):
-        def push(envelope):
-            self.sent.append(envelope)
-            self.boxes[envelope["relay_mailbox"]].append(envelope)
-
-        items = [{"id": "1", "envelope": e} for e in [*served, *self.boxes.pop(self.name, [])]]
+        items = [{"id": "1", "envelope": e} for e in [*served, *self.boxes.pop(self.box, [])]]
         run_kindled_link_tick(
-            self.folder, store=self.db, identity=self.key, relay_client=Mock(push=push, fetch=lambda: items), now=self.now(),
-            provider=Mock(complete=lambda prompt: "hello"), config=Mock(kindled_link_enabled=True),
+            self.folder, store=self.db, identity=self.key, relay_client=Mock(push=self.push, fetch=lambda: items),
+            provider=Mock(complete=lambda prompt: "hello"), config=Mock(kindled_link_enabled=True), now=self.now(),
             throttle=Mock(should_yield=lambda: False, background_slot=lambda: nullcontext(True)),
             gate=Mock(review=lambda *a, **k: GateDecision(action="send")))  # fmt: skip
+
+    def rows(self, sql):
+        return [tuple(row) for row in self.db._conn.execute(sql)]
+
+    def links(self):
+        return self.rows("SELECT session_id, state FROM sessions") + self.rows("SELECT session_id FROM session_keys")
 
     def read(self):
         return len(self.rows("SELECT 1 FROM transcript WHERE direction = 'inbound'"))
 
-    def links(self):
-        return self.rows("SELECT peer_id, session_id, state FROM sessions UNION ALL SELECT peer_id, session_id, 1 FROM session_keys")
-
     def signed(self, to, session_id, nonce=None, point=None, days_ago=0, **fields):
         """A message, or with ``nonce`` an opening."""
-        at = self.now() - timedelta(days=days_ago)
-        point = point or protocol.generate_ephemeral().public_key().public_bytes_raw()
         envelope = protocol.build_session_open(
-            sender=self.key, recipient_key_id=to.id, relay_mailbox="", session_id=session_id, ephemeral_pub=point,
-            bootstrap_nonce=nonce or b"", sender_mailbox=self.name, now=at, ttl=timedelta(days=7)) | fields  # fmt: skip
+            sender=self.key, recipient_key_id=to.id, relay_mailbox="", session_id=session_id, sender_mailbox=self.box,
+            ephemeral_pub=point or protocol.generate_ephemeral().public_key().public_bytes_raw(), ttl=timedelta(days=7),
+            bootstrap_nonce=nonce or b"", now=self.now() - timedelta(days=days_ago)) | fields  # fmt: skip
         if nonce is None:
             del envelope["session_open"]
         return envelope | {"signature": protocol.sign_envelope(envelope, self.key)}
@@ -66,10 +67,9 @@ class _Side:
 
 @pytest.fixture
 def sides(tmp_path):
-    boxes = defaultdict(list)
-    a, b, c = (_Side(tmp_path, boxes, name) for name in "abc")
-    a.knows(b, "paired", "b")
-    b.knows(a, "paired", "a")
+    a, b, c = (_Side(tmp_path, name) for name in "abc")
+    a.knows(b)
+    b.knows(a)
     return a, b, c
 
 
@@ -93,7 +93,6 @@ def test_both_sides_read_each_other_again_after_a_repair(sides, monkeypatch, cas
     before = a.read(), b.read()
     for side in (a, b) * 2:
         side.tick()
-
     assert a.read() >= before[0] + 2 and b.read() >= before[1] + 2
     assert (a.db.get_session_key(b.id, old) is None) == (case != "opening of an older version")
     numbers = [(e["session_id"], e["sender_key_id"], e["sequence"]) for e in a.sent + b.sent if "ciphertext" in e]
@@ -103,12 +102,12 @@ def test_both_sides_read_each_other_again_after_a_repair(sides, monkeypatch, cas
 def test_only_an_unusable_envelope_of_the_paired_peer_renews_the_session_and_once(sides):
     a, b, c = sides
     a.db.hold_links(a.now())
-    a.knows(b, "paired", "b")
-    a.knows(c, "paired", "b")  # a third kindled that gives b's mailbox as its own
+    a.knows(b)
+    a.knows(c, box=b.box)  # a third kindled that gives b's mailbox as its own
     for side in (a, b) * 2:
         side.tick()
     to_c = next(e for e in a.sent if e["recipient_key_id"] == c.id)
-    a.knows(c, "pending_remote", "b")  # from here on a half-made link
+    a.knows(c, "pending_remote")  # from here on a half-made link
     a.db.create_session(c.id, "ks_c", a.now())
     links, read, good = a.links(), a.read(), a.db.get_active_session(b.id)["session_id"]
     a.tick(
