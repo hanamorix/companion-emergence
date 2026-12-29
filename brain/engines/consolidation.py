@@ -36,10 +36,12 @@ from typing import Any, NamedTuple
 import numpy as np
 
 from brain import prompt_strings
+from brain.bridge import cli_throttle
 from brain.bridge.cli_throttle import ThrottleDeferred
 from brain.bridge.provider import judge_session
 from brain.dev_constants import MONOLOGUE_MERGE_TYPES
 from brain.emotion import engine
+from brain.emotion.engine_utils import day_of
 from brain.emotion.vocabulary import canonical_name
 from brain.health.json_io import append_jsonl
 from brain.ingest.emotion_tagger import EmotionTagger, make_emotion_tagger, tag_if_feelingless
@@ -63,6 +65,7 @@ from brain.utils.failure_scope import ServiceCallFailed, settle_scope
 from brain.utils.file_lock import file_lock
 from brain.utils.llm_output import find_json_object_block
 from brain.utils.log_throttle import warn_throttled
+from brain.utils.time import lenient_utc
 
 logger = logging.getLogger(__name__)
 
@@ -292,7 +295,7 @@ def run_consolidation(
         degrades to the no-op fallback (importance unchanged) — mirrors the
         classifier's degrade-to-`_promote_all_classifier` pattern.
     emotion_tagger: tags a memory that is written without feelings (`tag_if_feelingless`): a promoted candidate, a merge
-        target, a recalled row. None (default) builds the provider-backed tagger when `provider` is given; with neither,
+        target, a re-read row. None (default) builds the provider-backed tagger when `provider` is given; with neither,
         no memory is tagged and no model call is made.
     """
     persona_dir = Path(persona_dir)
@@ -353,26 +356,21 @@ def _run_locked(
     claim = pending.claim()
     batch = claim.entries
 
-    # Change 3: split out existing-memory re-appraise items BEFORE the normal
+    # Change 3: split out the items about existing memories BEFORE the normal
     # Pass-1/Pass-2 candidate pipeline — they are not candidates (no dedup,
-    # no promotion), just an in-place importance UPDATE on an already-committed
-    # row. `result.batch` counts only true candidates, matching its pre-Change-3
-    # meaning.
+    # no promotion). `result.batch` counts only true candidates, matching its
+    # pre-Change-3 meaning.
     reappraise_entries = [e for e in batch if _is_reappraise_item(e)]
-    candidate_entries = [e for e in batch if not _is_reappraise_item(e)]
+    reread_entries = [e for e in batch if e.get("_route") == "reread_importance"]
+    candidate_entries = [e for e in batch if e.get("_route") not in ("reappraise_importance", "reread_importance")]
 
     result = ConsolidationResult(batch=len(candidate_entries))
-    if reappraise_entries and _handle_reappraisals(
-        store, persona_dir, pending, claim, reappraise_entries, reappraiser or _noop_reappraiser, result, emotion_tagger
-    ):
-        claim.close()
-        return result
-    if not candidate_entries:
-        claim.close()
-        return result
+    showing_failed = bool(reappraise_entries) and _handle_reappraisals(
+        store, persona_dir, pending, claim, reappraise_entries, reread_entries, result
+    )
 
     candidates: list[tuple[dict, Memory]] = []
-    for entry in candidate_entries:
+    for entry in [] if showing_failed else candidate_entries:
         try:
             candidates.append((entry, Memory.from_dict(entry)))
         except (KeyError, ValueError, TypeError):
@@ -454,6 +452,10 @@ def _run_locked(
             links.link(store, hebbian, new_id, links.most_alike(store, hebbian, new_id))
         except Exception:  # noqa: BLE001 — a saved memory without links is a smaller loss than an aborted tick
             logger.warning("consolidation gate: no links by meaning for id=%s", new_id, exc_info=True)
+    # After the candidates and their links, so new memories never wait for a re-read.
+    _handle_rereads(
+        store, persona_dir, pending, claim, reread_entries, reappraiser or _noop_reappraiser, result, emotion_tagger
+    )
     claim.close()  # last: its files can be held by another program (Windows), and that must not cost the links
     return result
 
@@ -592,6 +594,8 @@ def _settle_failed_item_inner(
         # Rebuilt from the ORIGINAL entry, not `cand`: `_dispatch` may already have changed the in-memory candidate (a
         # `correction_of` set before the failed `store.create`), and the next run must judge it afresh (#470 review).
         pending.enqueue(Memory.from_dict(entry), source=source)
+    elif entry.get("_route") == "reread_importance":
+        pending.enqueue_reread(entry)  # its own stamp: the showing's shape would fade it again with nothing shown
     else:
         pending.enqueue_reappraisal(str(entry.get("memory_id")), source=source)
     logger.warning(
@@ -913,10 +917,9 @@ def _make_haiku_reappraiser(sessions: _JudgeSessions, persona_dir: Path | None =
     journal entry keeps or raises its importance, a past-due appointment
     (Roy's jury-duty case) drops. It reads the WHOLE memory (the old
     first-400-character cut is gone, spec §5) and also returns the names found in
-    it. Output is clamped [0, 10] by the caller (`_handle_reappraisals`) via the
-    shared `clamp_importance`. On any parse/provider failure the fallback is the
-    memory's CURRENT importance with no names (a no-op) — never a crash, never a
-    ratchet.
+    it. Output is clamped [0, 10] by the caller (`_handle_rereads`) via the
+    shared `clamp_importance`. An unusable reply leaves the CURRENT importance
+    with no names; a failed call raises, so the caller keeps the item.
 
     The memory goes in its <memory> fence after a KNOWN NAMES line: the display
     forms of the persona's listed names that occur in it (``[]`` without a persona
@@ -925,15 +928,9 @@ def _make_haiku_reappraiser(sessions: _JudgeSessions, persona_dir: Path | None =
     prompt = _REAPPRAISER_PROMPT
 
     def _reappraise(memory: Memory) -> Reappraisal:
-        try:
-            offered = listed_display_forms(persona_dir, memory.content)
-            raw = sessions.generate(prompt, _reappraiser_user_message(memory, offered))
-            return _parse_reappraisal(raw, memory.importance)
-        except ThrottleDeferred:
-            raise  # "not now" (expired login, shutdown): the item is retried, not consumed unchanged (#473)
-        except Exception:  # noqa: BLE001 — a provider fault must not lose the row
-            logger.warning("consolidation Haiku reappraise failed; importance unchanged")
-            return Reappraisal(memory.importance)
+        offered = listed_display_forms(persona_dir, memory.content)
+        raw = sessions.generate(prompt, _reappraiser_user_message(memory, offered))
+        return _parse_reappraisal(raw, memory.importance)
 
     return _reappraise
 
@@ -944,33 +941,17 @@ def _handle_reappraisals(
     pending: PendingQueue,
     claim: ClaimedBatch,
     entries: list[dict],
-    reappraiser: Reappraiser,
+    rereads: list[dict],
     result: ConsolidationResult,
-    emotion_tagger: EmotionTagger | None = None,
 ) -> bool:
-    """Process Change-3 existing-memory re-appraise items: load the target
-    row, compute a new importance (and names) via the injectable `reappraiser`,
-    and UPDATE it in place (never an INSERT — C3.1).
+    """Process the showing items (a memory opened in full), with no model call.
 
-    A row missing at the read (already gone before this tick) or hard-deleted
-    between the read and the write (a concurrent forgetting LOSE, or a delete
-    triggered mid-appraisal) is skipped: no resurrection, no crash (C3.2).
-    The `store.update` call is wrapped in `try/except KeyError`, mirroring
-    the merge-dispatch idiom above (`_dispatch`'s `verdict == "merge"` branch).
-
-    The names the reappraiser found are written to the known-names list only
-    after the importance update succeeded (P-18), fail-soft. Before that, its
-    ``not_names`` remove listed names (S105): only a name that is listed, occurs
-    in this memory's text (the matcher, entry-side rules), and is not also in its
-    ``names``; the write itself never removes a name the kindled added, and puts
-    each removed name on the rejects list (S135).
-
-    Once the emotion engine is live, a re-appraised row also has its emotions rewritten at their faded values and its
-    ``created_at`` set to now (`_write_back_faded_emotions`): remembering a memory restarts its fading. The date it had before
-    the reset goes to the start of its text first, unless it is already there.
+    Once the emotion engine is live, the row has its emotions rewritten at their faded values and its ``created_at`` set to
+    now (`_write_back_faded_emotions`): remembering a memory restarts its fading. Its re-read is then queued, unless one of
+    ``rereads`` already covers this memory. A row that is gone is settled (no resurrection, C3.2).
 
     Each item runs in its own try (#459): a failure is settled by `_settle_failed_item`, and True is returned when the pass
-    must end (an environment failure or a deferred call); the unsettled items stay in the processing file.
+    must end (an environment failure); the unsettled items stay in the processing file.
     """
     for entry in entries:
         try:
@@ -980,33 +961,10 @@ def _handle_reappraisals(
                 claim.settle(entry)
                 continue
             memory = store.get(memory_id, bump=False)
-            if memory is None:
-                claim.settle(entry)
-                continue  # already gone — no resurrection
-            try:
-                appraisal = reappraiser(memory)
-                # Attribute access inside the same try: a reappraiser that returns a
-                # bare number is skipped with a log line, as before.
-                new_importance = appraisal.importance
-                names = appraisal.names
-                not_names = getattr(appraisal, "not_names", ())
-            except ThrottleDeferred:
-                raise  # "not now": the item is not consumed (#473)
-            except Exception:  # noqa: BLE001 — a reappraiser fault must not lose the batch
-                logger.exception("consolidation gate: reappraiser raised; skipping")
-                claim.settle(entry)
-                continue
-            try:
-                store.update(memory_id, importance=clamp_importance(new_importance))
-            except KeyError:
-                # Deleted between the read above and this write — absorbed, not
-                # raised (finding #3).
-                claim.settle(entry)
-                continue
-            result.reappraised += 1
-            _write_back_faded_emotions(store, persona_dir, memory, emotion_tagger)
-            _remove_not_names(persona_dir, memory, names, not_names)
-            _admit_extracted_names(persona_dir, names, list_source="reappraiser", label="reappraiser")
+            if memory is not None:
+                _write_back_faded_emotions(store, persona_dir, memory)
+                if not any(r.get("memory_id") == memory_id for r in rereads):
+                    pending.enqueue_reread(entry)
             claim.settle(entry)
         except Exception as exc:  # noqa: BLE001 — settled per item
             if _settle_failed_item(store, pending, persona_dir, claim, entry, None, "reappraise", exc, result):
@@ -1014,15 +972,77 @@ def _handle_reappraisals(
     return False
 
 
+def _handle_rereads(
+    store: MemoryStore,
+    persona_dir: Path,
+    pending: PendingQueue,
+    claim: ClaimedBatch,
+    entries: list[dict],
+    reappraiser: Reappraiser,
+    result: ConsolidationResult,
+    emotion_tagger: EmotionTagger | None = None,
+) -> None:
+    """The once-a-day re-read of shown memories: once the showing's local day has ended and while the chat is idle, tag a
+    memory still without feelings, then re-rate its importance and names in place (never an INSERT, C3.1). No fade, no date.
+
+    The names the reappraiser found are written to the known-names list only
+    after the importance update succeeded (P-18), fail-soft. Before that, its
+    ``not_names`` remove listed names (S105): only a name that is listed, occurs
+    in this memory's text (the matcher, entry-side rules), and is not also in its
+    ``names``; the write itself never removes a name the kindled added, and puts
+    each removed name on the rejects list (S135).
+
+    An item left unsettled waits for a later run. A failed call or environment failure queues it again behind the others
+    and ends the re-reads of this run; a re-read that always fails is tried once in each quiet run, with no end.
+    """
+    for entry in entries:
+        try:
+            stamp = lenient_utc(entry.get("_enqueued_at"))  # none or unreadable: due
+            if stamp is not None and day_of(stamp) == day_of(datetime.now(UTC)):
+                continue
+            if not cli_throttle.is_chat_idle():
+                return
+            memory_id = entry.get("memory_id")
+            if not memory_id or not isinstance(memory_id, str):
+                logger.warning("consolidation gate: dropping unparseable re-read item")
+                claim.settle(entry)
+                continue
+            memory = store.get(memory_id, bump=False)
+            if memory is None:
+                claim.settle(entry)
+                continue
+            _tag_feelingless_soft(store, emotion_tagger, memory_id, "re-read", memory)
+            try:
+                appraisal = reappraiser(memory)
+            except ThrottleDeferred:
+                raise  # "not now": the item is not consumed (#473)
+            except Exception as exc:
+                raise ServiceCallFailed(f"reappraiser call failed: {type(exc).__name__}: {exc}") from exc
+            try:
+                store.update(memory_id, importance=clamp_importance(appraisal.importance))
+            except KeyError:
+                # Deleted between the read above and this write — absorbed, not
+                # raised (finding #3).
+                claim.settle(entry)
+                continue
+            result.reappraised += 1
+            _remove_not_names(persona_dir, memory, appraisal.names, getattr(appraisal, "not_names", ()))
+            _admit_extracted_names(persona_dir, appraisal.names, list_source="reappraiser", label="reappraiser")
+            claim.settle(entry)
+        except Exception as exc:  # noqa: BLE001 — settled per item
+            if _settle_failed_item(store, pending, persona_dir, claim, entry, None, "reread", exc, result):
+                return
+
+
 def _tag_feelingless_soft(
     store: MemoryStore, tagger: EmotionTagger | None, memory_id: str, site: str, memory: Memory | None = None
 ) -> None:
     """`tag_if_feelingless` as a gate step that never fails the item: any failure (the tagger's deferred call included) leaves the
     row untagged and is logged, and the gate carries on and settles the item as it would have, so a row that is already written is
-    never judged, merged or faded again (a retried merge would merge a second time). The row is tried again at its next recall,
+    never judged, merged or faded again (a retried merge would merge a second time). The row is tried again at its next re-read,
     and a deferred call ends the pass at the judge's own next call.
 
-    ``memory`` is the row when the caller holds it (the promoted candidate, the recalled row); without it the row is read as the
+    ``memory`` is the row when the caller holds it (the promoted candidate, the re-read row); without it the row is read as the
     gate's other maintenance reads are (no recall bump), inside the same fail-soft step, and a row gone since the write is left alone.
     """
     if tagger is None:
@@ -1044,24 +1064,17 @@ def _tag_feelingless_soft(
         )
 
 
-def _write_back_faded_emotions(
-    store: MemoryStore, persona_dir: Path, memory: Memory, emotion_tagger: EmotionTagger | None = None
-) -> None:
+def _write_back_faded_emotions(store: MemoryStore, persona_dir: Path, memory: Memory) -> None:
     """The temp-gate write-back, once the engine is live: the row's emotions become their faded values and its ``created_at``
     becomes now, in one store write (`refresh_faded_emotions`, no hook), which also puts the date the row had before the reset at
     the start of its text when it is not there yet. Every memory type and state, a row without emotions included (its
-    ``created_at`` is still reset). Runs after the importance update committed.
+    ``created_at`` is still reset).
 
-    A row without emotions is tagged first (`tag_if_feelingless`), before the engine-live return, so a persona whose engine is not
-    live is tagged too, and the re-read below and the refresh carry the tags.
-
-    The row is read again here, because ``memory`` was loaded before the re-appraiser's model call and another write may have
-    put emotions onto the row since; the faded values come from that fresh row, with the importance the memory had
-    BEFORE this re-appraisal (it faded under that one until now). A failure is logged and the row is left as it was: the item is
-    neither requeued nor settled as failed, so the outer per-item handler never sees it. A row whose stored emotion the read leaves
-    out is skipped the same way (logged, left as it was), because the write replaces the row's whole map.
+    The row is read again here and the faded values come from that fresh row, with ``memory``'s importance. A failure is logged
+    and the row is left as it was: the item is neither requeued nor settled as failed, so the outer per-item handler never sees
+    it. A row whose stored emotion the read leaves out is skipped the same way (logged, left as it was), because the write
+    replaces the row's whole map.
     """
-    _tag_feelingless_soft(store, emotion_tagger, memory.id, "recall write-back", memory)
     try:
         live_engine = engine.engine_for(persona_dir)
         if not live_engine.is_live():
@@ -1073,8 +1086,8 @@ def _write_back_faded_emotions(
         # The engine's one read: faded, held to 0-10, canonical names. `refresh_faded_emotions` replaces the row's whole map, so a
         # stored name the read leaves out (a value that is not a finite number, or a fade that failed, with a warning from the
         # read) would be deleted: that row is skipped and its stored values stay, as when a fade failed before. Two spellings of
-        # one name that the read pools into one are not missing. A skipped row keeps its unfaded values with the importance
-        # committed above, so they fade later under that new importance from the row's old `created_at`.
+        # one name that the read pools into one are not missing. A skipped row keeps its unfaded values, so after its re-read
+        # they fade under the new importance from the row's old `created_at`.
         faded = dict(live_engine.memory_feelings(row).feelings)
         if any(canonical_name(name) not in faded for name in store.stored_emotion_names(row)):
             logger.warning(
@@ -1083,7 +1096,7 @@ def _write_back_faded_emotions(
             return
         store.refresh_faded_emotions(memory.id, faded, datetime.now(UTC))
     except Exception:  # noqa: BLE001
-        # A lost write-back costs one refresh; the importance update has already committed.
+        # A lost write-back costs one refresh.
         logger.error(
             "consolidation gate: temp-gate write-back failed for memory %s; row left as it was", memory.id, exc_info=True
         )

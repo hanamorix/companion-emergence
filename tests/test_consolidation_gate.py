@@ -1056,12 +1056,10 @@ def test_e5_live_merge_archives_the_pre_merge_emotions(persona, emotion_engine_s
 # --- the temp-gate write-back ---------------------------------------------------------------------------
 
 
-def _reappraise_run(tmp, store, mem, *, new_importance=7.25, reappraiser=None):
-    from brain.memory.pending import PendingQueue
-
+def _reappraise_run(tmp, store, mem):
+    """One gate run over a showing of `mem`: the write-back, and no re-rating until a later day."""
     PendingQueue(tmp).enqueue_reappraisal(mem.id, source="recall")
-    fake = reappraiser or (lambda m: Reappraisal(new_importance))
-    return run_consolidation(store, persona_dir=tmp, reappraiser=fake)
+    return run_consolidation(store, persona_dir=tmp)
 
 
 def _count_refresh_calls(monkeypatch):
@@ -1107,17 +1105,16 @@ def test_e5_write_back_writes_faded_values_and_a_new_created_at(
 
     res = _reappraise_run(tmp, store, mem)
 
-    assert res.reappraised == 1
+    assert res.reappraised == 0
     got = store.get(mem.id, bump=False)
     assert got._stored_emotions == {"joy": 3.5, "trust": 1.25}
     assert got.created_at == _FIXED_NOW
     assert _raw(store, mem.id, "created_at")[0] == "2031-05-06T07:08:09+00:00"
-    assert got.importance == pytest.approx(7.25)
+    assert got.importance == pytest.approx(3.0)
     assert got._stored_peak == pytest.approx(8.0)
     # The write-back's own read of the row is a maintenance read, not an access.
     assert got.recall_count == 0.0
     assert got.last_accessed_at is None
-    # Faded from the memory as it was loaded: the importance BEFORE this re-appraisal.
     assert seen_importance == [3.0, 3.0]
     assert emotion_engine_stub.recorded_calls == []  # no hook
     _assert_probe_can_see_hooks(store, emotion_engine_stub)
@@ -1133,8 +1130,7 @@ def test_e5_write_back_includes_rows_of_every_state(persona, emotion_engine_stub
     store._conn.execute(f"UPDATE memories SET {column} = ? WHERE id = ?", (value, mem.id))
     store._conn.commit()
     emotion_engine_stub.faded[(mem.id, "joy")] = 2.0
-    res = _reappraise_run(tmp, store, mem)
-    assert res.reappraised == 1
+    _reappraise_run(tmp, store, mem)
     got = store.get(mem.id, bump=False)
     assert got._stored_emotions == {"joy": 2.0}
     assert got.created_at == _FIXED_NOW
@@ -1148,13 +1144,11 @@ def test_e5_write_back_for_a_memory_with_empty_emotions_resets_created_at_only(
     monkeypatch.setattr(consolidation, "datetime", _FixedDatetime)
     mem = _mem("a quiet fact", "conversation", importance=3.0)
     store.create(mem, fold=False)
-    res = _reappraise_run(tmp, store, mem)
-    assert res.reappraised == 1
+    _reappraise_run(tmp, store, mem)
     got = store.get(mem.id, bump=False)
     assert got._stored_emotions == {}
     assert got.created_at == _FIXED_NOW
     assert got._stored_peak == 0.0
-    assert got.importance == pytest.approx(7.25)
 
 
 def test_e5_not_live_writes_nothing_back(persona, emotion_engine_stub, monkeypatch):
@@ -1171,10 +1165,8 @@ def test_e5_not_live_writes_nothing_back(persona, emotion_engine_stub, monkeypat
     monkeypatch.setattr(
         emotion_engine_stub, "faded_value", lambda m, e: faded_asked.append(e) or real_faded(m, e)
     )
-    res = _reappraise_run(tmp, store, mem)
-    assert res.reappraised == 1
+    _reappraise_run(tmp, store, mem)
     got = store.get(mem.id, bump=False)
-    assert got.importance == pytest.approx(7.25)  # the importance update still happens
     assert got._stored_emotions == before._stored_emotions
     assert got.created_at == before.created_at
     assert got.content == before.content  # no date added when not live
@@ -1208,13 +1200,10 @@ def test_e5_a_raising_write_back_is_logged_and_leaves_the_row_alone(
     assert got._stored_emotions == before._stored_emotions
     assert got.created_at == before.created_at
     assert got.content == before.content
-    assert got.importance == pytest.approx(7.25)  # the importance update stands
-    assert res.reappraised == 1
     assert res.failed == 0
     assert not list(tmp.glob("*quarantine*"))
-    # Settled, not requeued: a second pass has nothing to do.
-    again = run_consolidation(store, persona_dir=tmp, reappraiser=lambda m: Reappraisal(1.0))
-    assert again.reappraised == 0
+    # The showing is settled, not requeued: a second pass writes nothing back.
+    run_consolidation(store, persona_dir=tmp)
     assert attempts == [mem.id]
 
 
@@ -1241,140 +1230,7 @@ def test_e5_a_failing_faded_value_is_logged_and_nothing_is_written(
     assert got._stored_emotions == before._stored_emotions
     assert got.created_at == before.created_at
     assert got.content == before.content
-    assert got.importance == pytest.approx(7.25)
     assert res.failed == 0
-
-
-def test_e5_no_write_back_when_the_importance_update_fails(persona, emotion_engine_stub, monkeypatch):
-    from brain.memory.store import MemoryStore
-
-    tmp, store, _heb, _queue = persona
-    emotion_engine_stub.live = True
-    refreshed = _count_refresh_calls(monkeypatch)
-    _control_write_back_is_seen(tmp, store, emotion_engine_stub, refreshed)
-    mem = _mem("Bob's address", "conversation", emotions={"joy": 8.0}, importance=3.0)
-    store.create(mem, fold=False)
-    real_update = MemoryStore.update
-
-    def failing_importance_update(self, memory_id, **fields):
-        if memory_id == mem.id and "importance" in fields:
-            raise RuntimeError("the importance update failed")  # not a KeyError: the row still exists
-        return real_update(self, memory_id, **fields)
-
-    monkeypatch.setattr(MemoryStore, "update", failing_importance_update)
-    res = _reappraise_run(tmp, store, mem)
-    assert res.reappraised == 0
-    assert refreshed == []  # the write-back never ran: the row survives, so only the ORDER keeps it from writing
-
-
-def test_e5_no_write_back_when_the_row_is_gone_before_the_importance_update(
-    persona, emotion_engine_stub, monkeypatch
-):
-    tmp, store, _heb, _queue = persona
-    emotion_engine_stub.live = True
-    refreshed = _count_refresh_calls(monkeypatch)
-    _control_write_back_is_seen(tmp, store, emotion_engine_stub, refreshed)
-    mem = _mem("Bob's address", "conversation", emotions={"joy": 8.0}, importance=3.0)
-    store.create(mem, fold=False)
-
-    def deleting_reappraiser(m):
-        store._conn.execute("DELETE FROM memories WHERE id = ?", (m.id,))
-        store._conn.commit()
-        return Reappraisal(5.0)
-
-    res = _reappraise_run(tmp, store, mem, reappraiser=deleting_reappraiser)
-    assert res.reappraised == 0
-    assert refreshed == []
-
-
-def test_e5_a_row_deleted_right_after_the_importance_update_writes_nothing(
-    persona, emotion_engine_stub, monkeypatch, caplog
-):
-    from brain.memory.store import MemoryStore
-
-    tmp, store, _heb, _queue = persona
-    emotion_engine_stub.live = True
-    refreshed = _count_refresh_calls(monkeypatch)
-    _control_write_back_is_seen(tmp, store, emotion_engine_stub, refreshed)
-    mem = _mem("Bob's address", "conversation", emotions={"joy": 8.0}, importance=3.0)
-    store.create(mem, fold=False)
-    real_update = MemoryStore.update
-
-    def update_then_delete(self, memory_id, **fields):
-        real_update(self, memory_id, **fields)
-        if memory_id == mem.id:
-            self._conn.execute("DELETE FROM memories WHERE id = ?", (memory_id,))
-            self._conn.commit()
-
-    monkeypatch.setattr(MemoryStore, "update", update_then_delete)
-    with caplog.at_level(logging.ERROR, logger="brain.engines.consolidation"):
-        res = _reappraise_run(tmp, store, mem)
-    assert res.reappraised == 1
-    assert res.failed == 0
-    assert refreshed == []  # the re-read found no row: nothing to write
-    assert not [r for r in caplog.records if r.levelno >= logging.ERROR]
-
-
-def test_e5_an_emotions_write_during_the_reappraiser_call_is_kept(
-    persona, emotion_engine_stub, monkeypatch
-):
-    tmp, store, _heb, _queue = persona
-    emotion_engine_stub.live = True
-    monkeypatch.setattr(consolidation, "datetime", _FixedDatetime)
-    mem = _mem("Bob's address", "conversation", importance=3.0)  # loaded with no emotions
-    store.create(mem, fold=False)
-
-    def reappraiser_while_another_writer_lands(m):
-        assert m._stored_emotions == {}  # the gate holds the stale row
-        store.update(m.id, emotions={"joy": 6.0}, fold=False)  # another writer puts emotions on the row meanwhile
-        return Reappraisal(7.25)
-
-    res = _reappraise_run(tmp, store, mem, reappraiser=reappraiser_while_another_writer_lands)
-    assert res.reappraised == 1
-    got = store.get(mem.id, bump=False)
-    assert got._stored_emotions == {"joy": 6.0}  # not erased by a fade of the stale empty dict
-    assert got.created_at == _FIXED_NOW
-
-
-def _importance_sensitive_fade(memory, emotion):
-    """A fade whose answer moves with the memory's importance, so the importance a write-back fades under shows in its output."""
-    return memory._stored_emotions[emotion] * (1 - memory.importance / 20)
-
-
-@pytest.mark.parametrize("new_importance", [7.25, 9.5])
-def test_e5_the_fade_in_a_write_back_does_not_depend_on_the_reappraised_importance(
-    persona, emotion_engine_stub, monkeypatch, new_importance
-):
-    # Planning's ruling (Q3; design 3.1, "The temp-gate write-back"): the fade uses the importance the memory was loaded with, not the re-appraised one.
-    tmp, store, _heb, _queue = persona
-    emotion_engine_stub.live = True
-    monkeypatch.setattr(emotion_engine_stub, "faded_value", _importance_sensitive_fade)
-    mem = _mem("Bob's address", "conversation", emotions={"joy": 8.0}, importance=3.0)
-    store.create(mem, fold=False)
-    res = _reappraise_run(tmp, store, mem, new_importance=new_importance)
-    assert res.reappraised == 1
-    got = store.get(mem.id, bump=False)
-    assert got.importance == pytest.approx(new_importance)  # the re-appraisal itself is stored
-    assert got._stored_emotions["joy"] == pytest.approx(8.0 * (1 - 3.0 / 20))  # 6.8: faded under the loaded 3.0
-
-
-def test_e5_the_fade_takes_emotions_from_the_reread_row_and_importance_from_the_loaded_memory(
-    persona, emotion_engine_stub, monkeypatch
-):
-    tmp, store, _heb, _queue = persona
-    emotion_engine_stub.live = True
-    monkeypatch.setattr(emotion_engine_stub, "faded_value", _importance_sensitive_fade)
-    mem = _mem("Bob's address", "conversation", importance=3.0)  # loaded with no emotions
-    store.create(mem, fold=False)
-
-    def reappraiser_while_another_writer_stores_emotions(m):
-        store.update(m.id, emotions={"joy": 6.0}, fold=False)  # emotions land during the model call
-        return Reappraisal(9.5)
-
-    _reappraise_run(tmp, store, mem, reappraiser=reappraiser_while_another_writer_stores_emotions)
-    got = store.get(mem.id, bump=False)
-    assert got.importance == pytest.approx(9.5)
-    assert got._stored_emotions["joy"] == pytest.approx(6.0 * (1 - 3.0 / 20))  # 5.1: fresh emotions, loaded importance
 
 
 def test_e5_a_later_fade_reads_the_reappraised_importance_and_the_reset_created_at(
@@ -1387,7 +1243,9 @@ def test_e5_a_later_fade_reads_the_reappraised_importance_and_the_reset_created_
     store.create(mem, fold=False)
     old_created_at = store.get(mem.id, bump=False).created_at
     emotion_engine_stub.faded[(mem.id, "joy")] = 6.0
-    _reappraise_run(tmp, store, mem, new_importance=9.0)
+    _reappraise_run(tmp, store, mem)
+    PendingQueue(tmp).enqueue_reread({"memory_id": mem.id})  # no stamp: due at once
+    run_consolidation(store, persona_dir=tmp, reappraiser=lambda m: Reappraisal(9.0))
 
     row = store.get(mem.id, bump=False)
     # The two inputs a later fade takes from the row are the new ones (the engine-level flip of `faded_value` is Engine 6's).
@@ -1437,7 +1295,6 @@ def test_e5_real_engine_write_back_is_live_only_once_the_state_holds_a_switch_ov
     after = store.get(on.id, bump=False)
     assert after.created_at > on_before.created_at  # switched over: created_at reset to the gate's now
     assert after._stored_emotions == {"joy": 8.0}  # the engine's own faded_value (today: the stored value)
-    assert after.importance == pytest.approx(7.25)
 
 
 # --- Engine 5, 2026-11-04: the merge's mood event on the real engine, and how the gate asks about liveness ----
@@ -1548,15 +1405,13 @@ def test_e5_write_back_puts_the_old_date_at_the_start_of_the_text_once(
     emotion_engine_stub.faded[(mem.id, "joy")] = 3.5
     prefix = _expected_prefix(store_module, "2031-03-04")
 
-    res = _reappraise_run(tmp, store, mem)
-    assert res.reappraised == 1
+    _reappraise_run(tmp, store, mem)
     got = store.get(mem.id, bump=False)
     assert got.content == prefix + "Bob's address is 12 Elm Street"
     assert got.created_at == _FIXED_NOW  # reset, and the date written is the one it had BEFORE the reset
 
-    # A second re-appraisal: the date is already there, so it is not added again.
-    again = _reappraise_run(tmp, store, got, new_importance=8.0)
-    assert again.reappraised == 1
+    # A second showing: the date is already there, so it is not added again.
+    _reappraise_run(tmp, store, got)
     assert store.get(mem.id, bump=False).content == prefix + "Bob's address is 12 Elm Street"
 
 
@@ -1572,23 +1427,6 @@ def test_e5_write_back_dates_a_memory_with_empty_emotions_too(persona, emotion_e
     assert got.content == _expected_prefix(store_module, "2031-03-04") + "a quiet fact"
     assert got._stored_emotions == {}
     assert got.created_at == _FIXED_NOW
-
-
-def test_e5_a_content_edit_during_the_reappraiser_call_is_kept_and_dated(persona, emotion_engine_stub, monkeypatch):
-    tmp, store, _heb, _queue = persona
-    emotion_engine_stub.live = True
-    store_module = _patch_local_day(monkeypatch)
-    mem = replace(_mem("Bob's address", "conversation", emotions={"joy": 8.0}, importance=3.0), created_at=_OLD_CREATED_AT)
-    store.create(mem, fold=False)
-
-    def reappraiser_while_another_writer_edits(m):
-        assert m.content == "Bob's address"  # the gate holds the stale text
-        store.update(m.id, content="Bob's new address")  # a content edit lands meanwhile
-        return Reappraisal(7.25)
-
-    _reappraise_run(tmp, store, mem, reappraiser=reappraiser_while_another_writer_edits)
-    got = store.get(mem.id, bump=False)
-    assert got.content == _expected_prefix(store_module, "2031-03-04") + "Bob's new address"  # not erased by the gate's copy
 
 
 def test_e5_a_real_key_error_from_the_store_is_logged_and_not_requeued(
@@ -1609,11 +1447,8 @@ def test_e5_a_real_key_error_from_the_store_is_logged_and_not_requeued(
     monkeypatch.setattr(MemoryStore, "refresh_faded_emotions", delete_then_refresh)
     with caplog.at_level(logging.ERROR, logger="brain.engines.consolidation"):
         res = _reappraise_run(tmp, store, mem)
-    assert res.reappraised == 1  # the importance update stood
     assert res.failed == 0
     assert any(r.levelno == logging.ERROR and mem.id in r.getMessage() for r in caplog.records)
-    again = run_consolidation(store, persona_dir=tmp, reappraiser=lambda m: Reappraisal(1.0))
-    assert again.reappraised == 0  # settled, not requeued
 
 
 # --- Review of #629, 2026-11-05: a merge keeps the date the target's text started with --------------------------------------

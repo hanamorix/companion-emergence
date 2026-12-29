@@ -247,9 +247,9 @@ class PendingQueue:
         gate (`engines.consolidation._run_locked`) branches on `_route` to
         separate re-appraise items from normal candidates BEFORE Pass 1/2.
         Off the hot path: this is a cheap file append under lock, same as
-        `enqueue` — no appraisal and no provider call happen here. The gate
-        re-appraises on its own consolidation tick and UPDATES the existing
-        row in place (never a new row).
+        `enqueue` — no appraisal and no provider call happen here. The gate's
+        own tick fades the row and queues its re-read (`enqueue_reread`), which
+        re-rates it in place (never a new row) once the day has ended.
 
         Single-id convenience wrapper around `enqueue_reappraisals` — see
         that method if enqueuing more than one id (e.g. every memory
@@ -295,6 +295,19 @@ class PendingQueue:
         ]
         append_jsonl(self.path, items)  # one write for the whole batch
         return len(items)
+
+    def enqueue_reread(self, entry: dict) -> None:
+        """Queue the once-a-day re-read of a shown memory, with the showing's stamp. ``entry`` is the showing item, or a
+        re-read that failed and goes behind the others."""
+        append_jsonl(
+            self.path,
+            {
+                "_route": "reread_importance",
+                "memory_id": entry.get("memory_id"),
+                "_source": entry.get("_source"),
+                "_enqueued_at": entry.get("_enqueued_at"),
+            },
+        )
 
     def drain(self) -> list[dict]:
         """Atomically take the whole queue: read all entries, then truncate.

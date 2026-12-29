@@ -75,7 +75,7 @@ def _gate(persona, cand, decision, tagger, **kw):
 
 def _recall(persona, memory, tagger, *, reappraiser=None):
     tmp, store, _heb, queue = persona
-    queue.enqueue_reappraisal(memory.id, source="recall")
+    queue.enqueue_reread({"memory_id": memory.id})  # no stamp: due at once
     return run_consolidation(
         store,
         persona_dir=tmp,
@@ -178,31 +178,25 @@ def test_a_target_gone_after_the_merge_write_is_left_alone(persona, monkeypatch)
     assert tagger.seen == []
 
 
-# --- recalled row (the write-back) --------------------------------------------------------------------------------------
+# --- re-read row ----------------------------------------------------------------------------------------------------
 
 
-def test_a_recalled_row_without_feelings_is_tagged_before_the_write_back_re_reads_it(persona, emotion_engine_stub, monkeypatch, register_feelings):
+def test_a_reread_row_without_feelings_is_tagged_before_it_is_rated(persona, register_feelings):
     _tmp, store, _heb, _queue = persona
     register_feelings("trust", persona_dir=_tmp)  # a feeling her vocabulary holds beyond the framework's own (in her file too)
-    emotion_engine_stub.live = True
     row = _mem("Bob's address", importance=3.0)
     store.create(row, fold=False)
-    refreshed: list[dict] = []
-    real_refresh = MemoryStore.refresh_faded_emotions
-    monkeypatch.setattr(
-        MemoryStore, "refresh_faded_emotions", lambda self, mid, faded, at: (refreshed.append(dict(faded)), real_refresh(self, mid, faded, at))[1]
-    )
+    at_rating: list[dict] = []
     tagger = _Tagger({"joy": 6.0, "trust": 3.0})
 
-    res = _recall(persona, row, tagger)
+    res = _recall(persona, row, tagger, reappraiser=lambda m: (at_rating.append(_emotions(store, m.id)), Reappraisal(7.0))[1])
 
     assert res.reappraised == 1 and res.failed == 0
     assert [m.id for m in tagger.seen] == [row.id]
-    assert refreshed == [{"joy": 6.0, "trust": 3.0}]  # the refresh carries the tags
-    assert _emotions(store, row.id) == {"joy": 6.0, "trust": 3.0}
+    assert at_rating == [{"joy": 6.0, "trust": 3.0}]
 
 
-def test_a_recalled_row_of_a_persona_whose_engine_is_not_live_is_tagged(persona, emotion_engine_stub):
+def test_a_reread_row_of_a_persona_whose_engine_is_not_live_is_tagged(persona, emotion_engine_stub):
     _tmp, store, _heb, _queue = persona
     emotion_engine_stub.live = False
     row = _mem("Bob's address", importance=3.0)
@@ -214,24 +208,7 @@ def test_a_recalled_row_of_a_persona_whose_engine_is_not_live_is_tagged(persona,
     assert res.reappraised == 1
     got = store.get(row.id, bump=False)
     assert got._stored_emotions == {"joy": 6.0}
-    assert got.created_at == created  # not live: no write-back, only the tag
-
-
-def test_the_recall_write_back_still_runs_when_the_tagger_fails(persona, emotion_engine_stub):
-    _tmp, store, _heb, _queue = persona
-    emotion_engine_stub.live = True
-    row = _mem("Bob's address", emotions={"joy": 8.0}, importance=3.0)
-    store.create(row, fold=False)
-    bare = _mem("Canary's window", importance=3.0)
-    store.create(bare, fold=False)
-    before = store.get(row.id, bump=False).created_at
-
-    _recall(persona, row, _Tagger(error=RuntimeError("boom")))
-    res = _recall(persona, bare, _Tagger(error=RuntimeError("boom")))
-
-    assert res.reappraised == 1 and res.failed == 0
-    assert store.get(row.id, bump=False).created_at > before  # the row with feelings was written back as usual
-    assert _emotions(store, bare.id) == {}
+    assert got.created_at == created  # a re-read does not touch the date
 
 
 # --- no tagger call, no write -------------------------------------------------------------------------------------------
@@ -401,20 +378,3 @@ def test_feelings_written_during_the_tagger_call_are_kept_on_a_promoted_row(pers
     cand = _mem("Bob's tea")
     _gate(persona, cand, Decision("new"), _Tagger({"joy": 9.0}, before=other_writer))
     assert _emotions(store, cand.id) == {"awe": 2.0}
-
-
-def test_feelings_written_during_the_reappraiser_call_are_kept_when_a_tagger_is_present(persona, emotion_engine_stub):
-    _tmp, store, _heb, _queue = persona
-    emotion_engine_stub.live = True
-    row = _mem("Bob's address", importance=3.0)  # loaded with no emotions
-    store.create(row, fold=False)
-
-    def reappraiser(m):
-        assert m._stored_emotions == {}  # the gate holds the stale row
-        store.update(m.id, emotions={"awe": 6.0}, fold=False)  # another writer lands meanwhile
-        return Reappraisal(7.0)
-
-    tagger = _Tagger({"joy": 9.0})
-    res = _recall(persona, row, tagger, reappraiser=reappraiser)
-    assert res.reappraised == 1
-    assert _emotions(store, row.id) == {"awe": 6.0}  # neither replaced by the tag nor erased by a fade of the stale row

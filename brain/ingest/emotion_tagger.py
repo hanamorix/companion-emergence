@@ -1,9 +1,9 @@
 """Tag a memory that has no feelings but should: the temp gate's emotion tagging.
 
-A memory about to be written through the consolidation gate (a promoted candidate, a merge target, a recalled row) that carries
+A memory about to be written through the consolidation gate (a promoted candidate, a merge target, a re-read row) that carries
 no stored emotions is sent to one background-tier model call, and the emotions it returns are written onto the row (the write checks each name against her vocabulary)
 (`tag_if_feelingless`). This replaces the idle emotion backfill job with its cursor, daily cap, pacing and state files: a row is
-tagged when the gate touches it, so the database is fixed in time by the rows that are written and recalled.
+tagged when the gate touches it, so the database is fixed in time by the rows that are written and re-read.
 
 Public surface
 --------------
@@ -130,9 +130,9 @@ def tag_if_feelingless(store: MemoryStore, tagger: EmotionTagger | None, memory:
 
     Raises whatever the tagger or the store raises (a deferred model call included): the gate's caller makes it fail-soft.
 
-    Accepted cost (P4): a memory the tagger returns nothing for stays untagged and is sent to the tagger again at each recall.
+    Accepted cost (P4): a memory the tagger returns nothing for stays untagged and is sent to the tagger again at each re-read.
 
-    Accepted cost (P4): a memory long enough to time out the tagging call at every recall is accepted as it is (no length cap, no "tried" mark).
+    Accepted cost (P4): a memory long enough to time out the tagging call at every re-read is accepted as it is (no length cap, no "tried" mark).
 
     Accepted edge (P4): this does not filter on ``active``. An inactive row reaches the helper only if a gate path writes onto
     it (a row opened by id after a deactivation, or a merge verdict that names an inactive id: the merge branch in

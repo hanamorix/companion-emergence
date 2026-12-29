@@ -408,18 +408,16 @@ def test_a_reappraise_item_environment_failure_is_requeued_as_a_reappraise_item(
     _enqueue(queue, A, B)
     _fail(monkeypatch, store, "get", lambda mid: mid == r1.id, sqlite3.OperationalError("database is locked"))
 
-    result = _run(tmp, store, heb, Clf(), reappraiser=_reappraiser)
+    _run(tmp, store, heb, Clf(), reappraiser=_reappraiser)
 
-    assert result.reappraised == 1 and store.get(r2.id, bump=False).importance == 9.0
-    rows = _queue_rows(queue)
-    assert len(rows) == 1 and rows[0]["_route"] == "reappraise_importance" and rows[0]["memory_id"] == r1.id
+    rows = _queue_rows(queue)  # r2's re-read, then r1's showing again
+    assert [(r["_route"], r["memory_id"]) for r in rows] == [("reread_importance", r2.id), ("reappraise_importance", r1.id)]
     assert _contents(store) == sorted(["old one", "old two"])  # A and B wait, unlost
     assert sorted(_label(e) for e in _unsettled(tmp)) == sorted([A, B])
 
     monkeypatch.undo()
     _run(tmp, store, heb, Clf(), reappraiser=_reappraiser)
     assert _contents(store) == sorted(["old one", "old two", A, B])
-    assert store.get(r1.id, bump=False).importance == 9.0
 
 
 def test_a_reappraise_item_item_failure_is_quarantined_and_the_rest_continue(persona, monkeypatch):
@@ -433,11 +431,11 @@ def test_a_reappraise_item_item_failure_is_quarantined_and_the_rest_continue(per
     _enqueue(queue, A, B)
     _fail(monkeypatch, store, "get", lambda mid: mid == r1.id, sqlite3.IntegrityError("constraint"))
 
-    result = _run(tmp, store, heb, Clf(), reappraiser=_reappraiser)
+    _run(tmp, store, heb, Clf(), reappraiser=_reappraiser)
 
     recs = _quarantine(tmp)
     assert len(recs) == 1 and recs[0]["entry"]["memory_id"] == r1.id and recs[0]["stage"] == "reappraise"
-    assert result.reappraised == 1 and _queue_rows(queue) == []
+    assert [r["memory_id"] for r in _queue_rows(queue)] == [r2.id]  # r2 went on to its re-read
     assert A in _contents(store) and B in _contents(store)
 
 
@@ -866,7 +864,7 @@ def test_a_deferred_reappraiser_does_not_consume_the_item(persona):
     tmp, store, heb, queue = persona
     r1 = _mem("old one")
     store.create(r1)
-    queue.enqueue_reappraisal(r1.id, source="recall")
+    queue.enqueue_reread({"memory_id": r1.id})
     _enqueue(queue, A, B)
 
     def deferred(m):
@@ -874,7 +872,7 @@ def test_a_deferred_reappraiser_does_not_consume_the_item(persona):
 
     _run(tmp, store, heb, Clf(), reappraiser=deferred)
 
-    assert _contents(store) == ["old one"]  # A and B wait
+    assert _contents(store) == sorted(["old one", A, B])  # new memories do not wait for a re-read
     assert any(e.get("memory_id") == r1.id for e in _unsettled(tmp))
     _run(tmp, store, heb, Clf(), reappraiser=_reappraiser)
     assert store.get(r1.id, bump=False).importance == 9.0
@@ -887,7 +885,7 @@ def test_a_deferred_real_haiku_reappraiser_does_not_consume_the_item(persona):
     r1 = _mem("old one")
     store.create(r1)
     before = store.get(r1.id, bump=False).importance
-    queue.enqueue_reappraisal(r1.id, source="recall")
+    queue.enqueue_reread({"memory_id": r1.id})
     provider = _DeferringProvider()
 
     run_consolidation(store, persona_dir=tmp, provider=provider, hebbian=heb)
@@ -895,20 +893,6 @@ def test_a_deferred_real_haiku_reappraiser_does_not_consume_the_item(persona):
     assert any(e.get("memory_id") == r1.id for e in _unsettled(tmp))
     assert store.get(r1.id, bump=False).importance == before
 
-
-def test_a_generic_reappraiser_fault_still_skips_the_item(persona):
-    # C459-x PIN
-    tmp, store, heb, queue = persona
-    r1 = _mem("old one")
-    store.create(r1)
-    queue.enqueue_reappraisal(r1.id, source="recall")
-
-    def boom(m):
-        raise RuntimeError("boom")
-
-    result = _run(tmp, store, heb, Clf(), reappraiser=boom)
-
-    assert result.reappraised == 0 and _unsettled(tmp) == [] and _queue_rows(queue) == []
 
 
 class _ReplyProvider:

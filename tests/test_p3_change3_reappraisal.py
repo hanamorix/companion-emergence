@@ -36,7 +36,7 @@ def test_c3_1_reappraise_updates_existing_row_no_new_row(tmp_path):
     store.create(mem)
     before_count = store.count(active_only=False)
 
-    PendingQueue(tmp_path).enqueue_reappraisal(mem.id, source="recall")
+    PendingQueue(tmp_path).enqueue_reread({"memory_id": mem.id})  # no stamp: due at once
 
     known_value = 7.25
 
@@ -64,7 +64,7 @@ def test_c3_1_default_noop_reappraiser_leaves_importance_unchanged(tmp_path):
     store = MemoryStore(tmp_path / "memories.db")
     mem = _mem("a stable fact", importance=4.5)
     store.create(mem)
-    PendingQueue(tmp_path).enqueue_reappraisal(mem.id, source="recall")
+    PendingQueue(tmp_path).enqueue_reread({"memory_id": mem.id})
 
     result = run_consolidation(store, persona_dir=tmp_path)
     assert result.reappraised == 1
@@ -85,7 +85,7 @@ def test_c3_2_row_deleted_mid_window_no_resurrection_no_crash(tmp_path):
     mem = _mem("a memory that will be deleted mid-appraisal", importance=2.0)
     store.create(mem)
     before_count = store.count(active_only=False)
-    PendingQueue(tmp_path).enqueue_reappraisal(mem.id, source="recall")
+    PendingQueue(tmp_path).enqueue_reread({"memory_id": mem.id})
 
     def _deleting_reappraiser(m: Memory) -> Reappraisal:
         # Fires strictly between the handler's store.get (already returned
