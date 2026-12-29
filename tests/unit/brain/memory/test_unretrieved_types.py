@@ -6,15 +6,28 @@ from __future__ import annotations
 import json
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import MagicMock
 
 import pytest
 
 from brain import grief
+from brain.chat.prompt import _build_recall_block
 from brain.dev_constants import MONOLOGUE_UNRETRIEVED_TYPES
+from brain.engines.research import ResearchEngine
 from brain.forgetting import graveyard
 from brain.grief.prompt import pick_top_grave
+from brain.initiate import resonance
+from brain.initiate.emit import emit_initiate_candidate, read_candidates
+from brain.initiate.new_sources import GateThresholds
+from brain.initiate.review import run_initiate_review_tick
+from brain.initiate.schemas import SemanticContext
 from brain.memory import links, relevance, semantic_recall
+from brain.memory.hebbian import HebbianMatrix
 from brain.memory.store import FtsPhrases, Memory, MemoryStore
+from brain.soul.review import _related_memories
+from brain.tools.impls.add_memory import add_memory
+from tests.unit.brain.initiate.test_review import _promote_all_reflection_run, _snap
 from tests.unit.brain.memory.test_links_960 import (
     persona,  # noqa: F401 - a fixture: word-overlap embeddings
 )
@@ -46,19 +59,96 @@ def _saver(store: MemoryStore, *, embed: bool = False):
     return save
 
 
-_GENERAL_READERS = {
-    "search_text": lambda s, **kw: s.search_text("quokka", limit=1, bump=False, **kw),
-    "search_fts_scored": lambda s, **kw: [m for m, _ in s.search_fts_scored("quokka", limit=1, **kw)],
-    "list_active": lambda s, **kw: s.list_active(limit=1, **kw),
+def _research(store: MemoryStore, keywords: list[str]) -> list[str]:
+    interest = SimpleNamespace(topic="quokka", related_keywords=keywords)
+    return ResearchEngine._memory_context(SimpleNamespace(store=store), interest)[1]
+
+
+_PROMPT_SEEDS = {
+    "research_topic": lambda s: _research(s, []),
+    "research_keywords": lambda s: _research(s, ["quokka"]),
+    "soul_review_related": lambda s: [i for i, _ in _related_memories(s, "quokka", limit=1)],
 }
 
 
-@pytest.mark.parametrize("read", _GENERAL_READERS.values(), ids=_GENERAL_READERS)
-def test_a_general_reader_leaves_types_out_only_when_asked_and_before_its_limit(tmp_path: Path, read) -> None:
+@pytest.mark.parametrize("read", _PROMPT_SEEDS.values(), ids=_PROMPT_SEEDS)
+def test_a_prompt_gets_the_monologue_row_behind_the_others(tmp_path: Path, read) -> None:
     store = MemoryStore(tmp_path / "memories.db")
     mono = _fill(_saver(store))
-    assert [m.id for m in read(store, exclude_types=_X)] == [mono]
-    assert read(store)[0].memory_type in _X  # a caller that does not ask gets every type
+    assert read(store) == [mono]
+
+
+def test_a_dream_is_shown_no_memory_of_these_types(persona) -> None:  # noqa: F811
+    mono = persona.holds("quokka lantern harbour", memory_type="monologue")
+    others = [persona.holds("quokka lantern", memory_type=_TYPES[i % len(_TYPES)]) for i in range(6)]
+    seed = persona.store.get(persona.holds("quokka lantern"), bump=False)
+    dreamer = persona.dreamer()
+    assert [m.id for m in dreamer._alike(seed)] == [mono]  # no links yet: by meaning
+    assert {m.memory_type for m in links.most_alike(persona.store, persona.hebbian, seed.id)} <= _X  # upkeep sees all
+    for other in others:
+        persona.hebbian.strengthen(seed.id, other, delta=1.0)
+    persona.hebbian.strengthen(seed.id, mono, delta=0.1)
+    linked = dreamer._spread_activate(seed, depth=2, decay_per_hop=0.5, limit=1)
+    assert [m.id for m, _ in linked] == [mono]
+
+
+def test_resonance_picks_and_links_no_memory_of_these_types(tmp_path: Path, monkeypatch) -> None:
+    store = MemoryStore(tmp_path / "memories.db")
+    save = _saver(store)
+    old = datetime.now(UTC) - timedelta(days=30)
+    mono = save("quokka lantern", "monologue", old)
+    fact = save("harbour ferry", "fact", old)
+    t1, t2, t3 = (save(f"quokka {t}", t, old) for t in _TYPES)
+    hebbian = HebbianMatrix(tmp_path / "hebbian.db")
+    # t1 is the most active; mono's three heaviest neighbours are all of these types
+    for a, b, weight in [(mono, t1, 1.0), (mono, t2, 1.0), (mono, t3, 1.0), (t1, t2, 1.0), (t1, t3, 1.0),
+                         (t1, fact, 0.5), (mono, fact, 0.2)]:  # fmt: skip
+        hebbian.strengthen(a, b, delta=weight)
+    with resonance.MemoryActivationBaseline(tmp_path / "memory_activation_baseline.db") as baseline:
+        for _ in range(12):
+            baseline.update(mono, 0.1, alpha=0.08)
+    monkeypatch.setattr(resonance, "load_gate_thresholds", lambda _d: GateThresholds(recall_resonance_top_n=1))
+    resonance.run_resonance_tick(tmp_path)
+    assert [c.semantic_context.linked_memory_ids for c in read_candidates(tmp_path)] == [[mono, fact]]
+
+
+def test_composing_a_reach_out_quotes_no_memory_of_these_types(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setattr("brain.initiate.review.reflection_run", _promote_all_reflection_run)
+    store = MemoryStore(tmp_path / "memories.db")
+    save = _saver(store)
+    linked = [save("quokka", _TYPES[i % len(_TYPES)], datetime.now(UTC)) for i in range(5)]
+    linked.append(save("harbour ferry", "monologue", datetime.now(UTC)))
+    emit_initiate_candidate(
+        tmp_path, kind="message", source="dream", source_id="d", emotional_snapshot=_snap(),
+        semantic_context=SemanticContext(linked_memory_ids=linked, topic_tags=[]),
+    )  # fmt: skip
+    provider = MagicMock(complete=MagicMock(side_effect=["s", "t", '{"decision": "hold", "reasoning": "x"}']))
+    run_initiate_review_tick(tmp_path, provider=provider, voice_template="x", cap_per_tick=1)
+    prompt = provider.complete.call_args_list[0].args[0]
+    assert "harbour ferry" in prompt and "quokka" not in prompt
+
+
+def test_add_memory_links_these_types_but_does_not_name_them(tmp_path: Path) -> None:
+    store = MemoryStore(tmp_path / "memories.db")
+    hebbian = HebbianMatrix(tmp_path / "hebbian.db")
+    save = _saver(store)
+    ids = [save("harbour lights", t, datetime.now(UTC)) for t in ("monologue", "monologue_trace")]
+    result = add_memory(
+        content="harbour lights again tonight", memory_type="event", domain="us", emotions={"love": 9, "joy": 6},
+        importance=8, store=store, hebbian=hebbian, persona_dir=tmp_path,
+    )  # fmt: skip
+    assert result["auto_linked_to"] == ids[:1]
+    assert {other for other, _ in hebbian.neighbors(result["id"])} == set(ids)
+
+
+def test_a_word_only_these_memories_hold_is_listed_as_not_recognised(tmp_path: Path) -> None:
+    store = MemoryStore(tmp_path / "memories.db")
+    save = _saver(store)
+    save("Bob mentioned Zanzibar", "monologue_trace", datetime.now(UTC))
+    save("Bob mentioned Lisbon", "monologue", datetime.now(UTC))
+    block = _build_recall_block(store, "Tell me about Zanzibar and Lisbon", persona_dir=tmp_path)
+    listed = block.split("not recognised (searched; no memory found):")[1].lower()
+    assert "zanzibar" in listed and "lisbon" not in listed
 
 
 def test_the_walk_past_rejected_rows_leaves_the_types_out_too(tmp_path: Path) -> None:
@@ -70,15 +160,6 @@ def test_the_walk_past_rejected_rows_leaves_the_types_out_too(tmp_path: Path) ->
         "quokka", limit=1, keep=lambda text: "rejected" not in text, keep_budget=_Budget(5.0), exclude_types=_X
     )
     assert [m.id for m, _ in found] == [mono]
-
-
-def test_most_alike_leaves_types_out_before_it_counts(persona) -> None:  # noqa: F811
-    mono = persona.holds("quokka lantern harbour", memory_type="monologue")
-    for i in range(6):
-        persona.holds("quokka lantern", memory_type=_TYPES[i % len(_TYPES)])
-    seed = persona.holds("quokka lantern")
-    assert [m.id for m in links.most_alike(persona.store, persona.hebbian, seed, exclude_types=_X)] == [mono]
-    assert {m.memory_type for m in links.most_alike(persona.store, persona.hebbian, seed)} <= _X
 
 
 _RANKED_READERS = {

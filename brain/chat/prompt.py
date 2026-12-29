@@ -22,6 +22,7 @@ from typing import TYPE_CHECKING
 from brain import prompt_strings
 from brain.chat.monologue_prompts import build_monologue_frame, build_reply_frame
 from brain.chat.tool_inventory import build_tool_inventory
+from brain.dev_constants import MONOLOGUE_UNRETRIEVED_TYPES
 from brain.emotion.engine_utils import feelings_of
 from brain.engines.daemon_state import DaemonState, get_residue_context
 from brain.engines.research_ambient import build_research_awareness_block
@@ -1437,7 +1438,7 @@ def _build_recall_block(
     # S90 (R5 follow-up): a word on the known-names list is never "not
     # recognised", whatever the store holds: a listed name is known by
     # definition. The words of a matched multi-word name count as listed.
-    stats = store.term_stats(legacy_tokens)
+    stats = store.term_stats(legacy_tokens, exclude_types=MONOLOGUE_UNRETRIEVED_TYPES)
     listed_words = {w for n in names for w in n.split(" ")}
     unfamiliar: list[str] = [
         t
@@ -1810,7 +1811,7 @@ def _extract_recall_tokens(user_input: str, store: MemoryStore | None = None) ->
         candidates.append((piece, low, is_cap, is_acro, sent_initial[idx], idx))
 
     stats = (
-        store.term_stats([low for _, low, _, _, _, _ in candidates])
+        store.term_stats([low for _, low, _, _, _, _ in candidates], exclude_types=MONOLOGUE_UNRETRIEVED_TYPES)
         if store is not None
         else {}
     )

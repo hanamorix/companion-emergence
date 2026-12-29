@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Literal
 
 from brain.bridge.provider import LLMProvider
+from brain.dev_constants import MONOLOGUE_UNRETRIEVED_TYPES
 from brain.emotion import engine
 from brain.emotion.vocabulary import canonical_name, pool_by_canonical_name
 from brain.emotion.vocabulary import get as registered_emotion
@@ -407,7 +408,7 @@ class ReflexEngine:
                 )
 
             # Only the rows the prompt prints, and only now that a prompt is about to be rendered.
-            recent_memories = self.store.list_active(limit=_MEMORY_SUMMARY_COUNT)
+            recent_memories = self.store.list_active(limit=_MEMORY_SUMMARY_COUNT, exclude_types=MONOLOGUE_UNRETRIEVED_TYPES)
             fire = self._fire(winner, emotions, days_since, recent_memories, now)
             new_log = log.appended(fire)
             new_log.save(self.log_path)

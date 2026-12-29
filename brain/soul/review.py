@@ -23,6 +23,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from brain.dev_constants import MONOLOGUE_UNRETRIEVED_TYPES
 from brain.health.json_io import Recovery, read_jsonl, write_jsonl
 from brain.health.parse_failures import record_parse_failure
 from brain.utils.llm_output import find_json_object_block
@@ -321,7 +322,7 @@ def _related_memories(
     """
     try:
         memories = store.search_text(
-            candidate_text[:200], active_only=True, limit=limit, bump=False
+            candidate_text[:200], active_only=True, limit=limit, bump=False, exclude_types=MONOLOGUE_UNRETRIEVED_TYPES
         )
     except Exception as exc:
         logger.warning("related memory lookup failed: %s", exc)

@@ -1,7 +1,7 @@
 """Same-type matching in the dedup sweep (#619).
 
-The sweep merges rows only within one merge type (`monologue`, `monologue_trace` and `monologue_soul_candidate` are one merge
-type), except that one text may hold `fact` and `observation` rows together: then the kept row is a `fact`, and an
+The sweep merges rows only within one merge type (`monologue_trace` and `monologue_soul_candidate` are one merge type,
+`monologue` is its own, #550), except that one text may hold `fact` and `observation` rows together: then the kept row is a `fact`, and an
 `observation` is the row removed, never the `fact`. Synthetic persona only: persona "Canary", user "Bob".
 """
 
@@ -127,8 +127,7 @@ def test_exact_path_still_merges_two_observations(tmp_path, store):
     assert _ids(store) == {b.id}
 
 
-@pytest.mark.no_base_failure(reason="the three monologue types were one group on base too; this pins that they stay one merge type")
-def test_exact_path_merges_the_monologue_types_and_keeps_a_soul_linked_row(tmp_path, store):
+def test_exact_path_merges_trace_with_soul_candidate_but_not_monologue(tmp_path, store):
     plain = _mem("A quiet evening.", "monologue", importance=4.0, days_ago=3)
     trace = _mem("a quiet evening.", "monologue_trace", importance=6.0, days_ago=2)
     cand = _mem("A QUIET EVENING.", "monologue_soul_candidate", importance=1.0, days_ago=1)
@@ -138,7 +137,7 @@ def test_exact_path_merges_the_monologue_types_and_keeps_a_soul_linked_row(tmp_p
 
     run_dedup_sweep(store, tmp_path)
 
-    assert _ids(store) == {cand.id}, "the soul-linked row stays and the other two go"
+    assert _ids(store) == {cand.id, plain.id}, "the soul-linked row stays and the trace goes"
 
 
 # --------------------------------------------------------------- near-dup path

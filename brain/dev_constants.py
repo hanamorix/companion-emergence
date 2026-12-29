@@ -279,8 +279,9 @@ MONOLOGUE_UNRETRIEVED_TYPES: frozenset[str] = frozenset({"monologue_trace", "mon
 
 # --- same-type merges (#619) ---------------------------------------------------
 # The memory types that count as ONE type when the temp gate or the dedup sweep decides whether two memories may merge
-# (owner S10: "a subset of the same category"). See `brain.engines.consolidation.merge_type`.
-MONOLOGUE_MERGE_TYPES: frozenset[str] = frozenset({"monologue", "monologue_trace", "monologue_soul_candidate"})
+# (owner S10: "a subset of the same category"). `monologue` is not one of them: its text and theirs never move into each
+# other's rows, which are not retrieved (#550). See `brain.engines.consolidation.merge_type`.
+MONOLOGUE_MERGE_TYPES: frozenset[str] = frozenset({"monologue_trace", "monologue_soul_candidate"})
 
 # --- recall result order (name-recall fix, spec §4, S97, S98) ---------------
 # The order of the six result groups of a recall (passive recall and the

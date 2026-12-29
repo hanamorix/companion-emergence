@@ -38,12 +38,11 @@ def _lived_sample(store) -> str:
             lines.append(f"- (conversation) {m.content[:120]}")
     except Exception:  # noqa: BLE001
         pass
-    for mtype in ("dream", "monologue_trace"):
-        try:
-            for m in store.list_by_type(mtype, active_only=True, limit=5):
-                lines.append(f"- ({mtype}) {m.content[:120]}")
-        except Exception:  # noqa: BLE001
-            pass
+    try:
+        for m in store.list_by_type("dream", active_only=True, limit=5):
+            lines.append(f"- (dream) {m.content[:120]}")
+    except Exception:  # noqa: BLE001
+        pass
     return "\n".join(lines) or "(no recent lived material)"
 
 

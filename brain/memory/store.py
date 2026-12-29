@@ -3642,7 +3642,7 @@ class MemoryStore:
             sql += " WHERE active = 1"
         return int(self._conn.execute(sql).fetchone()[0])
 
-    def term_stats(self, terms: list[str]) -> dict[str, tuple[int, float]]:
+    def term_stats(self, terms: list[str], *, exclude_types: Collection[str] = ()) -> dict[str, tuple[int, float]]:
         """Return per-term document frequency + corpus IDF (Tier-1 recall salience).
 
         Looks up ``doc`` (document frequency) for each (lowercased) term from
@@ -3657,6 +3657,7 @@ class MemoryStore:
         vocabulary is exactly what "absent" means here; the caller treats
         ``df=0`` as both lowest-recall-value and, in ``_build_recall_block``,
         "not recognised"). An empty store gives ``(0, 0.0)`` for every term.
+        ``exclude_types``: a term that only rows of these types hold gets ``df=0``.
         Fail-soft: returns ``{}`` on any sqlite error — callers fall back to
         non-IDF, non-``in_store`` salience and must not call a term absent
         (#428). Read-only: no write, no recall_count bump.
@@ -3674,6 +3675,17 @@ class MemoryStore:
                 lowered,
             ).fetchall()
             df_by_term = {row["term"]: int(row["doc"]) for row in rows}
+            if exclude_types:
+                # Only whether another type holds the word: the df of such a word still counts the excluded rows, since
+                # an exact recount costs tens of milliseconds on the reply path.
+                held = (
+                    "SELECT 1 FROM memories_fts JOIN memories m ON m.rowid = memories_fts.rowid "
+                    f"WHERE memories_fts MATCH ? AND m.memory_type NOT IN ({','.join('?' * len(exclude_types))}) LIMIT 1"
+                )
+                for term in list(df_by_term):
+                    quoted = '"' + term.replace('"', '""') + '"'
+                    if self._conn.execute(held, (quoted, *exclude_types)).fetchone() is None:
+                        del df_by_term[term]
         except sqlite3.Error:
             warn_throttled(logger, "term_stats", "recall: could not look up the words of a message", exc_message=False)
             return {}

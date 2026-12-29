@@ -12,8 +12,8 @@ no exact-normalize group of one merge type (see below) with more than one
 surviving member.
 
 Rows merge only within one merge type, the gate's rule (#619:
-``consolidation.merge_type``, ``consolidation.matchable_types``): the three
-monologue types are one merge type, and an ``observation`` may merge into a
+``consolidation.merge_type``, ``consolidation.matchable_types``): the types of
+``MONOLOGUE_MERGE_TYPES`` are one merge type, and an ``observation`` may merge into a
 ``fact`` but a ``fact`` never into an ``observation``. Rows of other
 different types are never merged, even with identical text.
 

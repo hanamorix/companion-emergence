@@ -1380,13 +1380,16 @@ def _spied_reflex(tmp_path: Path, stub, *, high: set[str], count: int = 5):
         contents.append(content)
         mem = Memory.create_new(content=content, memory_type="observation", domain="brain")
         store.create(replace(mem, created_at=base + timedelta(hours=i)))
+    for i in range(4):  # newer, of a type no prompt is shown (#550)
+        mem = Memory.create_new(content=f"trace {i}", memory_type="monologue_trace", domain="brain")
+        store.create(replace(mem, created_at=base + timedelta(hours=count + i)))
 
     calls: list[int | None] = []
     real_list_active = store.list_active
 
-    def spy(limit=None):
+    def spy(limit=None, **kw):
         calls.append(limit)
-        return real_list_active(limit=limit)
+        return real_list_active(limit=limit, **kw)
 
     store.list_active = spy  # type: ignore[method-assign]
     runner = ReflexEngine(

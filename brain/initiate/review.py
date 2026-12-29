@@ -29,6 +29,7 @@ from pathlib import Path
 from typing import Any
 
 from brain import prompt_strings
+from brain.dev_constants import MONOLOGUE_UNRETRIEVED_TYPES
 from brain.initiate.adaptive import detect_drift
 from brain.initiate.audit import (
     append_audit_row,
@@ -207,9 +208,11 @@ def _process_one_candidate(
                 )
                 try:
                     excerpts = []
-                    for mem_id in candidate.semantic_context.linked_memory_ids[:5]:
+                    for mem_id in candidate.semantic_context.linked_memory_ids:
+                        if len(shown) == 5:
+                            break
                         mem = mem_store.get(mem_id, bump=False)  # counted as a recall below, once the model has answered
-                        if mem is not None:
+                        if mem is not None and mem.memory_type not in MONOLOGUE_UNRETRIEVED_TYPES:
                             excerpts.append(mem.content[:240])
                             shown.append(mem_id)
                 finally:

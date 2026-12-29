@@ -39,11 +39,15 @@ def most_alike(
     if memory_id not in ids or wanted <= 0:
         return []
     found: list[Memory] = []
+    # One read of all types: thousands of near rows may be left out, too many to read one by one.
+    types = store.active_state_memory_types() if exclude_types else {}
     for i in np.argsort(-(unit @ unit[ids.index(memory_id)])):
-        if ids[i] == memory_id or len(hebbian.neighbors(ids[i])) >= ALIKE_LINK_MAX_PER_MEMORY:
+        if ids[i] == memory_id or types.get(ids[i]) in exclude_types:
+            continue
+        if len(hebbian.neighbors(ids[i])) >= ALIKE_LINK_MAX_PER_MEMORY:
             continue
         memory = store.get(ids[i], bump=False)
-        if memory is not None and _linkable(memory) and memory.memory_type not in exclude_types:
+        if memory is not None and _linkable(memory):
             found.append(memory)
             if len(found) == wanted:
                 break
