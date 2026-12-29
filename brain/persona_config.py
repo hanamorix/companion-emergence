@@ -132,7 +132,9 @@ class PersonaConfig:
                 DEFAULT_SEARCHER,
             )
         audit_level = audit_raw.strip().lower() if isinstance(audit_raw, str) else ""
-        if audit_level not in {"off", "metadata", "redacted", "full"}:
+        if audit_level in {"off", "metadata"}:  # retired names (#1074)
+            audit_level = "minimal"
+        if audit_level not in {"minimal", "redacted", "full"}:
             audit_level = DEFAULT_MCP_AUDIT_LOG_LEVEL
         user_name = (
             user_name_raw.strip()

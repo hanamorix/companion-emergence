@@ -300,7 +300,7 @@ def test_chat_mcp_path_surfaces_dispatched_invocations(tmp_path):
 
 
 def test_chat_mcp_path_handles_missing_audit_log(tmp_path):
-    """If the audit log doesn't exist (e.g. mcp_audit_log_level=off),
+    """If the audit log doesn't exist (no tool has been called yet),
     dispatched_invocations is empty — no crash."""
     from brain.bridge.chat import ChatMessage
     from brain.bridge.provider import ClaudeCliProvider

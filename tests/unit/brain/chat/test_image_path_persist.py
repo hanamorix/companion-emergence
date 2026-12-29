@@ -181,7 +181,7 @@ def test_c5b_render_would_leak_without_the_guard():
 # ── C10 — real audit write -> read round trip across audit modes ──────────────
 
 
-@pytest.mark.parametrize("mode", ["full", "redacted", "metadata"])
+@pytest.mark.parametrize("mode", ["full", "redacted", "off"])
 def test_c10_stored_image_path_survives_audit_round_trip(tmp_path: Path, mode: str):
     from brain.bridge.provider import _read_audit_lines_since
     from brain.mcp_server.audit import log_invocation
@@ -207,25 +207,3 @@ def test_c10_stored_image_path_survives_audit_round_trip(tmp_path: Path, mode: s
     # never base64
     assert _REL == records[0]["stored_image_path"]
     assert "data_b64" not in log_path.read_text()
-
-
-def test_c10_audit_off_writes_nothing(tmp_path: Path):
-    from brain.bridge.provider import _read_audit_lines_since
-    from brain.mcp_server.audit import log_invocation
-
-    persona = tmp_path / "canary"
-    persona.mkdir()
-    (persona / "persona_config.json").write_text(
-        json.dumps({"mcp_audit_log_level": "off"}), encoding="utf-8"
-    )
-    log_invocation(
-        persona,
-        name="read_file",
-        arguments={"path": "/x.png"},
-        result_summary="image/png 64B",
-        stored_image_path=_REL,
-    )
-    log_path = persona / "tool_invocations.log.jsonl"
-    # off mode writes no record at all -> feature degrades (documented, acceptable)
-    records = _read_audit_lines_since(log_path, 0) if log_path.exists() else []
-    assert records == []
