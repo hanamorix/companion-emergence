@@ -60,7 +60,7 @@ jobs:
           HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
         run: |
           git fetch origin main
-          numbered="$(git log --format='%H%x09%P%x09%an%x09%s' "$HEAD_SHA..FETCH_HEAD" |
+          numbered="$(git log --first-parent --format='%H%x09%P%x09%an%x09%s' "$HEAD_SHA..FETCH_HEAD" |
             awk -F'\t' -v tested="$HEAD_SHA" '$2 == tested && $3 == "github-actions[bot]" && $4 ~ /^main number [0-9]+$/ {print $1}')"
           if [ -n "$numbered" ]; then
             git checkout --detach "$numbered"
