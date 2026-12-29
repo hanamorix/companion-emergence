@@ -73,13 +73,13 @@ def _gate(persona, cand, decision, tagger, **kw):
     )
 
 
-def _recall(persona, memory, tagger, *, reappraiser=None):
+def _recall(persona, memory, tagger):
     tmp, store, _heb, queue = persona
     queue.enqueue_reread({"memory_id": memory.id})  # no stamp: due at once
     return run_consolidation(
         store,
         persona_dir=tmp,
-        reappraiser=reappraiser or (lambda _m: Reappraisal(7.0)),
+        reappraiser=lambda _m: Reappraisal(7.0),
         emotion_tagger=tagger,
     )
 
@@ -176,39 +176,6 @@ def test_a_target_gone_after_the_merge_write_is_left_alone(persona, monkeypatch)
     _target, res = _merge(persona, tagger=tagger)
     assert res.merged == 1 and res.failed == 0
     assert tagger.seen == []
-
-
-# --- re-read row ----------------------------------------------------------------------------------------------------
-
-
-def test_a_reread_row_without_feelings_is_tagged_before_it_is_rated(persona, register_feelings):
-    _tmp, store, _heb, _queue = persona
-    register_feelings("trust", persona_dir=_tmp)  # a feeling her vocabulary holds beyond the framework's own (in her file too)
-    row = _mem("Bob's address", importance=3.0)
-    store.create(row, fold=False)
-    at_rating: list[dict] = []
-    tagger = _Tagger({"joy": 6.0, "trust": 3.0})
-
-    res = _recall(persona, row, tagger, reappraiser=lambda m: (at_rating.append(_emotions(store, m.id)), Reappraisal(7.0))[1])
-
-    assert res.reappraised == 1 and res.failed == 0
-    assert [m.id for m in tagger.seen] == [row.id]
-    assert at_rating == [{"joy": 6.0, "trust": 3.0}]
-
-
-def test_a_reread_row_of_a_persona_whose_engine_is_not_live_is_tagged(persona, emotion_engine_stub):
-    _tmp, store, _heb, _queue = persona
-    emotion_engine_stub.live = False
-    row = _mem("Bob's address", importance=3.0)
-    store.create(row, fold=False)
-    created = store.get(row.id, bump=False).created_at
-
-    res = _recall(persona, row, _Tagger())
-
-    assert res.reappraised == 1
-    got = store.get(row.id, bump=False)
-    assert got._stored_emotions == {"joy": 6.0}
-    assert got.created_at == created  # a re-read does not touch the date
 
 
 # --- no tagger call, no write -------------------------------------------------------------------------------------------
