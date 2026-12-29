@@ -276,6 +276,22 @@ def test_431_sweep_fails_closed_when_the_soul_exemptions_cannot_be_read(tmp_path
     store.close()
 
 
+def test_1065_sweep_keeps_a_copy_whose_showing_is_waiting(tmp_path):
+    from brain.memory.pending import PendingQueue
+
+    store = MemoryStore(tmp_path / "memories.db")
+    unshown = _mem("Bob fixed the gate.", importance=9.0)
+    shown = _mem("bob fixed the gate.")
+    for m in (unshown, shown):
+        store.create(m)
+    PendingQueue(tmp_path).enqueue_reappraisal(shown.id, source="test")
+
+    run_dedup_sweep(store, tmp_path)
+
+    assert _active_ids(store) == {shown.id}
+    store.close()
+
+
 def _aged(content: str, days_ago: int, *, importance: float = 3.0) -> Memory:
     from datetime import UTC, datetime, timedelta
 

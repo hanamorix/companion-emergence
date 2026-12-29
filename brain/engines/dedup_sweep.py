@@ -33,6 +33,7 @@ from pathlib import Path
 
 from brain.engines.consolidation import _ARCHIVE_FILENAME, _normalize, matchable_types, merge_type
 from brain.health.json_io import append_jsonl
+from brain.memory.pending import PendingQueue
 from brain.memory.store import Memory, MemoryStore
 
 logger = logging.getLogger(__name__)
@@ -95,7 +96,7 @@ def _write_report(persona_dir: Path, report: Report) -> None:
 
 
 def _pick_canonical(members: list[Memory], exempt: set[str]) -> Memory:
-    """Keep a soul-linked member if there is one (#431), then the highest
+    """Keep an exempt member (soul-linked or waiting showing) if there is one (#431, #1065), then the highest
     importance; ties broken by oldest created_at (the longest-standing record
     wins a tie)."""
     ordered = sorted(
@@ -117,19 +118,24 @@ def _live_row(store: MemoryStore, memory_id: str) -> Memory | None:
 
 
 def _load_exempt_ids(persona_dir: Path) -> set[str]:
-    """Memory ids the soul depends on (crystallised, under review, and their merge
-    targets): the same sets forgetting exempts. The sweep never deletes one (#431).
+    """The ids forgetting exempts, which the sweep never deletes (#431): those the soul depends on
+    (crystallised, under review, and their merge targets) and waiting showings (#1065).
     Raises ``SoulExemptionsUnavailableError`` when they cannot be read, before any
     row is touched: a failed read is not "nothing is exempt"."""
-    from brain.forgetting import _load_soul_linked_ids  # lazy: forgetting is heavier
+    # lazy: forgetting is heavier
+    from brain.forgetting import SoulExemptionsUnavailableError, _load_soul_linked_ids
 
     # Fails closed (#431): an unreadable exemption set raises here, so nothing is deleted; the CLI
     # reports it as "dedup-sweep stopped, nothing was deleted" and exits 1 (#502). The set is a snapshot taken once: a row crystallised
-    # mid-pass is not exempt until the next run. Forgetting loads its exemptions once per pass the
-    # same way. The sweep is a one-shot CLI run, and re-reading per row would cost a soul-file read
-    # each time.
+    # mid-pass is not exempt until the next run, and a showing queued mid-pass is not seen either.
+    # Forgetting loads its exemptions once per pass the same way. The sweep is a one-shot CLI run,
+    # and re-reading per row would cost a soul-file read each time.
     crystallised, under_review = _load_soul_linked_ids(persona_dir, caller="dedup_sweep")
-    return crystallised | under_review
+    try:
+        waiting = PendingQueue(persona_dir).waiting_showings()
+    except OSError as exc:
+        raise SoulExemptionsUnavailableError(f"could not read the pending queue: {exc}") from exc
+    return crystallised | under_review | waiting
 
 
 def run_dedup_sweep(
@@ -141,21 +147,20 @@ def run_dedup_sweep(
     """One-time sweep merging existing near-duplicates. Run once over a
     persona's corpus (e.g. via the CLI entry).
 
-    Soul exemptions (#431): before any row is touched, the sweep loads the ids
-    forgetting exempts (crystallised, under soul review, and the merge targets
-    of those ids). A soul-linked row is never archived or deleted. If those
-    sets cannot be read, ``SoulExemptionsUnavailableError`` propagates and
+    Exemptions (#431, #1065): before any row is touched, the sweep loads the exempt ids
+    (``_load_exempt_ids``: soul-linked and waiting showings). An exempt row is never
+    archived or deleted. If those sets cannot be read, ``SoulExemptionsUnavailableError`` propagates and
     nothing is archived, deleted or reported (#392: a failed read is not
     "nothing is exempt").
 
     Primary layer (always on): exact-normalize grouping over ``store.list_active()``
     rows, keyed by text and merge type — zero false-merge risk, deterministic. One
     text held by ``fact`` and ``observation`` rows is a single group, and its
-    canonical is chosen among the ``fact`` rows only (a soul-linked ``observation``
+    canonical is chosen among the ``fact`` rows only (an exempt ``observation``
     stays beside it). For each group of size > 1 the
-    canonical is a soul-linked member if there is one, else the
+    canonical is an exempt member if there is one, else the
     highest-importance member (ties: oldest). Every other member that is not
-    soul-linked is archived (full pre-image, reason "dedup_sweep") then
+    exempt is archived (full pre-image, reason "dedup_sweep") then
     hard-deleted, and the canonical's importance is raised to the max of itself
     and the rows actually merged into it. Each row is re-read first: one that
     vanished, was deactivated, no longer normalises to the canonical, or was
@@ -168,9 +173,9 @@ def run_dedup_sweep(
     merge type or of one ``fact`` and one ``observation`` (#619); a "duplicate"
     verdict merges the later-created of the pair into the earlier the same
     way (archive-then-delete, carry max importance). If the later one is
-    soul-linked, the earlier one is removed instead; a pair of soul-linked
+    exempt, the earlier one is removed instead; a pair of exempt
     rows is left alone. In a ``fact`` and ``observation`` pair the ``observation``
-    is the row removed whichever is later, and a soul-linked ``observation``
+    is the row removed whichever is later, and an exempt ``observation``
     leaves the pair alone. Off by default so the sweep needs no provider to be
     fully deterministic and testable.
 
@@ -202,7 +207,7 @@ def run_dedup_sweep(
         # The kept row is never an observation while a fact of the group exists (#619); only a fact group holds both.
         keepable = [m for m in members if m.memory_type != "observation"] or members
         canonical = _pick_canonical(keepable, exempt)
-        # A soul-linked row always stays (#431); if every other member is one, nothing merges.
+        # An exempt row always stays (#431); if every other member is one, nothing merges.
         removable = [m for m in members if m.id != canonical.id and m.id not in exempt]
         removed: list[Memory] = []
         for dup in removable:
@@ -248,7 +253,7 @@ def run_dedup_sweep(
             )
             report.rows_removed += 1
             removed.append(dup_now)
-        # Count only a group that removed a row (#431, #505): a group of soul-linked rows, or one whose
+        # Count only a group that removed a row (#431, #505): a group of exempt rows, or one whose
         # duplicates all vanished, would otherwise read as "merged" on every re-run.
         if removed:
             report.groups_merged += 1
@@ -260,7 +265,7 @@ def run_dedup_sweep(
             )
             continue
         # Carry the max of the rows actually merged into it (#505: not of rows skipped as gone, nor of
-        # soul-linked rows that stay and keep their own importance).
+        # exempt rows that stay and keep their own importance).
         max_importance = max(float(m.importance) for m in [canonical_now, *removed])
         if max_importance > canonical_now.importance:
             store.update(canonical_now.id, importance=max_importance)
@@ -285,8 +290,8 @@ def _near_dup_pass(
     """Optional near-dup layer (off by default): pairwise-judge the exact-dedup
     survivors and merge any pair the judge calls "duplicate". Fail-open per
     pair (a judge fault skips that pair, never loses a row). The later of a
-    pair is removed, unless it is soul-linked: then the earlier goes instead,
-    and a pair of two soul-linked rows is left alone (#431). Only pairs of one merge type, or of one fact and
+    pair is removed, unless it is exempt (soul-linked or waiting showing): then the earlier goes instead,
+    and a pair of two exempt rows is left alone (#431). Only pairs of one merge type, or of one fact and
     one observation, are judged; of a fact and an observation the observation is the one removed (#619)."""
     # Rows this pass deleted, or found deleted (#431) or deactivated (#505) under it by another writer.
     # Never judged again: a gone ``other`` would cost every later ``cand`` a judge call, and a gone
@@ -309,7 +314,7 @@ def _near_dup_pass(
             if verdict != "duplicate" or (other.id in exempt and cand.id in exempt):
                 continue
             if {cand.memory_type, other.memory_type} == {"fact", "observation"}:
-                # The observation is the row removed, never the fact; a soul-linked observation stays (#619, #431).
+                # The observation is the row removed, never the fact; an exempt observation stays (#619, #431).
                 keep, drop = (cand, other) if cand.memory_type == "fact" else (other, cand)
                 if drop.id in exempt:
                     continue
