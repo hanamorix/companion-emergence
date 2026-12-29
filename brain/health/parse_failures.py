@@ -23,6 +23,7 @@ from pathlib import Path
 from brain.health.json_io import append_jsonl, iter_jsonl
 from brain.health.log_rotation import rotate_rolling_size
 from brain.utils.file_lock import file_lock
+from brain.utils.log_throttle import warn_throttled
 
 logger = logging.getLogger(__name__)
 
@@ -75,8 +76,12 @@ def record_parse_failure(
         with _WRITE_LOCK, file_lock(path):
             rotate_rolling_size(path, MAX_BYTES, ARCHIVE_KEEP, lock_held=True)
             append_jsonl(path, row, lock="held", nonfinite="null")
-    except Exception:  # noqa: BLE001 -- evidence is best-effort by contract
-        logger.warning("could not record a %s parse failure to %s", site, path, exc_info=True)
+    except Exception as exc:  # noqa: BLE001 -- evidence is best-effort by contract
+        reason = f"{type(exc).__name__}, errno {getattr(exc, 'errno', None)}"
+        warn_throttled(
+            logger, f"parse_failures:{path}:{site}:{reason}", "could not record a %s parse failure to %s (%s)", site, path, reason,
+            exc_message=False,  # #1049: the caller is often still handling the parse error, whose message can quote the reply
+        )
 
 
 def count_recent(persona_dir: Path, *, hours: float = 24.0, now: datetime | None = None) -> dict[str, int]:

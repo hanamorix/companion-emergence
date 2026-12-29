@@ -154,10 +154,20 @@ If you decide to pay for signing later, the manual steps:
 
 ### Auto-update
 
-Tauri ships `tauri-plugin-updater` for in-app updates. Not yet
-wired — needs an update server (S3 + signed manifest, or a managed
-service like updately.app). Defer until the first public release
-gets feedback on actual demand.
+The app updates itself through `tauri-plugin-updater`. The release workflow
+signs one file per kind of install and publishes `latest.json`, which every
+installed app reads, older versions included:
+
+| Install | `latest.json` entry | File |
+|---|---|---|
+| macOS | `darwin-aarch64` | `.app.tar.gz` (the updater cannot read a `.dmg`) |
+| Windows, `setup.exe` | `windows-x86_64-nsis` | `-setup.exe` |
+| Windows, `.msi` | `windows-x86_64-msi` | `.msi` |
+| Linux AppImage | `linux-x86_64` | `.AppImage` |
+
+The list is in `scripts/release_updater.py`. `latest.json` is not published
+when an entry is missing, unsigned or points at the wrong kind of file. A
+`.deb` install is sent to the releases page instead.
 
 ## v0.0.11-alpha.4 public release validation — 2026-05-13
 

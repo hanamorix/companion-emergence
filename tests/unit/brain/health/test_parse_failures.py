@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import json
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -90,6 +91,21 @@ def test_the_runtime_log_line_carries_no_reply_text(tmp_path: Path, caplog) -> N
     with caplog.at_level(logging.WARNING):
         pf.record_parse_failure(tmp_path, site="s", raw="SECRET-REPLY-TEXT", error="bad")
     assert "SECRET-REPLY-TEXT" not in caplog.text and "s" in caplog.text
+
+
+def test_a_failed_save_quotes_neither_error(tmp_path: Path, caplog) -> None:
+    """#1049: callers record while the parse error is being handled, and its message can quote the reply. The warning about
+    the failed save says what failed and where, without the message of either error."""
+    (tmp_path / pf.PARSE_FAILURE_LOG).mkdir()  # a folder in its place: nothing can be saved there
+    reply = "-".join(("SECRET", "REPLY"))  # joined here: a traceback shows this file's own lines
+    with caplog.at_level("DEBUG"):
+        try:
+            raise ValueError(reply)
+        except ValueError as exc:
+            pf.record_parse_failure(tmp_path, site="privacy_gate", raw="r", error=str(exc), keep_raw=False)
+    assert "could not record a privacy_gate parse failure" in caplog.text and "ValueError" in caplog.text
+    assert f"errno {errno.EISDIR}" in caplog.text or f"errno {errno.EACCES}" in caplog.text  # why the save failed (EACCES: Windows)
+    assert reply not in caplog.text
 
 
 def test_concurrent_writers_lose_no_rows(tmp_path: Path, monkeypatch) -> None:
