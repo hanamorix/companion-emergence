@@ -1335,7 +1335,11 @@ def search_paragraphs(
     types = store.active_state_memory_types()
     excluded = frozenset(exclude)
     searched_ids = types.keys() if only_ids is None else types.keys() & frozenset(only_ids)
-    rows = [i for i, mid in enumerate(ids) if mid in searched_ids and mid not in excluded]
+    rows = [
+        i
+        for i, mid in enumerate(ids)
+        if mid in searched_ids and mid not in excluded and types[mid] not in dev_constants.MONOLOGUE_UNRETRIEVED_TYPES
+    ]
     if not rows:
         return None
     row_index = np.asarray(rows, dtype=np.intp)

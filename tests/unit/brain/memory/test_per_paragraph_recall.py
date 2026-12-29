@@ -1007,7 +1007,7 @@ def test_the_tool_with_limit_three_keeps_the_three_best_cosine_path_guarantees(
 
 def test_family_tails_are_regrouped_after_all_cosine_path_genuine_results_and_deduplicated() -> None:
     rg0, rm0, rg1, cg, fam_c = _m("rg0"), _m("rm0", "monologue"), _m("rg1"), _m("cg"), _m("fc", "monologue")
-    tail_a, tail_b = _m("ta", "monologue_trace"), _m("tb", "monologue")
+    tail_a, tail_b = _m("ta", "monologue"), _m("tb", "monologue")
     search = _hand_search(
         [
             (RERANKED_PATH, [(rg0, 3.0), (rm0, 2.0)], 1.0, [(tail_a, 0.7), (tail_b, 0.95)]),

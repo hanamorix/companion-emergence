@@ -14,6 +14,7 @@ from dataclasses import asdict
 from datetime import UTC, datetime
 from pathlib import Path
 
+from brain.dev_constants import MONOLOGUE_UNRETRIEVED_TYPES
 from brain.emotion import engine
 from brain.forgetting.salience import SalienceInputs
 from brain.health.json_io import Recovery, append_jsonl, iter_jsonl, read_jsonl
@@ -184,6 +185,8 @@ def search(
     hints = words | {w for phrase in name_phrases for w in phrase}
     hits: list[tuple[dict, bool]] = []
     for entry in iter_jsonl(path, recover=Recovery.RAISE):
+        if entry.get("memory_type") in MONOLOGUE_UNRETRIEVED_TYPES:
+            continue
         matched, by_name = _field_matches(entry.get("summary") or "", words, name_phrases, hints)
         if matched:
             hits.append((entry, by_name))

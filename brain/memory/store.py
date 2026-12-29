@@ -3693,6 +3693,7 @@ class MemoryStore:
         bump: bool | float = True,
         memory_types: Collection[str] | None = None,
         only_ids: Collection[str] | None = None,
+        exclude_types: Collection[str] = (),
     ) -> list[Memory]:
         """Case-insensitive substring search on content.
 
@@ -3718,6 +3719,8 @@ class MemoryStore:
 
         only_ids: when given, only rows with these ids match, applied before ``limit`` the same way (#343). None (default) is
         every row; an empty collection matches nothing.
+
+        exclude_types: rows of these memory types do not match, applied before ``limit`` too. Empty (default): none.
         """
         if query == "":
             raise ValueError("empty query passed to search_text; use list_active() instead")
@@ -3737,6 +3740,9 @@ class MemoryStore:
         if only_ids is not None:
             sql += f" AND id IN {_IDS_FROM_JSON}"
             params.append(json.dumps(list(only_ids)))
+        if exclude_types:
+            sql += f" AND memory_type NOT IN ({','.join('?' * len(exclude_types))})"
+            params.extend(exclude_types)
         sql += " ORDER BY created_at DESC"
         if limit is not None:
             sql += " LIMIT ?"
@@ -3767,6 +3773,7 @@ class MemoryStore:
         keep: Callable[[str], bool] | None = None,
         keep_budget: KeepBudget | None = None,
         only_ids: Collection[str] | None = None,
+        exclude_types: Collection[str] = (),
     ) -> list[tuple[Memory, float]]:
         """FTS5/BM25 text-match search, best-match first.
 
@@ -3808,6 +3815,8 @@ class MemoryStore:
         ``only_ids`` (#343): only rows with these ids match. It is part of the SQL, so it applies before ``limit``: a
         listed row is found however many better matches are not listed. None (default): every row; an empty
         collection matches nothing.
+
+        ``exclude_types``: as in ``search_text``.
         """
         match = _to_fts_match(query)
         if not match:
@@ -3825,6 +3834,9 @@ class MemoryStore:
         if only_ids is not None:
             sql += f" AND m.id IN {_IDS_FROM_JSON}"
             params.append(json.dumps(list(only_ids)))
+        if exclude_types:
+            sql += f" AND m.memory_type NOT IN ({','.join('?' * len(exclude_types))})"
+            params.extend(exclude_types)
         if family_types:
             family = sorted(family_types)
             sql += f" ORDER BY (m.memory_type IN ({','.join('?' * len(family))})) ASC, _bm25 ASC"
@@ -4010,10 +4022,14 @@ class MemoryStore:
         ).fetchall()
         return {row["id"]: _row_to_memory(row) for row in rows}
 
-    def list_active(self, limit: int | None = None) -> list[Memory]:
-        """Return active memories ordered by created_at desc."""
-        sql = "SELECT * FROM memories WHERE active = 1 ORDER BY created_at DESC"
+    def list_active(self, limit: int | None = None, *, exclude_types: Collection[str] = ()) -> list[Memory]:
+        """Return active memories ordered by created_at desc. ``exclude_types``: as in ``search_text``."""
+        sql = "SELECT * FROM memories WHERE active = 1"
         params: list[Any] = []
+        if exclude_types:
+            sql += f" AND memory_type NOT IN ({','.join('?' * len(exclude_types))})"
+            params.extend(exclude_types)
+        sql += " ORDER BY created_at DESC"
         if limit is not None:
             sql += " LIMIT ?"
             params.append(limit)

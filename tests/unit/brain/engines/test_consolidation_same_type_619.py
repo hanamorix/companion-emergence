@@ -71,7 +71,6 @@ def test_merge_type_set_is_exactly_the_three_monologue_types():
 
     assert dev_constants.MONOLOGUE_MERGE_TYPES == frozenset(TRIO)
     assert "monologue_emotion" not in dev_constants.MONOLOGUE_MERGE_TYPES
-    assert "monologue_emotion" in dev_constants.MONOLOGUE_FAMILY_TYPES
 
 
 def test_merge_type_and_matchable_types():

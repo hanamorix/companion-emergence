@@ -14,6 +14,7 @@ import math
 from pathlib import Path
 from typing import Any
 
+from brain.dev_constants import MONOLOGUE_UNRETRIEVED_TYPES
 from brain.grief import breadcrumb, policy
 from brain.memory.store import MemoryStore
 
@@ -63,6 +64,8 @@ def pick_top_grave(*, entries: list[dict], lived_age_hours_now: float) -> dict |
     """
     candidates = []
     for e in entries:
+        if e.get("memory_type") in MONOLOGUE_UNRETRIEVED_TYPES:
+            continue
         inputs = e.get("salience_inputs_at_drop") or {}
         emotion_max = float(inputs.get("emotion") or 0.0)
         bucket = weight_bucket(emotion_max_normalised=emotion_max)

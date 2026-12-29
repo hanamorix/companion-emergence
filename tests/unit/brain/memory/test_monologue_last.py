@@ -1,8 +1,7 @@
 """Name-recall fix R3 (spec §4; criterion C8, semantic side): the monologue
 family ranks last and never displaces a genuine memory.
 
-The kindled's own generated monologue memories (`monologue`, `monologue_trace`,
-`monologue_emotion`, `monologue_soul_candidate`) rank AFTER genuine memories
+The kindled's own generated `monologue` memories rank AFTER genuine memories
 within each path, and genuine candidates are taken first for rerank slots. No
 score multiplier. Covered here for passive recall (`run_semantic_recall`, and
 once through the rendered block) and the `search_memories` tool, on both the
@@ -46,7 +45,7 @@ _EMBEDDER_ID = "r3-test-embedder"
 _RERANKER_ID = "fake-reranker"
 _QUERY = "r3 monologue last query"
 
-_FAMILY = ("monologue", "monologue_trace", "monologue_emotion", "monologue_soul_candidate")
+_FAMILY = ("monologue",)
 # Explicit, strictly increasing `created_at` for every seeded memory (see `_mem`): an order that follows created_at (the
 # `order="age"` sort) must not depend on whether the clock (Windows' is coarse) separates two consecutive inserts. A moment
 # shortly in the past, fixed at import.
@@ -210,7 +209,7 @@ def test_genuine_first_is_a_stable_partition_not_a_score_change(tmp_path: Path) 
     store = MemoryStore(tmp_path / "memories.db")
     a = Memory.create_new(content="a", memory_type="monologue", domain="d")
     b = Memory.create_new(content="b", memory_type="event", domain="d")
-    c = Memory.create_new(content="c", memory_type="monologue_trace", domain="d")
+    c = Memory.create_new(content="c", memory_type="monologue", domain="d")
     d = Memory.create_new(content="d", memory_type="conversation", domain="d")
     pool = {m.id: (m, np.zeros(1, dtype=np.float32)) for m in (a, b, c, d)}
     del store

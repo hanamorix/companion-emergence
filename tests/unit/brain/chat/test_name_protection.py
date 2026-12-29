@@ -241,7 +241,7 @@ def test_the_fading_family_goes_after_every_genuine_hit_keeping_each_groups_orde
     items = [
         ("quokka harbour F1 faded away", "monologue", 9.9),
         ("quokka harbour G1 faded away", "conversation", 5.0),
-        ("quokka harbour F2 faded away", "monologue_trace", 9.0),
+        ("quokka harbour F2 faded away", "monologue", 9.0),
         ("quokka harbour G2 faded away", "conversation", 3.0),
     ]
     out = _fading_block(tmp_path, "p", items, "quokka harbour")

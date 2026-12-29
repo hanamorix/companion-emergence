@@ -25,6 +25,7 @@ import sqlite3
 from pathlib import Path
 from typing import Any
 
+from brain.dev_constants import MONOLOGUE_UNRETRIEVED_TYPES
 from brain.emotion import engine
 from brain.grief import breadcrumb, policy
 from brain.grief.prompt import render_grief_block
@@ -64,6 +65,8 @@ def handle_drop(
     Internally fault-isolated — never raises. The outer try/except in run_pass
     guards only against import-time failures, not runtime errors in this function.
     """
+    if memory.memory_type in MONOLOGUE_UNRETRIEVED_TYPES:
+        return
     try:
         # The memory's feelings through the engine's one read: faded values once the persona is live, the stored values held
         # to 0-10 otherwise (the row is already deleted; the read needs no store).

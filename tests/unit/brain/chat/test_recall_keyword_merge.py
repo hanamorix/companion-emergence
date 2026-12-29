@@ -301,7 +301,7 @@ def test_family_flood_on_the_no_persona_dir_path(n_family: int) -> None:
 def test_full_inject_slots_go_to_genuine_memories_before_monologue_family_ones(tmp_path: Path) -> None:
     store = MemoryStore(":memory:")
     sem = [_mem(store, f"harbour gull entry {i} " + _LONG.replace("quokka", "gull")) for i in range(5)]
-    family = _mem(store, f"{_LONG} (family)", importance=9.9, memory_type="monologue_trace")
+    family = _mem(store, f"{_LONG} (family)", importance=9.9, memory_type="monologue")
     genuine = [_mem(store, f"{_LONG} (genuine {i})", importance=9.0) for i in range(3)]
     rows = _active_rows(_render(store, "quokka", tmp_path, _semantic(full=sem)))
     full_keyword = {rid for rid, body in rows[5:] if not _is_snippet(body)}
@@ -316,7 +316,7 @@ def test_semantic_snippet_tier_renders_in_path_order_not_resorted_by_importance(
     store = MemoryStore(":memory:")
     sem_full = [_mem(store, f"harbour gull entry {i} " + _LONG.replace("quokka", "gull")) for i in range(5)]
     genuine_snip = _mem(store, f"{_LONG} (genuine snippet)", importance=1.0)
-    family_snip = _mem(store, f"{_LONG} (family snippet)", importance=9.9, memory_type="monologue_trace")
+    family_snip = _mem(store, f"{_LONG} (family snippet)", importance=9.9, memory_type="monologue")
     result = _semantic(full=sem_full, snippet=[genuine_snip, family_snip])
     block = _render(store, "zzzunrelated", tmp_path, result)
     ids = [r[0] for r in _active_rows(block)]
