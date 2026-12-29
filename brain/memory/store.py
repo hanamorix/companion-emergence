@@ -3683,8 +3683,7 @@ class MemoryStore:
                     f"WHERE memories_fts MATCH ? AND m.memory_type NOT IN ({','.join('?' * len(exclude_types))}) LIMIT 1"
                 )
                 for term in list(df_by_term):
-                    quoted = '"' + term.replace('"', '""') + '"'
-                    if self._conn.execute(held, (quoted, *exclude_types)).fetchone() is None:
+                    if self._conn.execute(held, (_to_fts_match([term]), *exclude_types)).fetchone() is None:
                         del df_by_term[term]
         except sqlite3.Error:
             warn_throttled(logger, "term_stats", "recall: could not look up the words of a message", exc_message=False)

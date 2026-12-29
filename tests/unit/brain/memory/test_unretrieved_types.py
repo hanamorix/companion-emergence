@@ -12,7 +12,7 @@ from unittest.mock import MagicMock
 import pytest
 
 from brain import grief
-from brain.chat.prompt import _build_recall_block
+from brain.chat.prompt import _build_recall_block, _extract_recall_tokens
 from brain.dev_constants import MONOLOGUE_UNRETRIEVED_TYPES
 from brain.engines.research import ResearchEngine
 from brain.forgetting import graveyard
@@ -149,6 +149,7 @@ def test_a_word_only_these_memories_hold_is_listed_as_not_recognised(tmp_path: P
     block = _build_recall_block(store, "Tell me about Zanzibar and Lisbon", persona_dir=tmp_path)
     listed = block.split("not recognised (searched; no memory found):")[1].lower()
     assert "zanzibar" in listed and "lisbon" not in listed
+    assert _extract_recall_tokens("zanzibar lisbon", store)[0] == "lisbon"  # and ranks as absent for the search
 
 
 def test_the_walk_past_rejected_rows_leaves_the_types_out_too(tmp_path: Path) -> None:
