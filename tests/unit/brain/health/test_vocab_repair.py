@@ -12,6 +12,7 @@ import pytest
 
 from brain.health.reconstruct import PLACEHOLDER_DESCRIPTION
 from brain.memory.store import Memory, MemoryStore
+from tests.home_support import home_is_tmp_path  # noqa: F401  (a fixture, used by name)
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -480,8 +481,9 @@ def test_repair_keeps_the_spelling_of_a_lone_entry(tmp_path: Path) -> None:
     assert by_name["_love_grief_blend"]["description"] == "braided"
 
 
-def test_repair_survives_a_nameless_placeholder_entry_and_keeps_it(tmp_path: Path) -> None:
-    """#801 step 3: a dict that carries the placeholder description but no name used to raise KeyError in Step 1."""
+def test_repair_leaves_a_nameless_placeholder_entry_out_and_bumps_the_rest(tmp_path: Path) -> None:
+    """#801 step 3: a dict that carries the placeholder description but no name used to raise KeyError in Step 1. It is a
+    damaged entry of her file, which the read's repair takes out (#838 3.13)."""
     from brain.health.vocab_repair import run_vocab_repair
 
     nameless = {"description": PLACEHOLDER_DESCRIPTION, "category": "persona_extension"}
@@ -493,8 +495,8 @@ def test_repair_survives_a_nameless_placeholder_entry_and_keeps_it(tmp_path: Pat
         store.close()
     assert report.repaired == 1
     data = json.loads((tmp_path / "emotion_vocabulary.json").read_text(encoding="utf-8"))
-    assert data["emotions"][0] == nameless
-    assert data["emotions"][1]["decay_half_life_days"] == 14.0
+    (kept,) = data["emotions"]
+    assert kept["name"] == "emergence" and kept["decay_half_life_days"] == 14.0
 
 
 def test_repair_patches_a_stub_spelled_otherwise_when_the_reply_names_it_tidied(tmp_path: Path) -> None:
@@ -513,8 +515,9 @@ def test_repair_patches_a_stub_spelled_otherwise_when_the_reply_names_it_tidied(
     assert [(e["name"], e["description"]) for e in data["emotions"]] == [("Quiet Dread", "the held breath before bad news")]
 
 
-@pytest.mark.no_base_failure(reason="the old repair read a file with no emotions list as no entries and finished; the new early return keeps that, so this pins it through the refactor")
+@pytest.mark.usefixtures("home_is_tmp_path")  # a heal applies 5.1's root order: the test's files are under the data home
 def test_repair_finishes_quietly_on_a_file_without_an_emotions_list(tmp_path: Path) -> None:
+    """A file without the list is damaged: it is repaired (here reset, no backup) and there is nothing to work on."""
     from brain.health.vocab_repair import run_vocab_repair
 
     path = tmp_path / "emotion_vocabulary.json"
@@ -525,7 +528,34 @@ def test_repair_finishes_quietly_on_a_file_without_an_emotions_list(tmp_path: Pa
     finally:
         store.close()
     assert report.status == "complete" and report.repaired == 0
-    assert json.loads(path.read_text(encoding="utf-8")) == {"version": 1}
+    assert json.loads(path.read_text(encoding="utf-8")) == {"version": 1, "emotions": []}
+
+
+@pytest.mark.usefixtures("home_is_tmp_path")
+@pytest.mark.parametrize("call", ["should_run", "run"])
+def test_a_damaged_vocabulary_is_repaired_and_cleaned_before_the_vocabulary_repair_works_on_it(call: str, tmp_path: Path) -> None:
+    """#838 spec 3.9: both reads go through the accessor (the copy follows the restored file) and the owner's clean-up runs."""
+    from brain.emotion import vocabulary
+    from brain.health.vocab_repair import run_vocab_repair, should_run_vocab_repair
+    from brain.utils import file_ops
+
+    path = _write_vocab(tmp_path, [_stub_entry("emergence"), _stub_entry("Emergence"), _proper_entry("joy")])
+    path.rename(path.with_name(path.name + ".bak1"))
+    path.write_text("{ not json", encoding="utf-8")
+    vocabulary.set_bridge_owner(True)  # tests/conftest.py puts the flag back
+    if call == "should_run":
+        assert should_run_vocab_repair(tmp_path) is True
+    else:
+        provider = _FakeProvider(response="{}")
+        store = _make_store(tmp_path)
+        try:
+            assert run_vocab_repair(tmp_path, store=store, provider=provider).repaired == 1
+        finally:
+            store.close()
+        assert provider.calls[0]["prompt"].count("- ") == 1  # it worked from the cleaned file: the twin is not asked about
+
+    assert [e["name"] for e in json.loads(path.read_text(encoding="utf-8"))["emotions"]] == ["emergence"]  # the core entry is gone
+    assert vocabulary.copy_matches(path, file_ops.stat_path(path).key)
 
 
 @pytest.mark.no_base_failure(reason="the old repair merged in memory and so never prompted for a dropped twin; the merge now writes the file first, and this pins that the prompt still holds one name")
@@ -572,10 +602,10 @@ def test_repair_never_overwrites_a_description_another_writer_set_since_it_looke
     path = _write_vocab(tmp_path, [_stub_entry("emergence")])
     real = vocabulary_file.replace_fields
 
-    def another_writer_first(vocab_path, changes, *, only_if=None):
+    def another_writer_first(vocab_path, changes, *, only_if=None, **kwargs):
         if "description" in next(iter(changes.values())):  # the description step: someone described it meanwhile
             real(vocab_path, {"emergence": {"description": "described by someone else"}})
-        return real(vocab_path, changes, only_if=only_if)
+        return real(vocab_path, changes, only_if=only_if, **kwargs)
 
     monkeypatch.setattr(vocabulary_file, "replace_fields", another_writer_first)
     provider = _FakeProvider(response='{"emergence": "the repair\'s words"}')
@@ -752,13 +782,14 @@ def test_the_excerpt_search_in_the_owner_still_finds_a_row_for_a_name_her_vocabu
     assert excerpts == ["a quiet tidepool_wonder evening"]
 
 
+@pytest.mark.usefixtures("home_is_tmp_path")
 def test_repair_finishes_quietly_when_the_file_loses_its_emotions_list_after_the_merge(tmp_path: Path, monkeypatch) -> None:
     from brain.emotion import vocabulary_file
     from brain.health.vocab_repair import run_vocab_repair
 
     path = _write_vocab(tmp_path, [_stub_entry("emergence")])
 
-    def merge_then_a_hand_edit(vocab_path, names=None):
+    def merge_then_a_hand_edit(vocab_path, names=None, **_kwargs):
         vocab_path.write_text(json.dumps({"version": 1, "emotions": None}), encoding="utf-8")
         return vocabulary_file.MergeResult([("dropped", "kept")])
 
@@ -769,7 +800,7 @@ def test_repair_finishes_quietly_when_the_file_loses_its_emotions_list_after_the
     finally:
         store.close()
     assert report.status == "complete" and report.repaired == 0
-    assert json.loads(path.read_text(encoding="utf-8")) == {"version": 1, "emotions": None}
+    assert json.loads(path.read_text(encoding="utf-8")) == {"version": 1, "emotions": []}
 
 
 def test_repair_warns_when_provider_json_matches_no_stub(tmp_path: Path, caplog) -> None:

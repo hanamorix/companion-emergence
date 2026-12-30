@@ -14,6 +14,7 @@ def test_load_default_is_none(tmp_path: Path) -> None:
             {
                 "user_name": "bob",
                 "provider": "claude-cli",
+                "searcher": "ddgs",
                 "model": "sonnet",
             }
         )
@@ -45,6 +46,6 @@ def test_existing_persona_without_field_loads_cleanly(tmp_path: Path) -> None:
     """Backward-compat: old persona_config.json without last_opened_at loads as None."""
     path = tmp_path / "persona_config.json"
     # Old-style file: no last_opened_at key at all
-    path.write_text(json.dumps({"provider": "claude-cli", "model": "sonnet"}))
+    path.write_text(json.dumps({"provider": "claude-cli", "searcher": "ddgs", "model": "sonnet"}))
     cfg = PersonaConfig.load(path)
     assert cfg.last_opened_at is None

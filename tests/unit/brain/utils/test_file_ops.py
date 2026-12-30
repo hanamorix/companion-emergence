@@ -128,6 +128,13 @@ def test_read_bytes_stat_gives_the_bytes_and_the_stat_key(tmp_path: Path) -> Non
     assert file_ops.read_bytes_stat(str(path)) == (b"hello", key)
 
 
+def test_handle_key_is_the_stat_key_of_the_file_an_open_handle_holds(tmp_path: Path) -> None:
+    path = tmp_path / "a.bin"
+    path.write_bytes(b"hello")
+    with file_ops.open_read(path) as fh:
+        assert file_ops.handle_key(fh) == file_ops.stat_key(os.stat(path)) == file_ops.stat_path(path).key
+
+
 @pytest.mark.skipif(os.name == "nt", reason="a file that is open cannot be replaced on Windows")
 def test_read_bytes_stat_takes_the_key_from_the_open_handle(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     path = tmp_path / "a.bin"

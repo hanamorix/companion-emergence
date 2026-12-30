@@ -15,8 +15,10 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from brain import dev_constants
 from brain.health import log_rotation
 from brain.health.json_io import append_jsonl, encode_jsonl
+from brain.tools.naming import _WORDED_RESULT_KEYS
 
 logger = logging.getLogger(__name__)
 
@@ -51,6 +53,14 @@ _SENSITIVE_KEYS = {
     "work_id",
     # #273: a visited URL is as identifying as a search query.
     "url",
+    # Maps keyed by feeling names.
+    "emotions",
+    "emotion_half_lives",
+    "all",
+    "body_emotions",
+    "emotion_at_ingest",
+    # Keys are love types, which a migrated soul may word itself.
+    "by_love_type",
 }
 
 
@@ -59,7 +69,7 @@ def _audit_mode(persona_dir: Path) -> str:
     try:
         from brain.persona_config import PersonaConfig
 
-        return PersonaConfig.load(persona_dir / "persona_config.json").mcp_audit_log_level
+        return PersonaConfig.load(persona_dir / "persona_config.json", persona_dir=persona_dir).mcp_audit_log_level
     except Exception as exc:  # noqa: BLE001
         logger.warning("failed to load persona MCP audit config: %s", exc)
     return "redacted"
@@ -85,7 +95,9 @@ def _redact_value(value: Any, *, key: str = "") -> Any:
     if isinstance(value, dict):
         return {str(k): _redact_value(v, key=str(k)) for k, v in value.items()}
     if isinstance(value, list):
-        return [_redact_value(item) for item in value]
+        return [_redact_value(item, key=key) for item in value]
+    if isinstance(value, str) and value and key not in dev_constants.AUDIT_PLAIN_KEYS and key not in _WORDED_RESULT_KEYS:
+        return _REDACTED
     return value
 
 
@@ -124,7 +136,7 @@ def log_invocation(
         Args the LLM passed in. Will be JSON-serialised; non-JSON values
         fall through to ``default=str``.
     result_summary:
-        Compact preview of the result. Truncated to 140 chars + "…" if longer.
+        The whole result. Truncated here, after redaction, to 140 chars + "…".
     error:
         ``None`` on success; ``str(exc)`` on dispatch failure.
     outcome:

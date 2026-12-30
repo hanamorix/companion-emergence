@@ -97,6 +97,10 @@ def test_iter_audit_full_skips_corrupt_in_gz_archive(tmp_path: Path, caplog) -> 
     assert any(
         "malformed" in r.message.lower() or "skipping" in r.message.lower() for r in caplog.records
     )
+    # [#838 s16] and the archive is repaired by the read: the bad line is kept aside, the archive rewritten without it.
+    kept = list((tmp_path / "damaged_files").glob("*/soul_audit.2024.jsonl.gz.damaged.jsonl"))
+    assert len(kept) == 1
+    assert [e["seq"] for e in iter_audit_full(tmp_path)] == ["a", "b", "active"]
 
 
 def test_iter_audit_full_archives_only_no_active(tmp_path: Path) -> None:

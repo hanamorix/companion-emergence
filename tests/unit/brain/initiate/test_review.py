@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import json
 import sqlite3
+from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
 from unittest.mock import MagicMock, patch
@@ -244,6 +245,26 @@ def test_a_refused_call_keeps_every_reach_out_for_the_next_run(
     assert read_candidates(tmp_path) == []
     rows = (tmp_path / "initiate_audit.jsonl").read_text(encoding="utf-8").splitlines()
     assert [json.loads(row)["candidate_id"] for row in rows] == waiting
+
+
+@pytest.mark.no_base_failure(reason="guards #1014 on the promote-all loop, which lets a refusal through on main")
+def test_a_refusal_after_d_failed_three_times_goes_on_to_the_central_pass_too(tmp_path: Path, monkeypatch) -> None:
+    def _d_timed_out(candidates, *, deps):
+        result, dcall = _promote_all_reflection_run(candidates, deps=deps)
+        return replace(result, decisions=[]), replace(dcall, failure_type="timeout")
+
+    monkeypatch.setattr("brain.initiate.review.reflection_run", _d_timed_out)
+    monkeypatch.setattr(
+        "brain.initiate.review.read_recent_d_calls",
+        lambda *_a, **_k: [MagicMock(failure_type="timeout")] * 3,
+    )
+    emit_initiate_candidate(
+        tmp_path, kind="message", source="dream", source_id="dream_abc", emotional_snapshot=_snap(), semantic_context=_ctx()
+    )
+    provider = MagicMock(complete=MagicMock(side_effect=ProviderAuthDeferred("not now")))
+    with pytest.raises(ProviderAuthDeferred):
+        run_initiate_review_tick(tmp_path, provider=provider, voice_template="x", cap_per_tick=3)
+    assert len(read_candidates(tmp_path)) == 1
 
 
 @pytest.mark.parametrize(("stopping", "failure", "kept"), [

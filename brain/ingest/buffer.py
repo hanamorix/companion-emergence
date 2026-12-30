@@ -20,6 +20,7 @@ from collections.abc import Iterator
 from contextlib import ExitStack, closing, contextmanager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from typing import NamedTuple
 
 from brain.health.json_io import (
     Recovery,
@@ -27,10 +28,13 @@ from brain.health.json_io import (
     encode_jsonl,
     iter_jsonl_reversed,
     read_json,
+    read_json_result,
     read_jsonl,
+    read_text_result,
     write_json,
     write_jsonl,
 )
+from brain.health.jsonl_nul_repair import keep_damaged_lines
 from brain.utils.atomic_write import fsync_dir, save_with_backup_text
 from brain.utils.file_lock import file_lock
 from brain.utils.file_ops import delete_file, list_dir, stat_path
@@ -125,8 +129,9 @@ def ingest_turn(persona_dir: Path, turn: dict) -> str:
 def session_append_lock(persona_dir: Path, session_id: str) -> Iterator[None]:
     """Hold the buffer's append lock: the lock ``ingest_turn`` takes (through ``append_jsonl``) for this session.
 
-    A caller that reads the buffer and then removes it (the session rollover) holds this across the read,
-    the archive write and the removal, so a row appended in between waits and cannot be removed unseen.
+    A caller that reads the buffer and then removes it (the session rollover) or rewrites it (compaction, the
+    folds, the sections migration) holds this across the read, the archive write and the removal or replace, so
+    a row appended in between waits and cannot be lost unseen.
     Not re-entrant: an ``ingest_turn`` of the same session inside the block, on any thread of this process,
     waits for the block to end. Lock order: take the chat registry lock (``brain.chat.session.registry_lock``)
     first when a caller needs both, and never take the registry lock while holding this one.
@@ -157,7 +162,7 @@ def read_session(persona_dir: Path, session_id: str) -> list[dict]:
     """Return the turns from a session buffer, skipping malformed lines (a line the JSON parser cannot load stops the read)."""
     # RAISE: compaction rewrites the buffer from this read and ingest advances its cursor on it, so a failed
     # read must raise (as it always did), never look like an empty session.
-    return read_jsonl(_session_path(persona_dir, session_id), recover=Recovery.RAISE)
+    return read_jsonl(_session_path(persona_dir, session_id), recover=Recovery.RAISE, persona_dir=persona_dir)
 
 
 def session_silence_minutes(turns: list[dict]) -> float:
@@ -208,18 +213,24 @@ def read_cursor(persona_dir: Path, session_id: str) -> str | None:
     Returns None when the cursor file is missing, empty, or its content
     doesn't parse as an ISO-8601 timestamp. Callers treat None as
     "extract from the beginning."
+
+    A damaged file is kept aside for 14 days and an empty one written
+    (#838 3.10). Accepted: the extraction then starts from the beginning
+    again; there is no backup, because an older cursor repeats work just
+    the same.
     """
     path = _cursor_path(persona_dir, session_id)
     if not path.exists():
         return None
+    # outside the try: an I/O fault raises (an OSError that is also a ValueError), it is not "no cursor"
+    text = read_text_result(path, default=str, persona_dir=persona_dir).data.strip()
+    if not text:
+        return None
     try:
-        text = path.read_text(encoding="utf-8").strip()
-        if not text:
-            return None
         datetime.fromisoformat(text.replace("Z", "+00:00"))
-        return text
     except ValueError:
         return None
+    return text
 
 
 def write_cursor(persona_dir: Path, session_id: str, ts: str) -> None:
@@ -260,11 +271,30 @@ def write_rolled_to(persona_dir: Path, session_id: str, successor_id: str) -> No
     )
 
 
-def read_rolled_to(persona_dir: Path, session_id: str) -> str | None:
-    """Return the successor sid this session rolled over to, or None if absent/malformed."""
-    data = read_json(_rolled_to_path(persona_dir, session_id), default=dict, expect=dict)
+def read_rolled_to(persona_dir: Path, session_id: str, *, recover: Recovery = Recovery.DEFAULT) -> str | None:
+    """Return the successor sid this session rolled over to, or None if absent/malformed. With ``Recovery.RAISE`` a pointer that
+    is there and cannot be used raises instead."""
+    data = read_json(
+        _rolled_to_path(persona_dir, session_id), default=dict, recover=recover, expect=dict, persona_dir=persona_dir
+    )
     succ = data.get("successor")
     return succ if isinstance(succ, str) and succ else None
+
+
+def successor_chain(persona_dir: Path, session_id: str, *, recover: Recovery = Recovery.DEFAULT) -> Iterator[str]:
+    """The sids ``session_id`` rolled over to, nearest first (the one walk of the ``rolled_to`` pointers).
+
+    A visited set guards a cycle, not a depth cap, so a long legitimate chain is followed to its end (round-6 L-1). Raises
+    ``ValueError`` for a cycle or a pointer naming a sid that fails validation; ``recover`` as in :func:`read_rolled_to`."""
+    visited = {session_id}
+    current = session_id
+    while (nxt := read_rolled_to(persona_dir, current, recover=recover)) is not None:
+        _validate_session_id(nxt)
+        if nxt in visited:
+            raise ValueError(f"cyclic rolled_to chain from {session_id!r}")
+        visited.add(nxt)
+        yield nxt
+        current = nxt
 
 
 def _backoff_path(persona_dir: Path, session_id: str) -> Path:
@@ -282,8 +312,9 @@ def _backoff_path(persona_dir: Path, session_id: str) -> Path:
 def read_backoff(persona_dir: Path, session_id: str) -> dict | None:
     """Return the backoff state ({failures: int, first_failure_at: str}, plus ``failing_end_ts`` when the failing chunk's end
     was recorded) or None if the file is missing, empty, or malformed."""
-    data = read_json(_backoff_path(persona_dir, session_id), default=lambda: None, expect=dict)
-    if data is None or "failures" not in data or "first_failure_at" not in data:
+    # Accepted (#838 B72, P4): a read that fails starts the failure count anew; not saving would stop it with the fault.
+    data = read_json(_backoff_path(persona_dir, session_id), default=dict, expect=dict, persona_dir=persona_dir)
+    if "failures" not in data or "first_failure_at" not in data:
         return None
     try:
         # Validate ts parses
@@ -315,6 +346,43 @@ def delete_backoff(persona_dir: Path, session_id: str) -> None:
     delete_file(path)
 
 
+class NotNow(NamedTuple):
+    """Why a conversation must not be rewritten, rolled over or deleted now: the persona-relative path of the file or folder at
+    fault, or None for a busy lock. ``reason`` is what is wrong with ``file``, as a text says it."""
+
+    file: str | None
+    reason: str = "an unexpected error"
+
+
+def keep_damaged_turns_aside(persona_dir: Path, session_id: str, *, marker_held: bool = False, lock_held: bool = False) -> int | NotNow:
+    """The call every path makes before it rewrites, rolls over or deletes a conversation's buffer (#838 4.1, 7.8).
+
+    First the daily step for this one conversation puts back what it lost (``daily_copy.run_conversation_copies``); then the
+    buffer's damaged lines are kept aside, the readable records of a damaged line taking its place
+    (``jsonl_nul_repair.keep_damaged_lines``, whose arguments and count these are). ``NotNow`` when something is lost and not
+    put back, or that cannot be told, or the file is busy: the caller then neither rewrites nor deletes. ``marker_held`` and
+    ``lock_held`` name the locks the caller holds for this conversation.
+
+    ``NotNow`` too while the archive marker cannot be read (#838 B72): no batch could be archived, so no fold is made."""
+    # lazy: that module imports this one
+    from brain.health.daily_copy import run_conversation_copies
+
+    persona_dir = Path(persona_dir)
+    held = run_conversation_copies(persona_dir, only={session_id}, marker_held=marker_held, lock_held=lock_held).held
+    if held:
+        return held.get(session_id) or next(iter(held.values()))
+    try:
+        read_archive_marker(persona_dir, session_id)
+    except OSError as exc:  # json-io: ok -- #838 B72: the read reported it
+        marker = _archive_marker_path(persona_dir, session_id)
+        # lazy: those modules import this one
+        from brain.health.daily_copy import _reason
+
+        return NotNow(marker.relative_to(persona_dir).as_posix(), _reason(exc, marker))
+    kept = keep_damaged_lines(persona_dir, _session_path(persona_dir, session_id), marker_held=marker_held, lock_held=lock_held)
+    return NotNow(None) if kept is None else kept  # None: another holds the marker, or a damaged line arrived meanwhile
+
+
 def rewrite_session_atomic(persona_dir: Path, session_id: str, turns: list[dict]) -> None:
     """Atomically replace the active buffer with ``turns`` (verbatim).
 
@@ -342,14 +410,6 @@ def rewrite_session_atomic(persona_dir: Path, session_id: str, turns: list[dict]
 _ARCHIVE_SEGMENT_MAX_BYTES = 5 * 1024 * 1024
 
 
-def _archive_path(persona_dir: Path, session_id: str) -> Path:
-    """Resolve the LEGACY single-file archive path <persona>/archived_conversations/
-    <session_id>.jsonl. Retained for back-compat: a pre-segmentation archive still
-    reads. New writes roll into ``<session_id>.<NNN>.jsonl`` segments."""
-    _validate_session_id(session_id)
-    return _archived_conversations_dir(persona_dir) / f"{session_id}.jsonl"
-
-
 def _archive_segments(persona_dir: Path, session_id: str) -> list[tuple[int, Path]]:
     """Return existing ``<sid>.<NNN>.jsonl`` segments as (num, path), numeric-sorted."""
     _validate_session_id(session_id)
@@ -365,15 +425,20 @@ def _archive_segments(persona_dir: Path, session_id: str) -> list[tuple[int, Pat
     return out
 
 
-def _archive_read_order(persona_dir: Path, session_id: str) -> list[Path]:
+def archive_files(persona_dir: Path, session_id: str) -> list[Path]:
     """All archive files for a sid in provenance order: the legacy single file (if
-    present, the oldest) then every rolling segment, numeric-ordered."""
-    paths: list[Path] = []
-    legacy = _archive_path(persona_dir, session_id)
-    if legacy.exists():
-        paths.append(legacy)
-    paths.extend(p for _, p in _archive_segments(persona_dir, session_id))
-    return paths
+    present, the oldest: the LEGACY ``<sid>.jsonl``, which a pre-segmentation archive
+    still is) then every rolling segment ``<sid>.<NNN>.jsonl``, numeric-ordered. Reads
+    only: no folder is made (a missing one has no files), and one that cannot be listed
+    raises."""
+    _validate_session_id(session_id)
+    folder = persona_dir / "archived_conversations"
+    ranked: list[tuple[int, str]] = []
+    for name in list_dir(folder):
+        parsed = conversation_file_session(name)
+        if parsed is not None and parsed[0] == session_id:
+            ranked.append((parsed[1], name))
+    return [folder / name for _rank, name in sorted(ranked)]
 
 
 def append_archive(persona_dir: Path, session_id: str, records: list[dict]) -> int:
@@ -424,8 +489,8 @@ def read_archive(persona_dir: Path, session_id: str) -> list[dict]:
     provenance order, skipping corrupt lines (tolerates a torn trailing line / a
     zero-length trailing segment left by a crash mid-roll)."""
     out: list[dict] = []
-    for p in _archive_read_order(persona_dir, session_id):
-        out.extend(read_jsonl(p, recover=Recovery.RAISE))
+    for p in archive_files(persona_dir, session_id):
+        out.extend(read_jsonl(p, recover=Recovery.RAISE, persona_dir=persona_dir))
     return out
 
 
@@ -437,7 +502,7 @@ def read_archive(persona_dir: Path, session_id: str) -> list[dict]:
 _EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
 
 
-def _latest_user_ts_in_file(path: Path) -> datetime | None:
+def _latest_user_ts_in_file(path: Path, *, persona_dir: Path | None = None) -> datetime | None:
     """The ``ts`` of the last ``speaker == "user"`` row of one conversation file (the last in file order), or None.
 
     The file is read from its end backwards and the read stops at that row (``iter_jsonl_reversed``), so only a file with no
@@ -445,7 +510,7 @@ def _latest_user_ts_in_file(path: Path) -> datetime | None:
     skipped with a warning and the read goes on backwards. A bad line, including one the JSON parser cannot load, is skipped
     by the reader with its own warning, so it never hides an earlier user row. A file that cannot be read reads as empty
     (the reader warns)."""
-    with closing(iter_jsonl_reversed(path)) as rows:
+    with closing(iter_jsonl_reversed(path, persona_dir=persona_dir)) as rows:
         for row in rows:
             if row.get("speaker") != "user":
                 continue
@@ -460,7 +525,7 @@ def _latest_user_ts_in_file(path: Path) -> datetime | None:
     return None
 
 
-def _latest_user_ts_in_active_files(persona_dir: Path) -> datetime | None:
+def _latest_user_ts_in_active_files(persona_dir: Path, *, read_only: bool = False) -> datetime | None:
     try:
         session_ids = list_active_sessions(persona_dir)
     except OSError:
@@ -474,16 +539,16 @@ def _latest_user_ts_in_active_files(persona_dir: Path) -> datetime | None:
             path = _session_path(persona_dir, session_id)  # the folder exists (it was just listed): nothing is created
         except ValueError:
             continue  # a file name that is not a session id is not a session buffer
-        ts = _latest_user_ts_in_file(path)
+        ts = _latest_user_ts_in_file(path, persona_dir=None if read_only else persona_dir)
         if ts is not None and (latest is None or ts > latest):
             latest = ts
     return latest
 
 
-def _latest_user_ts_in_session_archive(persona_dir: Path, session_id: str) -> datetime | None:
+def _latest_user_ts_in_session_archive(persona_dir: Path, session_id: str, *, read_only: bool = False) -> datetime | None:
     """The latest user ``ts`` of one archived session: its files from the last backwards, stopping at the first that holds one."""
     try:
-        files = _archive_read_order(persona_dir, session_id)
+        files = archive_files(persona_dir, session_id)
     except OSError:
         warn_throttled(
             logger, "last_user_turn_ts:unlistable_session", "last_user_turn_ts: the archived files of session %s cannot be listed",
@@ -491,14 +556,14 @@ def _latest_user_ts_in_session_archive(persona_dir: Path, session_id: str) -> da
         )
         return None
     for path in reversed(files):
-        ts = _latest_user_ts_in_file(path)
+        ts = _latest_user_ts_in_file(path, persona_dir=None if read_only else persona_dir)
         if ts is not None:
             return ts
     return None
 
 
-def _archived_file_session(name: str) -> tuple[str, int] | None:
-    """The session id and rank of an archived conversation file's name, or None for any other name.
+def conversation_file_session(name: str) -> tuple[str, int] | None:
+    """The session id and rank of a conversation file's name (a buffer's ``<sid>.jsonl`` has rank -1), or None for any other name.
 
     ``<sid>.jsonl`` is the legacy single file (rank -1, before every segment); ``<sid>.<NNN>.jsonl`` is segment NNN. A session id
     holds no dot, so the first dot ends it."""
@@ -529,7 +594,7 @@ def archived_files_written_since(persona_dir: Path, since: datetime) -> list[Pat
     since_ns = (since - _EPOCH) // timedelta(microseconds=1) * 1000
     out: list[Path] = []
     for name in names:
-        if _archived_file_session(name) is None:
+        if conversation_file_session(name) is None:
             continue
         try:
             stat = stat_path(folder / name)
@@ -543,7 +608,7 @@ def archived_files_written_since(persona_dir: Path, since: datetime) -> list[Pat
     return out
 
 
-def _latest_user_ts_in_archive(persona_dir: Path, best: datetime | None) -> datetime | None:
+def _latest_user_ts_in_archive(persona_dir: Path, best: datetime | None, *, read_only: bool = False) -> datetime | None:
     """The later of ``best`` (the newest user ``ts`` already found, None for none) and the newest archived user ``ts``."""
     # Not ``_archived_conversations_dir``: it creates the folder. A missing folder lists as [].
     folder = persona_dir / "archived_conversations"
@@ -557,7 +622,7 @@ def _latest_user_ts_in_archive(persona_dir: Path, best: datetime | None) -> date
     # Each session's last file is read off this one listing: its largest numbered segment, else the legacy file.
     last_file: dict[str, tuple[int, str]] = {}
     for name in names:
-        parsed = _archived_file_session(name)
+        parsed = conversation_file_session(name)
         if parsed is None:
             continue
         session_id, rank = parsed
@@ -581,13 +646,13 @@ def _latest_user_ts_in_archive(persona_dir: Path, best: datetime | None) -> date
     for mtime, session_id in visits:
         if best is not None and best >= mtime:
             break  # no later session can hold a turn newer than the best found, so no further file is opened
-        ts = _latest_user_ts_in_session_archive(persona_dir, session_id)
+        ts = _latest_user_ts_in_session_archive(persona_dir, session_id, read_only=read_only)
         if ts is not None and (best is None or ts > best):
             best = ts
     return best
 
 
-def last_user_turn_ts(persona_dir: Path) -> datetime | None:
+def last_user_turn_ts(persona_dir: Path, *, read_only: bool = False) -> datetime | None:
     """The ``ts`` (aware, UTC) of the user's last turn, from the conversation files, or None when no file holds one.
 
     Every conversation file is read from its end backwards to its last ``speaker == "user"`` row (``_latest_user_ts_in_file``).
@@ -597,8 +662,10 @@ def last_user_turn_ts(persona_dir: Path) -> datetime | None:
     a user turn, the walk ending as soon as the best ``ts`` found (the active one included) is not older than the next
     session's last-file modification time, so the read is bounded with no window constant. The answer is the later of the
     active files' and the archive's newest user ``ts``. A naive ``ts`` means UTC. Reads only: no folder is created.
+    ``read_only`` (a dry run) writes no alarm-log row for a file that cannot be read.
     """
-    return _latest_user_ts_in_archive(persona_dir, _latest_user_ts_in_active_files(persona_dir))
+    best = _latest_user_ts_in_active_files(persona_dir, read_only=read_only)
+    return _latest_user_ts_in_archive(persona_dir, best, read_only=read_only)
 
 
 def last_conversation_turns(persona_dir: Path) -> list[dict]:
@@ -612,7 +679,7 @@ def last_conversation_turns(persona_dir: Path) -> list[dict]:
 
     def read(path: Path) -> list[dict]:
         try:
-            return read_jsonl(path, recover=Recovery.RAISE)
+            return read_jsonl(path, recover=Recovery.RAISE, persona_dir=persona_dir)
         except Exception:
             logger.exception("last_conversation_turns: %s cannot be read; skipped", path.name)
             return []
@@ -622,14 +689,14 @@ def last_conversation_turns(persona_dir: Path) -> list[dict]:
     active = {sid: read(folder / f"{sid}.jsonl") for sid in list_active_sessions(persona_dir)}
     archived: dict[str, list[tuple[int, Path]]] = {}
     for path in archived_files_written_since(persona_dir, _EPOCH):
-        if (parsed := _archived_file_session(path.name)) is not None:
+        if (parsed := conversation_file_session(path.name)) is not None:
             archived.setdefault(parsed[0], []).append((parsed[1], path))
     newest = next(
         (sid for sid, rows in active.items() if any(r.get("speaker") == "user" and lenient_utc(r.get("ts")) == last for r in rows)),
         None,
     )
     if newest is None:  # its archive was last written at or after that turn, so no older one is opened
-        written = {parsed[0] for p in archived_files_written_since(persona_dir, last) if (parsed := _archived_file_session(p.name))}
+        written = {parsed[0] for p in archived_files_written_since(persona_dir, last) if (parsed := conversation_file_session(p.name))}
         newest = next((sid for sid in written if _latest_user_ts_in_session_archive(persona_dir, sid) == last), "")
     rows = [row for _, path in sorted(archived.get(newest, [])) for row in read(path)] + active.get(newest, [])
     turns = {
@@ -657,14 +724,17 @@ def _archive_marker_path(persona_dir: Path, session_id: str) -> Path:
 
 def read_archive_marker(persona_dir: Path, session_id: str) -> str | None:
     """Return the last completed archive-batch key for this session, or None
-    when the sidecar is missing, empty, or unreadable."""
+    when the sidecar is missing or empty. One that cannot be read raises
+    ``OSError``, which puts the batch off (#838 B72); once the second look has
+    moved the marker aside, the batch may be appended once more.
+
+    A damaged marker is kept aside for 14 days and an empty one written
+    (#838 3.10). Accepted: the batch is then taken as not yet archived, so it
+    can be archived a second time; there is no backup for the same reason."""
     path = _archive_marker_path(persona_dir, session_id)
     if not path.exists():
         return None
-    try:
-        text = path.read_text(encoding="utf-8").strip()
-    except OSError:
-        return None
+    text = read_text_result(path, default=str, persona_dir=persona_dir).data.strip()
     return text or None
 
 
@@ -759,13 +829,15 @@ def acquire_compaction_lock(
     except FileExistsError:
         # Held — decide whether it is stale and reapable.
         reap = False
-        holder = read_json(path, default=dict, expect=dict)  # empty/torn payload (or unreadable): not alive
+        read = read_json_result(path, default=dict, expect=dict, persona_dir=persona_dir)  # empty/torn payload: not alive
+        holder = read.data
         try:
             holder_pid = int(holder.get("pid", -1))
         except (TypeError, ValueError):
             holder_pid = -1
         holder_token = holder.get("token") if isinstance(holder.get("token"), str) else None
-        if holder_pid <= 0 or not process_identity.holder_alive(holder_pid, holder_token):
+        # A holder that cannot be read ("defaulted") is not taken as dead: only the age test below takes its lock (#838 2.3).
+        if read.outcome != "defaulted" and (holder_pid <= 0 or not process_identity.holder_alive(holder_pid, holder_token)):
             reap = True
         else:
             try:

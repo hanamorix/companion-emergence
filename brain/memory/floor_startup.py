@@ -315,7 +315,7 @@ def compute_missing_floors(
             from brain.memory.store import MemoryStore
 
             store = MemoryStore(Path(persona_dir) / "memories.db", integrity_check=False)
-        except Exception:  # noqa: BLE001
+        except Exception:  # noqa: BLE001  # json-io: ok -- #838 6.4, the shared open reports a refusal
             logger.exception("floor_startup: could not open the store; floor not computed")
             _record_failure("cosine", activity_marker())
             return

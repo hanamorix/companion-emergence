@@ -6,7 +6,8 @@ Run it with the built runtime's own Python, because the program is looked up bes
     app/src-tauri/python-runtime/bin/python3 -B -P scripts/check_bundled_sqlite3.py
 
 A small made-up database is damaged in four ways. Each time `.recover` writes SQL, the same program loads that SQL into a new
-file, Python runs an integrity check on the file, and its rows are compared with the original's. Exits 1 on the first failure.
+file, Python runs an integrity check on the file, and its rows are compared with the original's. Then the app's own repair
+is run on such a database, and has to read it with the program. Exits 1 on the first failure.
 It also fails when the program contains linenoise and linenoise's copyright notice is not beside it.
 Everything happens in a temporary folder.
 """
@@ -87,6 +88,37 @@ def check(program: Path) -> None:
                 raise SystemExit(f"FAIL: .recover after damage '{name}' did not give back what it should")
 
 
+def check_salvage() -> None:
+    """The app's own repair of a damaged database has to find the program and read with it (#838). It runs the program with
+    another command line than the check above, and reads with Python instead, without saying so, when that fails."""
+    from brain.utils import sqlite_open
+
+    read = sqlite_open._read_with_python
+
+    def only_after_the_program(source: Path, out: Path, **kwargs) -> bool:
+        if kwargs.get("damaged") is None:  # Python's own reading of the damaged file
+            raise SystemExit("FAIL: the repair did not read the damaged database with SQLite's program")
+        return read(source, out, **kwargs)
+
+    with tempfile.TemporaryDirectory(prefix="check-salvage-") as folder:
+        damaged, work = Path(folder, "notes.db"), Path(folder, "work")
+        work.mkdir()
+        make_database(damaged)
+        damaged.write_bytes(DAMAGE["table page"](damaged.read_bytes()))
+        sqlite_open._read_with_python = only_after_the_program
+        try:
+            out = sqlite_open.salvage_database(damaged, work)
+        finally:
+            sqlite_open._read_with_python = read
+        if out is None:
+            raise SystemExit("FAIL: the repair got nothing out of the damaged database")
+        with closing(sqlite3.connect(out)) as conn:
+            found = len(conn.execute(_QUERY).fetchall())
+    print(f"  the app's repair: {found} of {ROWS} rows")
+    if not found:
+        raise SystemExit("FAIL: the repair gave back no row")
+
+
 def main() -> None:
     from brain.utils.sqlite_program import bundled_sqlite3
 
@@ -96,6 +128,7 @@ def main() -> None:
     print("  program:", program)
     check_notice(program)
     check(program)
+    check_salvage()
 
 
 if __name__ == "__main__":

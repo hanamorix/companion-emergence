@@ -215,7 +215,10 @@ def write_record(persona_dir: Path, filename: str, record: dict[str, Any]) -> No
 def read_record(persona_dir: Path, filename: str) -> dict[str, Any] | None:
     """The record, or None when missing or unreadable as a JSON object (a reader never trusts a broken file)."""
     try:
-        return read_json(path(persona_dir, filename), default=lambda: None, recover=Recovery.CONTENT, expect=dict)
+        record = read_json(
+            path(persona_dir, filename), default=dict, recover=Recovery.CONTENT, expect=dict, persona_dir=persona_dir
+        )
+        return record or None
     except Exception:  # noqa: BLE001 - an unreadable watcher file is "no record"; the writer retries next poll
         return None
 

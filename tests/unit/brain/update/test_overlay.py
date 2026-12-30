@@ -63,7 +63,8 @@ def test_rollback_without_previous_reverts_and_keeps_the_overlay(tmp_path):
     assert (tmp_path / ENTRY_A["dir"]).is_dir()
 
 
-def test_corrupt_or_non_object_state_reads_as_no_overlay(tmp_path):
+def test_corrupt_or_non_object_state_reads_as_no_overlay(tmp_path, monkeypatch):
+    monkeypatch.setenv("KINDLED_HOME", str(tmp_path))  # the overlay folder is under the data home, where it is repaired
     (tmp_path / "current.json").write_text("[1, 2]", encoding="utf-8")
     assert overlay.read_state(tmp_path) == {"active": None, "previous": None}
     (tmp_path / "current.json").write_text("{not json", encoding="utf-8")

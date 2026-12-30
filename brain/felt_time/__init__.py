@@ -89,16 +89,14 @@ def _dream_label(persona_dir: Path, row: Anchor, dream_id: str | None) -> str:
 
     First daemon_state.json's last_dream summary, when that record is at or after the row:
     the heartbeat writes it in the same heartbeat, just after the log row, so in the normal
-    case the label is there on the first tick and memories.db is not opened. Read-only.
+    case the label is there on the first tick and memories.db is not opened. It writes nothing but
+    the repair of a damaged daemon_state.json.
     """
-    from brain.health.json_io import Recovery, read_json_result
+    from brain.engines.daemon_state import read_daemon_state
 
     row_t = _parse_ts(row.ts)
     try:
-        raw = read_json_result(
-            persona_dir / "daemon_state.json", default=dict, recover=Recovery.DEFAULT, expect=dict
-        ).data
-        last = raw.get("last_dream") if isinstance(raw, dict) else None
+        last = read_daemon_state(persona_dir).data.get("last_dream")
         if isinstance(last, dict) and isinstance(last.get("summary"), str):
             last_t = _parse_ts(last.get("timestamp"))
             if last_t is not None and row_t is not None and last_t >= row_t:
@@ -119,7 +117,7 @@ def _dream_label(persona_dir: Path, row: Anchor, dream_id: str | None) -> str:
 
     try:
         store = MemoryStore(str(db_path), integrity_check=False)
-    except Exception as exc:  # noqa: BLE001 - D6: unopenable counts unlabelled; retried next tick
+    except Exception as exc:  # noqa: BLE001 - D6: unopenable counts unlabelled; retried next tick  # json-io: ok -- #838 6.4
         # Retried every tick while the dream is the newest, so throttled (#367): one WARNING an hour.
         warn_throttled(
             logger, "felt_time_dream_store_open", "felt_time: memories.db could not be opened for a dream label: %.200s",
@@ -236,7 +234,7 @@ class FeltTime:
             (a for a in all_anchors if a.type == "arc" and (_arc_log_index(a) or 0) > folded_upto),
             key=lambda a: _arc_log_index(a) or 0,  # log order, so the cap evicts the oldest-appended
         )
-        # Positions can shift down: #618's one-time NUL repair restores a record a NUL run
+        # Positions can shift down: the JSONL pass's NUL step (#618, #838) restores a record a NUL run
         # swallowed, so every row after it moves down one. A row already folded then shows
         # up again past folded_upto; skip any event identical to one already held (a copy
         # carries nothing new). The restored record itself sits below folded_upto and is
@@ -359,6 +357,7 @@ class FeltTime:
             energy_long_avg=carry.long_avg,
             energy_long_weight=carry.long_weight,
             energy_feelings=feelings,
+            extra=self._state.extra,
         )
         persist(self._state, self.persona_dir)
 
@@ -369,7 +368,7 @@ def _replay_from_logs(persona_dir: Path) -> FeltTimeState:
     after a replay — this is honest: a recovered brain doesn't get to fabricate
     its accumulated age."""
     # Arc anchors only (#676 D16): dream, growth and soul are filled by the next tick under
-    # D7, so the read-only loader never opens memories.db for a dream label. Like a tick, keep
+    # D7, so the loader never opens memories.db for a dream label. Like a tick, keep
     # the last _ARC_ANCHOR_CAP arc events and take the last as the arc anchor, in write order
     # (position in arcs.log.jsonl), not by timestamp (#676 D27): an arc_opened row is stamped
     # with its seed's earlier time, and a rebuild that kept by timestamp would leave the next
