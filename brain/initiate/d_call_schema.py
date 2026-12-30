@@ -28,7 +28,7 @@ FailureType = Literal[
 def make_d_call_id(now: datetime) -> str:
     """Generate a sortable, unique D-call ID. Format: dc_<iso8601>_<rand>."""
     stamp = now.strftime("%Y-%m-%dT%H-%M-%S")
-    return f"dc_{stamp}_{secrets.token_hex(4)}"
+    return f"dc_{stamp}_{secrets.token_hex(2)}"
 
 
 @dataclass
