@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 from pathlib import Path
 
+from brain.dev_constants import MONOLOGUE_UNRETRIEVED_TYPES
 from brain.emotion.engine_utils import memory_feelings
 from brain.memory.hebbian import HebbianMatrix
 from brain.memory.store import Memory, MemoryStore
@@ -114,6 +115,7 @@ def add_memory(
     # (not the full phrase) so partial-match memories surface correctly.
     # Exclude the new memory itself.
     related_ids: list[str] = []
+    named_ids: list[str] = []  # those of them the caller is told about
     auto_link_error: str | None = None
     try:
         # Extract up to 3 significant keywords from the content (skip short words)
@@ -136,6 +138,8 @@ def add_memory(
                 hebbian.strengthen(memory.id, rel.id, delta=0.5)
                 related_ids.append(rel.id)
                 seen_ids.add(rel.id)
+                if rel.memory_type not in MONOLOGUE_UNRETRIEVED_TYPES:
+                    named_ids.append(rel.id)
     except Exception as exc:
         # Hebbian strengthening is best-effort — don't fail the write, but do
         # surface the partial failure so callers and logs are not misled.
@@ -148,7 +152,7 @@ def add_memory(
         "created": True,
         "id": memory.id,
         "importance": effective_importance,
-        "auto_linked_to": related_ids,
+        "auto_linked_to": named_ids,
         **dropped,
     }
     if auto_link_error is not None:

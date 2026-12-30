@@ -133,7 +133,7 @@ def _seed_fixture(tmp_path: Path) -> tuple[MemoryStore, Memory, Memory]:
 
 
 def _canned_conclusive_result(active_mem: Memory) -> SemanticRecallResult:
-    return SemanticRecallResult(full=[active_mem], snippet=[], scores={active_mem.id: 0.91})
+    return SemanticRecallResult(standouts=[active_mem], scores={active_mem.id: 0.91})
 
 
 # ---------------------------------------------------------------------------
@@ -216,12 +216,14 @@ def _semantic_full_plus_snippet(store: MemoryStore) -> tuple[SemanticRecallResul
     snippet_mem = Memory.create_new(
         content="a quieter memory of the same lighthouse evening", memory_type="event", domain="d"
     )
+    other_full = Memory.create_new(content="the harbour wall", memory_type="event", domain="d")
     store.create(full_mem)
+    store.create(other_full)
     store.create(snippet_mem)
+    # Three: the first ceil(2/3 x 3) = 2 are full, the last is a snippet.
     result = SemanticRecallResult(
-        full=[full_mem],
-        snippet=[snippet_mem],
-        scores={full_mem.id: 0.9, snippet_mem.id: 0.7},
+        standouts=[full_mem, other_full, snippet_mem],
+        scores={full_mem.id: 0.9, other_full.id: 0.8, snippet_mem.id: 0.7},
     )
     return result, full_mem, snippet_mem
 

@@ -38,8 +38,6 @@ from tests.unit.brain.memory.test_monologue_last import (
     _warm,
 )
 
-_FAMILY_TYPES = ("monologue", "monologue_trace", "monologue_emotion", "monologue_soul_candidate")
-
 
 def _pool_of(specs: list[tuple[str, str, float]]):
     """`(id, memory_type, cosine)` specs -> (cosine_scored, pool) for the pure
@@ -84,7 +82,7 @@ def test_a_family_memory_in_the_plain_top_fifty_is_in_the_pool_alongside_fifty_g
     """5 family memories at 0.90 and 50 genuine at 0.50-0.75: the plain top 50
     holds the 5 family and 45 genuine, so the pool is ALL 50 genuine plus the
     5 family (55 entries), genuine first."""
-    specs = [(f"f{i}", _FAMILY_TYPES[i % 4], 0.90 - i * 0.001) for i in range(5)]
+    specs = [(f"f{i}", "monologue", 0.90 - i * 0.001) for i in range(5)]
     specs += [(f"g{i}", "event", 0.75 - i * 0.005) for i in range(CANDIDATE_POOL)]
     scored, pool = _pool_of(specs)
 
@@ -97,7 +95,7 @@ def test_a_family_memory_in_the_plain_top_fifty_is_in_the_pool_alongside_fifty_g
 
 def test_a_family_memory_outside_the_plain_top_fifty_is_not_in_the_pool() -> None:
     specs = [(f"g{i}", "event", 0.95 - i * 0.002) for i in range(CANDIDATE_POOL)]
-    specs += [("f_low", "monologue", 0.60), ("f_lower", "monologue_trace", 0.10)]
+    specs += [("f_low", "monologue", 0.60), ("f_lower", "monologue", 0.10)]
     scored, pool = _pool_of(specs)
 
     ids = _ids_of(genuine_first_coarse_cut(scored, pool))
@@ -108,7 +106,7 @@ def test_a_family_memory_outside_the_plain_top_fifty_is_not_in_the_pool() -> Non
 def test_family_memories_that_outscore_every_genuine_one_never_displace_a_genuine_one() -> None:
     """60 family at 0.99 and 3 genuine far below: the plain top 50 is all
     family, so the pool is the 3 genuine plus those 50 family (53 entries)."""
-    specs = [(f"f{i}", _FAMILY_TYPES[i % 4], 0.99 - i * 0.001) for i in range(60)]
+    specs = [(f"f{i}", "monologue", 0.99 - i * 0.001) for i in range(60)]
     specs += [("g0", "event", 0.30), ("g1", "conversation", 0.20), ("g2", "event", 0.10)]
     scored, pool = _pool_of(specs)
 
@@ -122,7 +120,7 @@ def test_family_memories_that_outscore_every_genuine_one_never_displace_a_genuin
 def test_a_genuine_memory_far_below_every_family_cosine_still_leads_the_pool() -> None:
     """No hidden multiplier: near-zero and negative genuine cosines, family at
     0.9, and the genuine memories still come first."""
-    specs = [(f"f{i}", "monologue_trace", 0.90 - i * 0.001) for i in range(60)]
+    specs = [(f"f{i}", "monologue", 0.90 - i * 0.001) for i in range(60)]
     specs += [("g_near_zero", "event", 0.05), ("g_negative", "event", -0.20)]
     scored, pool = _pool_of(specs)
 
@@ -162,7 +160,7 @@ def test_the_cut_equals_the_two_scan_reference_including_ties() -> None:
     specs = [
         (
             f"m{i}",
-            rng.choice(("event", "monologue", "conversation", "monologue_trace")),
+            rng.choice(("event", "monologue", "conversation", "monologue")),
             rng.choice((0.1, 0.2, 0.3, 0.4, 0.5)),  # coarse values force many ties
         )
         for i in range(300)
@@ -239,7 +237,7 @@ def test_passive_recall_pool_is_the_genuine_then_the_plain_top_fifty_family(
     assert coarse_ids[:3] == _ids(genuine)
     assert coarse_ids[3:] == _ids(family[:CANDIDATE_POOL]), "family: the plain top 50, by cosine"
     assert result is not None and result.path == path
-    assert set(_ids(genuine)) <= set(_ids([*result.full, *result.snippet]))
+    assert set(_ids(genuine)) <= set(_ids(result.standouts))
 
 
 @pytest.mark.parametrize("path", ["cosine", "reranked"])
@@ -282,7 +280,7 @@ def test_a_family_memory_above_the_cosine_floor_still_surfaces_after_fifty_genui
     result = run_semantic_recall(store, tmp_path, _QUERY)
 
     assert result is not None and result.path == "cosine"
-    assert _ids([*result.full, *result.snippet]) == _ids(family)
+    assert _ids(result.standouts) == _ids(family)
 
 
 def test_the_tool_surfaces_the_same_family_memories_on_the_cosine_path(
@@ -374,7 +372,7 @@ def test_with_fifty_genuine_memories_the_rerank_prefix_holds_no_family_memory(
         f.content in call for call in rec.scored_calls() for f in family
     )
     assert result is not None and result.path == "reranked"
-    assert set(_ids([*result.full, *result.snippet])).isdisjoint(_ids(family))
+    assert set(_ids(result.standouts)).isdisjoint(_ids(family))
 
 
 def test_the_tool_removes_excluded_ids_before_the_cut_so_they_take_no_place_in_the_pool(

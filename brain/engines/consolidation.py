@@ -206,13 +206,13 @@ def _normalize(text: str) -> str:
 
 def merge_type(memory_type: str) -> str:
     """The type a memory counts as when deciding whether two memories may merge (#619): its own ``memory_type``, except that
-    the three monologue types (``MONOLOGUE_MERGE_TYPES``) are one type. The label returned for them is ``"monologue"``."""
-    return "monologue" if memory_type in MONOLOGUE_MERGE_TYPES else memory_type
+    the types in ``MONOLOGUE_MERGE_TYPES`` are one type. The label returned for them is ``"monologue_trace"``."""
+    return "monologue_trace" if memory_type in MONOLOGUE_MERGE_TYPES else memory_type
 
 
 def matchable_types(memory_type: str) -> frozenset[str]:
     """The ``memory_type`` values of the existing rows a candidate of ``memory_type`` may match, merge into or be dropped as
-    an exact duplicate of: its own merge type (all three monologue types for a monologue one), and for an ``observation``
+    an exact duplicate of: its own merge type (all of ``MONOLOGUE_MERGE_TYPES`` for one of them), and for an ``observation``
     also ``fact`` (an observation can become a fact, never the reverse; owner S9)."""
     if memory_type in MONOLOGUE_MERGE_TYPES:
         return MONOLOGUE_MERGE_TYPES

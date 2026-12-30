@@ -13,10 +13,12 @@ from __future__ import annotations
 import logging
 import math
 import sqlite3
+import sys
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
+from brain.dev_constants import MONOLOGUE_UNRETRIEVED_TYPES
 from brain.initiate.emit import emit_initiate_candidate, read_candidates
 from brain.initiate.new_sources import (
     GateThresholds,
@@ -285,10 +287,7 @@ def run_resonance_tick(
 
     hebbian = HebbianMatrix(persona_dir / "hebbian.db")
     try:
-        top = top_n_most_active_memories(
-            hebbian,
-            n=thresholds.recall_resonance_top_n,
-        )
+        top = top_n_most_active_memories(hebbian, n=sys.maxsize)  # cut to the top N below
     finally:
         hebbian.close()
 
@@ -301,7 +300,17 @@ def run_resonance_tick(
     baseline = MemoryActivationBaseline(persona_dir / "memory_activation_baseline.db")
 
     try:
+        taken = 0
         for memory_id, current_activation in top:
+            if taken == thresholds.recall_resonance_top_n:
+                break
+            # bump=False: this read is for the type and, for the staleness gate below, last_accessed_at. It shows her
+            # nothing, so it is not an access; a default get would add 1.0 to recall_count and set last_accessed_at
+            # to now for every memory read here on every tick, about every 15 minutes.
+            memory = store.get(memory_id, bump=False) if store is not None else None
+            if memory is not None and memory.memory_type in MONOLOGUE_UNRETRIEVED_TYPES:
+                continue  # before the top-N cut: it takes none of those places
+            taken += 1
             row = baseline.get(memory_id)
             baseline.update(
                 memory_id,
@@ -312,10 +321,6 @@ def run_resonance_tick(
             if row is None or row.update_count < thresholds.recall_resonance_bootstrap_min_count:
                 continue
 
-            # bump=False: this read exists only to get last_accessed_at for the staleness gate below. It shows her
-            # nothing, so it is not an access; a default get would add 1.0 to recall_count and set last_accessed_at
-            # to now for each of up to 50 memories on every tick, about every 15 minutes.
-            memory = store.get(memory_id, bump=False) if store is not None else None
             if memory is None:
                 continue
 
@@ -367,11 +372,13 @@ def run_resonance_tick(
                 )
                 continue
 
-            top_neighbors = sorted(
-                hebbian.neighbors(memory_id),
-                key=lambda pair: pair[1],
-                reverse=True,
-            )[:3]
+            top_neighbors: list[tuple[str, float]] = []
+            for neighbor_id, weight in sorted(hebbian.neighbors(memory_id), key=lambda pair: pair[1], reverse=True):
+                neighbor = store.get(neighbor_id, bump=False)
+                if neighbor is None or neighbor.memory_type not in MONOLOGUE_UNRETRIEVED_TYPES:
+                    top_neighbors.append((neighbor_id, weight))
+                if len(top_neighbors) == 3:
+                    break
             emit_recall_resonance_candidate(
                 persona_dir,
                 memory=memory,

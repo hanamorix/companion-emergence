@@ -212,7 +212,7 @@ def test_a_dream_that_makes_no_links(persona: _Persona, monkeypatch: pytest.Monk
 def test_a_dream_that_cannot_look_for_memories_is_still_dreamed(persona: _Persona, monkeypatch: pytest.MonkeyPatch) -> None:
     seed = persona.holds("a b c d")
 
-    def broken(*_args: Any) -> None:
+    def broken(*_args: Any, **_kw: Any) -> None:
         raise ValueError("vectors of two sizes")
 
     monkeypatch.setattr(links, "most_alike", broken)

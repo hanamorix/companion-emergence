@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from brain.bridge.provider import LLMProvider
+from brain.dev_constants import MONOLOGUE_UNRETRIEVED_TYPES
 from brain.emotion import engine as emotion_engine
 from brain.emotion.engine_utils import feelings_of
 from brain.emotion.state import EmotionalState
@@ -251,7 +252,7 @@ class DreamEngine:
         results: list[tuple[Memory, float]] = []
         for mid, act in sorted(activation.items(), key=lambda p: p[1], reverse=True):
             mem = self.store.get(mid, bump=False)  # ticked by run_cycle once the dream is dreamed (#587)
-            if mem is not None:
+            if mem is not None and mem.memory_type not in MONOLOGUE_UNRETRIEVED_TYPES:
                 results.append((mem, act))
                 if len(results) >= limit:
                     break
@@ -260,7 +261,7 @@ class DreamEngine:
     def _alike(self, seed: Memory) -> list[Memory]:
         """For a seed without links: the memories most like it (#960). A failure here must not cost the dream."""
         try:
-            return links.most_alike(self.store, self.hebbian, seed.id)
+            return links.most_alike(self.store, self.hebbian, seed.id, exclude_types=MONOLOGUE_UNRETRIEVED_TYPES)
         except Exception as exc:  # noqa: BLE001
             logger.warning("dream found no memories like seed %s: %s", seed.id, exc)
             return []

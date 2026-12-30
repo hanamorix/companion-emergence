@@ -153,9 +153,9 @@ def test_g6_latency_harness_is_able_to_fail() -> None:
         def __init__(self, inner):
             self._inner = inner
 
-        def term_stats(self, terms):
+        def term_stats(self, terms, **kw):
             time.sleep(2 * LATENCY_BUDGET_MS / 1000)
-            return self._inner.term_stats(terms)
+            return self._inner.term_stats(terms, **kw)
 
     store, _ = seed_store(COMMON_STORE_FRACTION)
     try:

@@ -14,6 +14,7 @@ SoulStore and inject the top 5 most-recent as brief highlights.
 from __future__ import annotations
 
 import logging
+import math
 import re
 from collections.abc import Callable
 from pathlib import Path
@@ -22,6 +23,11 @@ from typing import TYPE_CHECKING
 from brain import prompt_strings
 from brain.chat.monologue_prompts import build_monologue_frame, build_reply_frame
 from brain.chat.tool_inventory import build_tool_inventory
+from brain.dev_constants import (
+    MONOLOGUE_UNRETRIEVED_TYPES,
+    RECALL_BUDGET_LONGEST_MULTIPLE,
+    RECALL_FULL_SHARE,
+)
 from brain.emotion.engine_utils import feelings_of
 from brain.engines.daemon_state import DaemonState, get_residue_context
 from brain.engines.research_ambient import build_research_awareness_block
@@ -41,7 +47,6 @@ from brain.memory.relevance import (
     snippet_length,
 )
 from brain.memory.semantic_recall import (
-    FULL_INJECT_STANDOUT_MAX,
     MAX_STANDOUT_COUNT,
     SemanticRecallResult,
     genuine_first_memories,
@@ -958,17 +963,14 @@ def _assemble_active_entries(
     order of ``dev_constants.RECALL_RESULT_GROUP_ORDER`` (by default reranked
     genuine, reranked monologue-family, cosine-path genuine, keyword genuine,
     non-reranked monologue-family, keyword monologue-family), each paragraph's
-    guaranteed slot kept first, at most the semantic cap
-    (``MAX_STANDOUT_COUNT`` = 9; ``semantic_recall.merge_with_keyword``). The
-    semantic results keep their own order inside each group (there is no
-    presentation re-sort, P-11); a memory found by both paths appears once, as
-    a semantic result (I4). No slot is reserved for any keyword hit.
-    Full vs snippet is by POSITION across the merged list (the first
-    ``FULL_INJECT_STANDOUT_MAX`` = 5 full; a semantic result only when its own
-    tier was full), except that a keyword hit with
-    importance >= ``FULL_INJECT_IMPORTANCE`` renders full (at most
-    ``FULL_INJECT_MAX`` of them, S80: only hits shown full because of that rule
-    count toward the 3), even when that makes more than 5 full.
+    guaranteed slot kept first, at most ``MAX_STANDOUT_COUNT``
+    (``semantic_recall.merge_with_keyword``). The semantic results keep their
+    own order inside each group (there is no presentation re-sort, P-11); a
+    memory found by both paths appears once, as a semantic result (I4). No slot
+    is reserved for any keyword hit.
+
+    That list is never cut. The other cleared semantic results follow it, as
+    many as fit the recall budget (#550), and fullness goes by position alone.
 
     No semantic result (P-12): keyword-only turn under today's lexical caps
     (``limit``) and full-inject rule, unchanged.
@@ -976,9 +978,7 @@ def _assemble_active_entries(
     ``keyword_hits`` is already in final keyword order (tier 1, then tier 2, each
     by blended score; genuine before monologue-family). ``tier2_ids`` names the
     hits found only through the extra tokens: they use the importance quota
-    only after tier 1 (S79). ``full`` + ``snippet`` are the one source of
-    truth for WHICH semantic memories and their order; ``hits`` only says
-    which scale surfaced each (its group).
+    only after tier 1 (S79), on a keyword-only turn.
     """
     if semantic_result is None:
         top = keyword_hits[:limit]
@@ -989,34 +989,32 @@ def _assemble_active_entries(
     # RECALL_RESULT_GROUP_ORDER` (a non-reranked monologue memory never takes a
     # slot ahead of a keyword genuine hit), each paragraph's guaranteed slot
     # kept first, at most the semantic cap.
-    semantic_ids = {m.id for m in (*semantic_result.full, *semantic_result.snippet)}
-    semantic_full_ids = {m.id for m in semantic_result.full}
-    merged = merge_with_keyword(
+    today = merge_with_keyword(
         semantic_result.grouped(),
         keyword_hits,
         cap=MAX_STANDOUT_COUNT,
         guaranteed=semantic_result.guaranteed_ids,
     )
-    # S80: the "up to 3" counts only hits shown full BECAUSE of the importance
-    # rule; a hit already full by position does not use one of the 3.
-    beyond = [
-        m
-        for position, m in enumerate(merged)
-        if m.id not in semantic_ids and position >= FULL_INJECT_STANDOUT_MAX
-    ]
-    promoted = _tiered_full_inject_ids(beyond, tier2_ids)
-    # Full by POSITION (the first five), and a semantic result only if its own
-    # tier was full (a non-reranked monologue memory moved below the keyword
-    # genuine hits past position five renders as a snippet).
-    return [
-        (
-            mem,
-            (mem.id in semantic_full_ids and position < FULL_INJECT_STANDOUT_MAX)
-            if mem.id in semantic_ids
-            else (position < FULL_INJECT_STANDOUT_MAX or mem.id in promoted),
-        )
-        for position, mem in enumerate(merged)
-    ]
+    today_ids = {m.id for m in today}
+    ordered = today + [h.memory for h in semantic_result.hits if h.memory.id not in today_ids]
+    full_len, snippet_len = (
+        [len(_peer_attributed(m, _recall_snippet(m, full=full))) for m in ordered]
+        for full in (True, False)
+    )
+
+    def full_places(n: int) -> int:
+        return math.ceil(n * RECALL_FULL_SHARE) if SNIPPET_MODE_ENABLED else n
+
+    # The budget is read again at every step: a longer body that becomes full raises it.
+    n = len(today)
+    while n < len(ordered):
+        places = full_places(n + 1)
+        cost = sum(full_len[:places]) + sum(snippet_len[places : n + 1])
+        longest = max(full_len[: full_places(n)], default=0)
+        if cost > RECALL_BUDGET_LONGEST_MULTIPLE * longest:
+            break
+        n += 1
+    return [(mem, position < full_places(n)) for position, mem in enumerate(ordered[:n])]
 
 
 def _render_active_lines(entries: list[tuple[object, bool]]) -> list[str]:
@@ -1116,11 +1114,10 @@ def _build_recall_block(
     capped query through one search_with_loss call, then the tokens it does not
     reach, filling only leftover slots; both share a single per-turn
     HebbianMatrix handle), render four sections:
-      - active memories: the semantic results first, then the keyword hits in
-        the slots the semantic results leave under the cap of 9 (the first 5
-        positions full, later ones snippets, except a keyword hit with
-        importance ≥ FULL_INJECT_IMPORTANCE renders full); with no semantic
-        result, the keyword hits alone under the lexical caps
+      - active memories: the semantic results and the keyword hits, then as many
+        more semantic results as the recall budget holds
+        (`_assemble_active_entries`); with no semantic result, the keyword hits
+        alone under the lexical caps
       - softened memories (fading; original detail gone)
       - lost memories (no longer in active memory; from graveyard)
       - not recognised (searched; no memory found)
@@ -1140,7 +1137,7 @@ def _build_recall_block(
     Stage-3 Defect-3 fix (Roy's Option-1 ruling): semantic-PRIMARY recall
     (below, when persona_dir is not None) decides the "active:" section's
     LEADING memories — a CONCLUSIVE result's memories come first
-    (`_assemble_active_entries`, option-4 tiers), an INCONCLUSIVE/None result
+    (`_assemble_active_entries`), an INCONCLUSIVE/None result
     leaves the keyword selection alone. (Name-recall fix R4: the keyword hits
     are now always merged in below the semantic ones instead of being
     suppressed by a conclusive result.) The fading/lost partition, the "not
@@ -1437,7 +1434,7 @@ def _build_recall_block(
     # S90 (R5 follow-up): a word on the known-names list is never "not
     # recognised", whatever the store holds: a listed name is known by
     # definition. The words of a matched multi-word name count as listed.
-    stats = store.term_stats(legacy_tokens)
+    stats = store.term_stats(legacy_tokens, exclude_types=MONOLOGUE_UNRETRIEVED_TYPES)
     listed_words = {w for n in names for w in n.split(" ")}
     unfamiliar: list[str] = [
         t
@@ -1493,8 +1490,7 @@ def _build_recall_block(
         )
     )
 
-    # The "active:" section: semantic results first, keyword hits in the slots
-    # they leave, tiers by position (P-10). A CONCLUSIVE semantic result always
+    # The "active:" section (`_assemble_active_entries`). A CONCLUSIVE semantic result always
     # carries at least one surfaced candidate (`run_semantic_recall` returns
     # `None` for every inconclusive/empty case), so it alone keeps the block.
     active_entries = _assemble_active_entries(
@@ -1810,7 +1806,7 @@ def _extract_recall_tokens(user_input: str, store: MemoryStore | None = None) ->
         candidates.append((piece, low, is_cap, is_acro, sent_initial[idx], idx))
 
     stats = (
-        store.term_stats([low for _, low, _, _, _, _ in candidates])
+        store.term_stats([low for _, low, _, _, _, _ in candidates], exclude_types=MONOLOGUE_UNRETRIEVED_TYPES)
         if store is not None
         else {}
     )

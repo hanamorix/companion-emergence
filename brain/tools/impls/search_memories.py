@@ -240,13 +240,10 @@ def _semantic_top_k(
     newer monologue-family memory can precede an older genuine one there by
     the caller's own request.
 
-    Deliberately does NOT reuse ``semantic_recall``'s option-4 surfacing
-    tiers (≤5 full / 6-9 / cap-at-9) — that machinery decides whether to
-    surface an unsolicited passive-recall block at all, and how much of it
-    to show in full vs snippet. Here the model explicitly asked for a
-    search, so a plain top-k ranking is the natural "semantic search"
-    behavior, mirroring how the lexical path is a plain top-k relevance
-    ranking too.
+    Deliberately does NOT reuse passive recall's budget (#550) or its full
+    vs snippet split: here the model explicitly asked for a search, so a
+    plain top-k ranking is the natural "semantic search" behavior, mirroring
+    how the lexical path is a plain top-k relevance ranking too.
 
     Returns ``None`` (never raises) when semantic search cannot run right
     now — no cached vectors yet, an embedding-model failure, or any other

@@ -213,7 +213,7 @@ def recall_at_with_semantic(
     what lets the base code (whose conclusive semantic result suppresses the
     keyword search) and this build be compared on the same turn."""
     result = SemanticRecallResult(
-        full=list(decoys), snippet=[], scores={m.id: 5.0 for m in decoys}
+        standouts=list(decoys), scores={m.id: 5.0 for m in decoys}
     )
     total = 0.0
     with patch("brain.chat.prompt.run_semantic_recall", return_value=result):

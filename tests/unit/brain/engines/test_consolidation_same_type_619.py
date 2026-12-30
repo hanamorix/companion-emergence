@@ -23,7 +23,7 @@ from brain.memory.pending import PendingQueue
 from brain.memory.store import Memory, MemoryStore
 from brain.tools.impls.search_memories import search_memories
 
-TRIO = ("monologue", "monologue_trace", "monologue_soul_candidate")
+PAIR = ("monologue_trace", "monologue_soul_candidate")  # one merge type; `monologue` is its own (#550)
 
 
 @pytest.fixture
@@ -66,22 +66,15 @@ def _contents(store):
 
 
 # ------------------------------------------------------------------ helpers and constant
-def test_merge_type_set_is_exactly_the_three_monologue_types():
-    from brain import dev_constants
-
-    assert dev_constants.MONOLOGUE_MERGE_TYPES == frozenset(TRIO)
-    assert "monologue_emotion" not in dev_constants.MONOLOGUE_MERGE_TYPES
-    assert "monologue_emotion" in dev_constants.MONOLOGUE_FAMILY_TYPES
-
-
 def test_merge_type_and_matchable_types():
     from brain.engines.consolidation import matchable_types, merge_type
 
-    assert len({merge_type(t) for t in TRIO}) == 1
-    assert merge_type("monologue_emotion") not in {merge_type(t) for t in TRIO}
-    assert merge_type("fact") == "fact" and merge_type("dream") == "dream"
-    for t in TRIO:
-        assert matchable_types(t) == frozenset(TRIO)
+    assert len({merge_type(t) for t in PAIR}) == 1
+    others = {"monologue", "monologue_emotion", "fact", "dream"}
+    assert {merge_type(t) for t in others} == others and not {merge_type(t) for t in PAIR} & others
+    for t in PAIR:
+        assert matchable_types(t) == frozenset(PAIR)
+    assert matchable_types("monologue") == frozenset({"monologue"})
     assert matchable_types("observation") == frozenset({"observation", "fact"})
     assert matchable_types("fact") == frozenset({"fact"})
     assert matchable_types("dream") == frozenset({"dream"})
@@ -126,6 +119,8 @@ def test_search_text_with_empty_memory_types_does_not_bump(persona):
         ("fact", "observation"),
         ("journal_entry", "heartbeat"),
         ("observation", "dream"),
+        ("monologue", "monologue_trace"),
+        ("monologue_soul_candidate", "monologue"),
     ],
 )
 def test_a_merge_verdict_naming_a_row_of_another_type_stores_a_new_row(persona, cand_type, target_type):
@@ -146,8 +141,8 @@ def test_a_merge_verdict_naming_a_row_of_another_type_stores_a_new_row(persona, 
     assert stored.memory_type == cand_type and stored.importance == 8.0
 
 
-@pytest.mark.parametrize("cand_type, target_type", [("observation", "fact"), ("monologue", "monologue_trace"),
-                                                    ("monologue_soul_candidate", "monologue"),
+@pytest.mark.parametrize("cand_type, target_type", [("observation", "fact"),
+                                                    ("monologue_soul_candidate", "monologue_trace"),
                                                     ("monologue_trace", "monologue_soul_candidate")])
 @pytest.mark.no_base_failure(reason="same-type and directed-exception merges behave as before; only the cross-type cases are new")
 def test_an_allowed_pair_still_merges_and_the_row_keeps_its_type(persona, cand_type, target_type):
@@ -325,15 +320,15 @@ def test_an_exact_duplicate_of_the_same_type_is_still_dropped(persona):
     assert res.exact_dropped == 2 and store.count(active_only=False) == 2
 
 
-@pytest.mark.no_base_failure(reason="the type-blind drop on base already drops these; this pins that the three monologue types stay one type for the drop")
-def test_the_three_monologue_types_are_one_type_for_the_exact_drop(persona):
+def test_the_exact_drop_does_not_cross_between_monologue_and_the_other_two(persona):
     tmp, store, _heb, queue = persona
     store.create(_mem("Bob wonders about tea", "monologue_trace"))
-    queue.enqueue(_mem("Bob wonders about tea", "monologue_soul_candidate"), source="x")
+    queue.enqueue(_mem("Bob wonders about tea", "monologue_soul_candidate"), source="x")  # dropped
+    queue.enqueue(_mem("Bob wonders about tea", "monologue"), source="x")  # kept: a trace is stored
     queue.enqueue(_mem("Bob wonders about rain", "monologue"), source="x")
-    queue.enqueue(_mem("Bob wonders about rain", "monologue_trace"), source="x")
+    queue.enqueue(_mem("Bob wonders about rain", "monologue_trace"), source="x")  # kept: a monologue came first
     res = _run(persona, lambda c, ctx: Decision("new"))
-    assert res.exact_dropped == 2
+    assert (res.exact_dropped, res.promoted) == (1, 3)
 
 
 def test_exact_drop_observation_against_fact_but_not_the_reverse_in_the_batch(persona):

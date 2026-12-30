@@ -253,7 +253,7 @@ def test_the_touch_fires_once_on_a_conclusive_semantic_result_too(tmp_path):
     store = _world(tmp_path, [_entry("m1", "harbour lights", 1)])
     sem_mem = Memory.create_new(content="the sunlit dock at low tide", memory_type="conversation", domain="us")
     store.create(sem_mem)
-    result = SemanticRecallResult(full=[sem_mem], snippet=[], scores={sem_mem.id: 5.0})
+    result = SemanticRecallResult(standouts=[sem_mem], scores={sem_mem.id: 5.0})
     with patch("brain.chat.prompt.run_semantic_recall", return_value=result), patch(
         "brain.grief.handle_recall_touch"
     ) as touch:

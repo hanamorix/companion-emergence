@@ -212,8 +212,7 @@ def test_pool_below_minimum_takes_the_cosine_path_with_the_persisted_cosine_floo
     assert result.path == "cosine"
     assert result.scale == COSINE_SCORE_SCALE
     assert result.pass_mark == pytest.approx(0.5)
-    assert [m.id for m in result.full] == [mems[0].id, mems[1].id], "cosine order, floor-gated"
-    assert result.snippet == []
+    assert [m.id for m in result.standouts] == [mems[0].id, mems[1].id], "cosine order, floor-gated"
     assert result.scores[mems[0].id] == pytest.approx(0.95, abs=1e-5)
     assert rec.calls == [], "fewer than 5 real candidates: no rerank of any kind"
 
@@ -234,7 +233,7 @@ def test_budget_share_below_five_takes_the_cosine_path(
     result = run_semantic_recall(store, tmp_path, _QUERY)
 
     assert result is not None and result.path == "cosine"
-    assert [m.id for m in result.full] == [m.id for m in mems[:5]]
+    assert [m.id for m in result.standouts] == [m.id for m in mems[:5]]
     assert rec.scored_calls() == [], "the budget fit < 5 real: nothing was scored"
 
 
@@ -267,7 +266,7 @@ def test_uncalibrated_cosine_floor_is_the_fbeta_fit_over_the_bundled_pairs(
 
     assert result is not None
     assert result.pass_mark == pytest.approx(expected)
-    cleared = {m.id for m in result.full}
+    cleared = {m.id for m in result.standouts}
     assert mems[0].id in cleared and mems[1].id in cleared
     assert mems[3].id not in cleared, "a cosine below the bootstrap floor never surfaces"
     n = store._conn.execute("SELECT COUNT(*) AS n FROM cosine_floor_calibration").fetchone()["n"]  # noqa: SLF001
@@ -318,7 +317,7 @@ def test_reranker_failure_takes_the_cosine_path_not_keyword_only(
 
     assert result is not None, "a reranker failure must not demote the turn to keyword-only"
     assert result.path == "cosine" and result.scale == COSINE_SCORE_SCALE
-    assert [m.id for m in [*result.full, *result.snippet]] == [m.id for m in mems[:5]]
+    assert [m.id for m in result.standouts] == [m.id for m in mems[:5]]
 
 
 def test_reranker_failure_on_the_tool_takes_the_cosine_path(
@@ -414,7 +413,7 @@ def test_reranked_path_stamps_the_normalized_scale_and_reports_it(
 
     assert result is not None and result.path == "reranked"
     assert result.scale == CALIBRATION_SCORE_SCALE and result.pass_mark == pytest.approx(1.0)
-    assert [m.id for m in result.full] == [mems[0].id, mems[1].id]
+    assert [m.id for m in result.standouts] == [mems[0].id, mems[1].id]
     (row,) = _cal_rows(store)
     assert row["score_scale"] == CALIBRATION_SCORE_SCALE and row["reranker_model_id"] == _RERANKER_ID
 
@@ -436,7 +435,7 @@ def test_cosine_path_logs_one_row_of_the_first_nine_examined_pass_or_fail(
     result = run_semantic_recall(store, tmp_path, _QUERY)
 
     assert result is not None
-    assert [m.id for m in [*result.full, *result.snippet]] == [m.id for m in mems[:3]]
+    assert [m.id for m in result.standouts] == [m.id for m in mems[:3]]
     (row,) = _cal_rows(store)
     ids = json.loads(row["candidate_ids"])
     scores = json.loads(row["reranker_scores"])

@@ -463,6 +463,7 @@ _VECTORS = {"good": _vec({0: 0.123456}), "nan": np.full(_DIM, np.nan), "zeros": 
         ([None], {"no_vector": 1}, []),
         (["good", "short", "short good"], {"no_vector": 0, "damaged_vector": 0}, [0.1235, 0.1235]),
         (["good", "good", "cut"], {"damaged_vector": 1}, []),
+        (["good", "thought"], {"no_vector": 0, "damaged_vector": 0}, [0.1235]),
     ],
 )
 def test_a_search_records_match_numbers_and_unusable_embeddings(
@@ -474,9 +475,10 @@ def test_a_search_records_match_numbers_and_unusable_embeddings(
     _no_reranker(monkeypatch)
     for name in [*stored, None]:  # the last one is excluded, so no count may see it
         content = "tiny" if name and name.startswith("short") else "a memory long enough to embed"
-        memory = Memory.create_new(content=content, memory_type="event", domain="d")
+        memory_type = "monologue_trace" if name == "thought" else "event"
+        memory = Memory.create_new(content=content, memory_type=memory_type, domain="d")
         store.create(memory)
-        if name and name != "short":
+        if name and name not in ("short", "thought"):
             _put_vector(store, memory.id, _VECTORS[name.removeprefix("short ")])
 
     dispatch("search_memories", {"query": _QUERY, "exclude_ids": [memory.id]}, **_ctx(tmp_path, store))
@@ -598,7 +600,7 @@ def _run_all_three(store: MemoryStore, persona: Path | None) -> dict[str, list[s
         persona_dir=persona,  # type: ignore[arg-type]
     )
     return {
-        "passive": [] if passive is None else [m.content for m in [*passive.full, *passive.snippet]],
+        "passive": [] if passive is None else [m.content for m in passive.standouts],
         "semantic": [m["content"] for m in semantic["memories"]],
         "semantic_mode": [semantic["mode"]],
         "lexical": [m["content"] for m in lexical["memories"]],

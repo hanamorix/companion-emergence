@@ -35,8 +35,10 @@ from brain.forgetting.salience import SalienceInputs
 from brain.memory.pending import PendingQueue
 from brain.memory.relevance import FULL_INJECT_MAX, SNIPPET_COUNT
 from brain.memory.semantic_recall import (
-    FULL_INJECT_STANDOUT_MAX,
+    COSINE_PATH,
     MAX_STANDOUT_COUNT,
+    RERANKED_PATH,
+    SemanticHit,
     SemanticRecallResult,
 )
 from brain.memory.store import Memory, MemoryStore
@@ -70,10 +72,14 @@ def _mem(
     return m
 
 
-def _semantic(*, full: list[Memory], snippet: list[Memory] | None = None) -> SemanticRecallResult:
-    snippet = snippet or []
-    scores = {m.id: 5.0 - i for i, m in enumerate([*full, *snippet])}
-    return SemanticRecallResult(full=full, snippet=snippet, scores=scores)
+def _semantic(
+    standouts: list[Memory], *, extras: list[Memory] | None = None, path: str = RERANKED_PATH
+) -> SemanticRecallResult:
+    cleared = [*standouts, *(extras or [])]
+    scores = {m.id: 5.0 - i for i, m in enumerate(cleared)}
+    family = MONOLOGUE_FAMILY_TYPES
+    hits = [SemanticHit(m, scores[m.id], path, 0, m.memory_type in family) for m in cleared]
+    return SemanticRecallResult(standouts=standouts, scores=scores, hits=hits, path=path)
 
 
 def _active_rows(block: str) -> list[tuple[str, str]]:
@@ -113,15 +119,55 @@ def _seed_keyword_hits(store: MemoryStore, n: int, *, importance: float = 5.0) -
 
 # ---------------------------------------------------------------------------
 # C7: keyword hits fill only the slots semantic leaves, under the cap of 9,
-# taking the next positions; first 5 positions full, later ones snippets.
+# taking the next positions. The first two thirds are full, the rest snippets.
 # ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("standouts", "extras", "snippets_on", "shown", "full"),
+    [
+        pytest.param([100] * 6 + [200] + [100] * 2, [100] * 20, True, 22, 15, id="longer-full-body"),
+        pytest.param([30] * 6 + [1000] * 3, [30] * 5, True, 9, 6, id="never-cut"),
+        pytest.param([100] * 8 + [300], [100] * 20, False, 25, 25, id="snippets-off"),
+    ],
+)
+def test_as_many_meaning_results_as_fit_the_budget(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    standouts: list[int], extras: list[int], snippets_on: bool, shown: int, full: int,
+) -> None:
+    monkeypatch.setattr("brain.chat.prompt.SNIPPET_MODE_ENABLED", snippets_on)
+    store = MemoryStore(":memory:")
+    mems = [_mem(store, f"{i:03d}".ljust(n, "x")) for i, n in enumerate(standouts + extras)]
+    result = _semantic(mems[: len(standouts)], extras=mems[len(standouts) :])
+
+    rows = _active_rows(_render(store, "quokka", tmp_path, result))
+
+    assert [r[0] for r in rows] == [m.id for m in mems[:shown]]
+    assert [not _is_snippet(body) for _, body in rows] == [True] * full + [False] * (shown - full)
+    # a full one is opened (+1), a snippet takes the rank bump, one that is not shown nothing
+    bumps = [_rc(store, m.id) for m in mems]
+    assert bumps[:full] == [1.0] * full
+    assert all(0.0 < b < 1.0 for b in bumps[full:shown])
+    assert bumps[shown:] == [0.0] * (len(mems) - shown)
+
+
+def test_a_meaning_result_that_word_hits_push_out_of_the_nine_follows_them(tmp_path: Path) -> None:
+    store = MemoryStore(":memory:")
+    family = [_mem(store, f"gull note {i}", memory_type="monologue") for i in range(9)]
+    kw = _seed_keyword_hits(store, 2)
+    result = _semantic(family, path=COSINE_PATH)
+
+    ids = [r[0] for r in _active_rows(_render(store, "quokka", tmp_path, result))]
+
+    assert set(ids[:2]) == {m.id for m in kw}
+    assert ids[2:] == [m.id for m in family]
 
 
 def test_keyword_hits_fill_the_slots_semantic_leaves_and_tier_by_position(tmp_path: Path) -> None:
     store = MemoryStore(":memory:")
     sem = [_mem(store, f"unrelated harbour note {i} " + _LONG.replace("quokka", "gull")) for i in range(3)]
     kw = _seed_keyword_hits(store, 10)
-    block = _render(store, "quokka", tmp_path, _semantic(full=sem))
+    block = _render(store, "quokka", tmp_path, _semantic(sem))
 
     rows = _active_rows(block)
     ids = [r[0] for r in rows]
@@ -129,12 +175,8 @@ def test_keyword_hits_fill_the_slots_semantic_leaves_and_tier_by_position(tmp_pa
     assert ids[:3] == [m.id for m in sem]
     assert len(ids) == MAX_STANDOUT_COUNT, "semantic 3 + keyword fills up to the cap of 9, no more"
     assert set(ids[3:]) <= {m.id for m in kw}
-    # full vs snippet BY POSITION across the merged list: first 5 full, rest snippet
-    for pos, (_, body) in enumerate(rows):
-        if pos < FULL_INJECT_STANDOUT_MAX:
-            assert not _is_snippet(body), f"position {pos + 1} must render full"
-        else:
-            assert _is_snippet(body), f"position {pos + 1} must render as a snippet"
+    # full vs snippet BY POSITION across the merged list: two thirds full, rest snippet
+    assert [not _is_snippet(body) for _, body in rows] == [True] * 6 + [False] * 3
 
 
 def test_full_semantic_cap_leaves_no_slot_for_keyword_hits(tmp_path: Path) -> None:
@@ -143,43 +185,29 @@ def test_full_semantic_cap_leaves_no_slot_for_keyword_hits(tmp_path: Path) -> No
     store = MemoryStore(":memory:")
     sem = [_mem(store, f"harbour gull entry {i} " + _LONG.replace("quokka", "gull")) for i in range(9)]
     kw = _seed_keyword_hits(store, 2)
-    result = _semantic(full=sem[:5], snippet=sem[5:])
+    result = _semantic(sem)
     ids = [r[0] for r in _active_rows(_render(store, "quokka", tmp_path, result))]
     assert ids == [m.id for m in sem]
     assert not ({m.id for m in kw} & set(ids))
 
 
-def test_importance_nine_keyword_hit_renders_full_beyond_position_five_at_most_three(
-    tmp_path: Path,
-) -> None:
+def test_an_importance_nine_keyword_hit_below_the_full_places_is_a_snippet(tmp_path: Path) -> None:
     store = MemoryStore(":memory:")
-    sem = [_mem(store, f"harbour gull entry {i} " + _LONG.replace("quokka", "gull")) for i in range(5)]
-    hi = [_mem(store, f"{_LONG} (important {i})", importance=9.0 + i * 0.1) for i in range(4)]
-    result = _semantic(full=sem)
-    block = _render(store, "quokka", tmp_path, result)
-    rows = _active_rows(block)
-    assert [r[0] for r in rows[:5]] == [m.id for m in sem]
-    keyword_rows = rows[5:]
-    assert len(keyword_rows) == 4, "9 - 5 semantic = 4 slots"
-    full_keyword = [rid for rid, body in keyword_rows if not _is_snippet(body)]
-    snippet_keyword = [rid for rid, body in keyword_rows if _is_snippet(body)]
-    assert len(full_keyword) == FULL_INJECT_MAX, "at most 3 importance-9 hits render full"
-    assert len(snippet_keyword) == 1
-    # the three highest-importance hits are the full ones (today's rule)
-    top3 = {m.id for m in sorted(hi, key=lambda m: -m.importance)[:3]}
-    assert set(full_keyword) == top3
-    # more than 5 full in the block overall (5 semantic + 3): the rule holds
-    assert sum(1 for _, body in rows if not _is_snippet(body)) == FULL_INJECT_STANDOUT_MAX + 3
+    sem = [_mem(store, f"harbour gull entry {i} " + _LONG.replace("quokka", "gull")) for i in range(6)]
+    for i in range(3):
+        _mem(store, f"{_LONG} (important {i})", importance=9.5)
+    rows = _active_rows(_render(store, "quokka", tmp_path, _semantic(sem)))
+    assert [not _is_snippet(body) for _, body in rows] == [True] * 6 + [False] * 3
 
 
 def test_hit_found_by_both_paths_appears_once_at_its_semantic_position_with_one_bump(
     tmp_path: Path,
 ) -> None:
     store = MemoryStore(":memory:")
-    sem_full = [_mem(store, f"harbour gull entry {i} " + _LONG.replace("quokka", "gull")) for i in range(5)]
+    sem_full = [_mem(store, f"harbour gull entry {i} " + _LONG.replace("quokka", "gull")) for i in range(6)]
     both = _mem(store, f"{_LONG} (found by both paths)")
-    kw_only = _seed_keyword_hits(store, 3)
-    result = _semantic(full=sem_full, snippet=[both])
+    kw_only = _seed_keyword_hits(store, 2)
+    result = _semantic([*sem_full, both])
     PendingQueue(tmp_path).drain()
     before = {m.id: _rc(store, m.id) for m in [both, *kw_only]}
     block = _render(store, "quokka", tmp_path, result)
@@ -187,8 +215,8 @@ def test_hit_found_by_both_paths_appears_once_at_its_semantic_position_with_one_
     rows = _active_rows(block)
     ids = [r[0] for r in rows]
     assert ids.count(both.id) == 1, "a memory found by both paths appears once"
-    assert ids.index(both.id) == 5, "at its semantic position (the first snippet slot)"
-    assert _is_snippet(rows[5][1]), "and at its semantic tier (snippet), not promoted by the keyword path"
+    assert ids.index(both.id) == 6, "at its semantic position (the first snippet slot)"
+    assert _is_snippet(rows[6][1])
     # one bump: the semantic snippet's top-rank amount (0.8), not doubled
     assert _rc(store, both.id) - before[both.id] == pytest.approx(0.8)
     # a snippet is not opened in full, so it is not queued for a re-check (S72, invariant I5)
@@ -197,18 +225,18 @@ def test_hit_found_by_both_paths_appears_once_at_its_semantic_position_with_one_
 
 
 def test_recall_count_bump_follows_the_render_for_keyword_hits(tmp_path: Path) -> None:
-    """A keyword hit in the first 5 positions renders full and takes the full
-    +1.0 tick; one at position 6+ renders a snippet and takes a fractional
+    """A keyword hit in the first 6 of 9 positions renders full and takes the
+    full +1.0 tick; one at position 7+ renders a snippet and takes a fractional
     rank-weighted tick; a keyword hit that is cut by the cap is never bumped."""
     store = MemoryStore(":memory:")
     sem = [_mem(store, f"harbour gull entry {i} " + _LONG.replace("quokka", "gull")) for i in range(3)]
     kw = _seed_keyword_hits(store, 8)
-    block = _render(store, "quokka", tmp_path, _semantic(full=sem))
+    block = _render(store, "quokka", tmp_path, _semantic(sem))
     rows = _active_rows(block)
     rendered = {r[0] for r in rows}
     for pos, (rid, _body) in enumerate(rows[len(sem) :], start=len(sem)):
         bump = _rc(store, rid)
-        if pos < FULL_INJECT_STANDOUT_MAX:
+        if pos < 6:
             assert bump == pytest.approx(1.0), "full keyword row takes the +1.0 tick"
         else:
             assert 0.0 < bump < 1.0, "snippet keyword row takes a fractional tick"
@@ -259,7 +287,7 @@ def test_merged_fill_takes_genuine_keyword_hits_before_family_ones(tmp_path: Pat
     sem = [_mem(store, f"harbour gull entry {i} " + _LONG.replace("quokka", "gull")) for i in range(5)]
     family = [_mem(store, f"{_LONG} (family {i})", importance=9.9, memory_type="monologue") for i in range(4)]
     genuine = _seed_keyword_hits(store, 2, importance=1.0)
-    ids = [r[0] for r in _active_rows(_render(store, "quokka", tmp_path, _semantic(full=sem)))]
+    ids = [r[0] for r in _active_rows(_render(store, "quokka", tmp_path, _semantic(sem)))]
     assert ids[5:7] == sorted([g.id for g in genuine], key=ids.index)
     assert {ids[5], ids[6]} == {g.id for g in genuine}
     assert set(ids[7:]) <= {m.id for m in family}
@@ -300,11 +328,10 @@ def test_family_flood_on_the_no_persona_dir_path(n_family: int) -> None:
 
 def test_full_inject_slots_go_to_genuine_memories_before_monologue_family_ones(tmp_path: Path) -> None:
     store = MemoryStore(":memory:")
-    sem = [_mem(store, f"harbour gull entry {i} " + _LONG.replace("quokka", "gull")) for i in range(5)]
-    family = _mem(store, f"{_LONG} (family)", importance=9.9, memory_type="monologue_trace")
+    family = _mem(store, f"{_LONG} (family)", importance=9.9, memory_type="monologue")
     genuine = [_mem(store, f"{_LONG} (genuine {i})", importance=9.0) for i in range(3)]
-    rows = _active_rows(_render(store, "quokka", tmp_path, _semantic(full=sem)))
-    full_keyword = {rid for rid, body in rows[5:] if not _is_snippet(body)}
+    rows = _active_rows(_render(store, "quokka", tmp_path, None))
+    full_keyword = {rid for rid, body in rows if not _is_snippet(body)}
     assert full_keyword == {m.id for m in genuine}, "the 3 promoted-full slots are genuine; the family hit is a snippet"
     assert family.id in {rid for rid, _ in rows}
 
@@ -316,8 +343,8 @@ def test_semantic_snippet_tier_renders_in_path_order_not_resorted_by_importance(
     store = MemoryStore(":memory:")
     sem_full = [_mem(store, f"harbour gull entry {i} " + _LONG.replace("quokka", "gull")) for i in range(5)]
     genuine_snip = _mem(store, f"{_LONG} (genuine snippet)", importance=1.0)
-    family_snip = _mem(store, f"{_LONG} (family snippet)", importance=9.9, memory_type="monologue_trace")
-    result = _semantic(full=sem_full, snippet=[genuine_snip, family_snip])
+    family_snip = _mem(store, f"{_LONG} (family snippet)", importance=9.9, memory_type="monologue")
+    result = _semantic([*sem_full, genuine_snip, family_snip])
     block = _render(store, "zzzunrelated", tmp_path, result)
     ids = [r[0] for r in _active_rows(block)]
     assert ids[5:7] == [genuine_snip.id, family_snip.id]
@@ -532,7 +559,7 @@ def test_block_frame_and_section_order_are_preserved_on_a_merged_turn(tmp_path: 
     fading = _mem(store, "the full original quokka story since forgotten in detail")
     store.fade(fading.id, summary="quokka days, long since faded from that summer")
     _bury(tmp_path, "the quokka rooftop morning before the cold rain", "mem-quokka-lost")
-    with patch("brain.chat.prompt.run_semantic_recall", return_value=_semantic(full=[sem])):
+    with patch("brain.chat.prompt.run_semantic_recall", return_value=_semantic([sem])):
         block = _build_recall_block(store, "quokka Zorblaxian", persona_dir=tmp_path)
     lines = block.splitlines()
     assert lines[0] == fill_tool_prefix(_RECALL_SNIPPET_INVITATION, ""), "snippet invitation first when an active section exists"
@@ -607,24 +634,6 @@ def test_a_two_letter_token_in_the_old_top_ten_is_searched_in_tier_two(tmp_path:
     assert ai.id in ids
 
 
-# ---------------------------------------------------------------------------
-# S80: the "up to 3" counts only hits shown full BECAUSE of the importance rule.
-# ---------------------------------------------------------------------------
-
-
-def test_importance_rule_quota_ignores_hits_already_full_by_position(tmp_path: Path) -> None:
-    store = MemoryStore(":memory:")
-    sem = [_mem(store, f"harbour gull entry {i} " + _LONG.replace("quokka", "gull")) for i in range(3)]
-    for i in range(6):
-        _mem(store, f"{_LONG} (important {i})", importance=9.5 - 0.1 * i)
-    rows = _active_rows(_render(store, "quokka", tmp_path, _semantic(full=sem)))
-    assert len(rows) == 9
-    fulls = sum(1 for _, body in rows if not _is_snippet(body))
-    # 3 semantic + keyword positions 4 and 5 by position + 3 promoted by importance beyond position 5
-    assert fulls == 3 + 2 + FULL_INJECT_MAX
-    assert _is_snippet(rows[-1][1])
-
-
 def test_a_fading_memory_reachable_only_through_tier_two_is_still_softened_in(tmp_path: Path) -> None:
     """Tier 2 adds to the softened (fading) section too, after tier 1's hits.
     (The fade is a direct state update: `store.fade` would embed.)"""
@@ -690,17 +699,6 @@ def _quota_store(*, both_tiers_first: bool = False) -> tuple[MemoryStore, list[M
     for i in range(12):
         _mem(store, f"{_COMMON[i % 2]} filler line {i} about nothing in particular", importance=4.0)
     return store, tier1, tier2, " ".join(_RARE + _COMMON)
-
-
-def test_semantic_present_quota_is_spent_on_tier_one_hits_first(tmp_path: Path) -> None:
-    store, tier1, tier2, message = _quota_store()
-    sem = [_mem(store, f"harbour gull entry {i} " + _LONG.replace("quokka", "gull")) for i in range(5)]
-    rows = _active_rows(_render(store, message, tmp_path, _semantic(full=sem)))
-    ids = [r[0] for r in rows]
-    full = {rid for rid, body in rows if not _is_snippet(body)}
-    assert {m.id for m in tier1} <= full, "both tier-1 hits are full (importance rule, beyond position 5)"
-    assert ids.index(tier1[0].id) < min(ids.index(m.id) for m in tier2 if m.id in ids)
-    assert len(full - {m.id for m in sem}) == FULL_INJECT_MAX, "the quota of 3: two tier-1, one tier-2"
 
 
 def test_no_persona_dir_quota_is_spent_on_tier_one_hits_first() -> None:

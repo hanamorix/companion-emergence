@@ -331,7 +331,7 @@ def _promote_all(persona_dir, store, hebbian):
     return run_consolidation(store, persona_dir=persona_dir, hebbian=hebbian, classifier=lambda _c, _ctx: Decision("new"))
 
 
-def test_live_interest_sweep_sample_shows_the_promoted_digest(tmp_path: Path):
+def test_live_interest_sweep_sample_leaves_the_promoted_digest_out(tmp_path: Path):
     from brain.engines.interest_sweep import _lived_sample
 
     persona_dir, store, hebbian, _eng = _live_persona(tmp_path)
@@ -342,7 +342,7 @@ def test_live_interest_sweep_sample_shows_the_promoted_digest(tmp_path: Path):
     finally:
         store.close()
         hebbian.close()
-    assert "(monologue_trace) she thought about the sea" in sample
+    assert "she thought about the sea" not in sample
     assert "lighthouses" not in sample
 
 

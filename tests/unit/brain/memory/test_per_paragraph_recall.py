@@ -232,7 +232,7 @@ def _ids(memories) -> list[str]:
 
 
 def _result_ids(result: SemanticRecallResult) -> list[str]:
-    return _ids([*result.full, *result.snippet])
+    return _ids(result.standouts)
 
 
 def _cal_queries(store: MemoryStore) -> list[tuple[str, str]]:
@@ -845,8 +845,9 @@ def test_a_cosine_path_paragraphs_best_genuine_memory_heads_the_cosine_genuine_g
 
     assert result is not None
     assert _result_ids(result) == _ids(p1[:8]) + [p2[0].id]
-    assert [h.path for h in result.hits] == [RERANKED_PATH] * 8 + [COSINE_PATH]
-    assert [h.paragraph for h in result.hits] == [0] * 8 + [1]
+    by_id = {h.memory.id: h for h in result.hits}
+    assert [by_id[mid].path for mid in _result_ids(result)] == [RERANKED_PATH] * 8 + [COSINE_PATH]
+    assert [by_id[mid].paragraph for mid in _result_ids(result)] == [0] * 8 + [1]
     assert result.guaranteed_ids == (p1[0].id, p2[0].id)
 
 
@@ -1007,7 +1008,7 @@ def test_the_tool_with_limit_three_keeps_the_three_best_cosine_path_guarantees(
 
 def test_family_tails_are_regrouped_after_all_cosine_path_genuine_results_and_deduplicated() -> None:
     rg0, rm0, rg1, cg, fam_c = _m("rg0"), _m("rm0", "monologue"), _m("rg1"), _m("cg"), _m("fc", "monologue")
-    tail_a, tail_b = _m("ta", "monologue_trace"), _m("tb", "monologue")
+    tail_a, tail_b = _m("ta", "monologue"), _m("tb", "monologue")
     search = _hand_search(
         [
             (RERANKED_PATH, [(rg0, 3.0), (rm0, 2.0)], 1.0, [(tail_a, 0.7), (tail_b, 0.95)]),
@@ -1100,8 +1101,7 @@ def _s97_passive_case(tmp_path: Path):
     keyword = Memory.create_new(content=f"{_LONG} (keyword)", memory_type="conversation", domain="us")
     store.create(keyword)
     semantic = SemanticRecallResult(
-        full=[reranked, tail],
-        snippet=[],
+        standouts=[reranked, tail],
         scores={reranked.id: 5.0},
         hits=[
             SemanticHit(reranked, 5.0, RERANKED_PATH, 0, False),
@@ -1135,8 +1135,8 @@ def test_passive_recall_follows_an_edited_group_order(
 
 
 def test_a_family_result_moved_past_position_five_renders_as_a_snippet(tmp_path: Path) -> None:
-    """Positions 1-5 render full: the non-reranked family memory was full in
-    its semantic tier but lands at position 7 behind 5 keyword genuine hits."""
+    """The first ceil(2/3 x 7) = 5 render full: the non-reranked family memory
+    lands at position 7 behind 5 keyword genuine hits."""
     from brain.chat.prompt import _assemble_active_entries
 
     store, semantic, reranked, tail, keyword = _s97_passive_case(tmp_path)
@@ -1359,8 +1359,7 @@ def test_passive_recall_keeps_a_guaranteed_slot_ahead_of_keyword_hits_under_any_
     for m in keyword:
         store.create(m)
     semantic = SemanticRecallResult(
-        full=[head],
-        snippet=[],
+        standouts=[head],
         scores={head.id: 0.9},
         hits=[SemanticHit(head, 0.9, COSINE_PATH, 0, False)],
         path=COSINE_PATH,

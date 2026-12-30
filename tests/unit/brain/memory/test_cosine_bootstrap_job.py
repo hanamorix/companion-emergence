@@ -118,7 +118,7 @@ def test_after_the_job_ran_the_cosine_path_is_active(
 
     result = run_semantic_recall(store, tmp_path, _QUERY)
     assert result is not None and result.path == "cosine"
-    assert mems[0].id in {m.id for m in [*result.full, *result.snippet]}
+    assert mems[0].id in {m.id for m in result.standouts}
     n = store._conn.execute("SELECT COUNT(*) AS n FROM cosine_floor_calibration").fetchone()["n"]  # noqa: SLF001
     assert n == 0, "the bootstrap is never persisted"
 
@@ -138,7 +138,7 @@ def test_a_calibrated_row_gates_the_cosine_path_without_any_bootstrap(
     result = run_semantic_recall(store, tmp_path, _QUERY)
 
     assert result is not None and result.path == "cosine"
-    assert mems[0].id in {m.id for m in [*result.full, *result.snippet]}
+    assert mems[0].id in {m.id for m in result.standouts}
 
 
 # ---------------------------------------------------------------------------
