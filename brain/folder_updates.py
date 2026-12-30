@@ -35,7 +35,7 @@ _NOT_FINISHED = "the one-time updates of %s did not finish (%s); its number was 
 # Accepted limit: one number for the whole folder misses a single file that comes back older (backup, repair, older app).
 # The first update that converts a file must handle that.
 UPDATES: list[tuple[int | None, Callable[[Path], None]]] = [
-    (None, recover_lost_notes),
+    (7, recover_lost_notes),
 ]
 
 
