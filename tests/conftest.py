@@ -1570,3 +1570,11 @@ def model_override() -> Callable[[str, str | None], None]:
         set_job_models({tier: value})
 
     return _set
+
+
+@pytest.fixture(autouse=True)
+def _shown_memories_are_due_at_once() -> Iterator[None]:
+    """No two times fall on one day for the gate, so a queued showing is processed in the next run (#1065)."""
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr("brain.engines.consolidation.day_of", lambda _t: object(), raising=False)
+        yield

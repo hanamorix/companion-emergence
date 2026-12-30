@@ -13,6 +13,7 @@ from unittest.mock import patch
 import pytest
 
 from brain.chat.prompt import _build_recall_block
+from brain.emotion.engine_utils import day_of
 from brain.engines.consolidation import Reappraisal, run_consolidation
 from brain.memory.pending import PendingQueue
 from brain.memory.store import Memory, MemoryStore
@@ -183,3 +184,14 @@ def test_c3_3_batch_enqueue_empty_list_is_a_noop(tmp_path):
     written = queue.enqueue_reappraisals([], source="recall")
     assert written == 0
     assert queue.drain() == []
+
+
+def test_a_shown_memory_waits_for_a_later_day_and_an_idle_chat(tmp_path, monkeypatch):
+    monkeypatch.setattr("brain.engines.consolidation.day_of", day_of)  # the real day
+    store = MemoryStore(tmp_path / "memories.db")
+    for text, stamp in [("Bob keeps bees", None), ("Bob sold a boat", "2020-01-01"), ("Bob has a dog", "2020-01-01")]:
+        PendingQueue(tmp_path).enqueue_reappraisal(store.create(_mem(text)), source="recall", stamp=stamp)  # None: now
+    # The answers to "is the chat idle" in each run: one for each item that is due, none for today's.
+    for idle, done in [([False], 0), ([True, False], 1), ([True], 1), ([], 0)]:
+        monkeypatch.setattr("brain.bridge.cli_throttle.is_chat_idle", iter(idle).__next__)
+        assert run_consolidation(store, persona_dir=tmp_path).reappraised == done

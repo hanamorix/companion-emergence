@@ -413,8 +413,6 @@ def test_a_reappraise_item_environment_failure_is_requeued_as_a_reappraise_item(
     assert result.reappraised == 1 and store.get(r2.id, bump=False).importance == 9.0
     rows = _queue_rows(queue)
     assert len(rows) == 1 and rows[0]["_route"] == "reappraise_importance" and rows[0]["memory_id"] == r1.id
-    assert _contents(store) == sorted(["old one", "old two"])  # A and B wait, unlost
-    assert sorted(_label(e) for e in _unsettled(tmp)) == sorted([A, B])
 
     monkeypatch.undo()
     _run(tmp, store, heb, Clf(), reappraiser=_reappraiser)
@@ -874,7 +872,7 @@ def test_a_deferred_reappraiser_does_not_consume_the_item(persona):
 
     _run(tmp, store, heb, Clf(), reappraiser=deferred)
 
-    assert _contents(store) == ["old one"]  # A and B wait
+    assert _contents(store) == sorted(["old one", A, B])  # A and B do not wait
     assert any(e.get("memory_id") == r1.id for e in _unsettled(tmp))
     _run(tmp, store, heb, Clf(), reappraiser=_reappraiser)
     assert store.get(r1.id, bump=False).importance == 9.0
@@ -896,19 +894,19 @@ def test_a_deferred_real_haiku_reappraiser_does_not_consume_the_item(persona):
     assert store.get(r1.id, bump=False).importance == before
 
 
-def test_a_generic_reappraiser_fault_still_skips_the_item(persona):
+def test_a_generic_reappraiser_fault_keeps_the_item_and_its_stamp(persona):
     # C459-x PIN
     tmp, store, heb, queue = persona
     r1 = _mem("old one")
     store.create(r1)
-    queue.enqueue_reappraisal(r1.id, source="recall")
+    queue.enqueue_reappraisal(r1.id, source="recall", stamp="2031-05-06")
 
     def boom(m):
         raise RuntimeError("boom")
 
     result = _run(tmp, store, heb, Clf(), reappraiser=boom)
 
-    assert result.reappraised == 0 and _unsettled(tmp) == [] and _queue_rows(queue) == []
+    assert result.reappraised == 0 and _unsettled(tmp) == [] and _queue_rows(queue)[0]["_enqueued_at"] == "2031-05-06"
 
 
 class _ReplyProvider:

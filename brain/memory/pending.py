@@ -282,6 +282,23 @@ class PendingQueue:
                 break
         return out
 
+    def waiting_showings(self) -> set[str]:
+        """The ids of shown memories whose item is not settled yet, queued or claimed, in the queue's files or in those set
+        aside in ``damaged_files/``. A read fault raises.
+
+        The queue's lock keeps a claim from moving items between the files during the read. Accepted (P4): a set-aside file
+        that never reads again stops the forgetting pass and the dedup sweep until the clean-up deletes it.
+        """
+        with file_lock(self.path):
+            rows: list[dict] = []
+            live = [(self.processing_path, [self.settled_path]), (self.path, [])]
+            for path, its_marks in [*live, *self._set_aside_files()]:
+                done = [
+                    r for mark in its_marks for r in read_jsonl(mark, recover=Recovery.RAISE, persona_dir=self.persona_dir)
+                ]
+                rows += _unsettled(read_jsonl(path, recover=Recovery.RAISE, persona_dir=self.persona_dir), done)
+        return {e.get("memory_id") for e in rows if e.get("_route") == "reappraise_importance"}
+
     def _unsettled_processing(self) -> list[dict]:
         """The entries of the processing file that the settled file does not list. A lock-free read that never raises."""
         if not self.processing_path.exists():
@@ -289,7 +306,7 @@ class PendingQueue:
         marks = read_jsonl(self.settled_path, persona_dir=self.persona_dir) if self.settled_path.exists() else []
         return _unsettled(read_jsonl(self.processing_path, persona_dir=self.persona_dir), marks)
 
-    def enqueue_reappraisal(self, memory_id: str, *, source: str) -> None:
+    def enqueue_reappraisal(self, memory_id: str, *, source: str, stamp: str | None = None) -> None:
         """Enqueue an existing-memory importance re-appraise request (P3
         retention rework, Change 3).
 
@@ -300,17 +317,17 @@ class PendingQueue:
         separate re-appraise items from normal candidates BEFORE Pass 1/2.
         Off the hot path: this is a cheap file append under lock, same as
         `enqueue` — no appraisal and no provider call happen here. The gate
-        re-appraises on its own consolidation tick and UPDATES the existing
-        row in place (never a new row).
+        re-appraises once the day of ``stamp`` (default: now) has ended and
+        UPDATES the existing row in place (never a new row).
 
         Single-id convenience wrapper around `enqueue_reappraisals` — see
         that method if enqueuing more than one id (e.g. every memory
         opened in full by one recall turn); calling this in a loop reacquires the lock
         and reopens the file once per id.
         """
-        self.enqueue_reappraisals([memory_id], source=source)
+        self.enqueue_reappraisals([memory_id], source=source, stamp=stamp)
 
-    def enqueue_reappraisals(self, memory_ids: list[str], *, source: str) -> int:
+    def enqueue_reappraisals(self, memory_ids: list[str], *, source: str, stamp: str | None = None) -> int:
         """Enqueue MULTIPLE existing-memory re-appraise requests under a
         SINGLE `file_lock` + single open + single write (P3 retention
         rework, Change 3 hot-path fix).
@@ -335,7 +352,7 @@ class PendingQueue:
         """
         if not memory_ids:
             return 0
-        now = datetime.now(UTC).isoformat()
+        now = stamp or datetime.now(UTC).isoformat()
         items = [
             {
                 "_route": "reappraise_importance",
@@ -373,7 +390,7 @@ class PendingQueue:
         ``drain`` empties the queue BEFORE any item is processed, so a kill, or an exception, during the slow per-item work
         loses every item not yet dealt with. ``claim`` keeps the batch in a processing file until each item is settled:
 
-        1. under ``file_lock`` (the one ``enqueue`` takes): read the leftovers of an earlier, interrupted claim (the entries of
+        1. under ``file_lock`` (the one ``enqueue`` takes): read the leftovers of earlier claims, interrupted or waiting (the entries of
            the processing file that the settled file does not list) and the queue; stamp every entry with a fresh
            ``_claim_id`` (so ids left over in an old settled file can never match a new batch);
         2. write the processing file (atomically) FIRST, then reset the settled file, THEN empty the queue. A crash after
@@ -486,15 +503,19 @@ class PendingQueue:
                 report_io_fault(self.persona_dir, self.settled_path, exc)
                 raise
 
-    def _read_leftovers(self) -> list[tuple[list[Path], list[dict]]]:
-        """``(files, entries)`` of each moved file that reads, oldest first (the caller holds the lock). A processing file
-        is filtered by the marks of the same date. One that cannot be read is reported and stays."""
+    def _set_aside_files(self) -> list[tuple[Path, list[Path]]]:
+        """``(file, its marks files)`` of each moved queue or processing file, oldest first (marks go by the same date)."""
         marks = queue_leftovers(self.settled_path)
         processing = queue_leftovers(self.processing_path)
         found = [(path, [m for m in marks if _set_aside_date(m) == _set_aside_date(path)]) for path in processing]
         found += [(path, []) for path in queue_leftovers(self.path)]
+        return sorted(found, key=lambda item: _set_aside_date(item[0]))
+
+    def _read_leftovers(self) -> list[tuple[list[Path], list[dict]]]:
+        """``(files, entries)`` of each moved file that reads, oldest first (the caller holds the lock). A processing file
+        is filtered by the marks of the same date. One that cannot be read is reported and stays."""
         taken: list[tuple[list[Path], list[dict]]] = []
-        for path, its_marks in sorted(found, key=lambda item: _set_aside_date(item[0])):
+        for path, its_marks in self._set_aside_files():
             try:
                 done = [
                     r for mark in its_marks for r in read_jsonl(mark, recover=Recovery.RAISE, persona_dir=self.persona_dir)

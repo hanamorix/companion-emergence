@@ -422,7 +422,7 @@ def test_reappraiser_provider_failure_is_a_noop(persona):
     mem = _mem("Bob and Zed", "conversation", importance=3.5)
     store.create(mem)
     res = _reappraise_run(store, tmp, mem, provider=FakeProvider(RuntimeError("down")))
-    assert res.reappraised == 1
+    assert res.reappraised == 0
     assert store.get(mem.id, bump=False).importance == pytest.approx(3.5)
     assert _rows(tmp) == []
 

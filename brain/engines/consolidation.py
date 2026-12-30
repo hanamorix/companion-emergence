@@ -36,10 +36,12 @@ from typing import Any, NamedTuple
 import numpy as np
 
 from brain import prompt_strings
+from brain.bridge import cli_throttle
 from brain.bridge.cli_throttle import ThrottleDeferred
 from brain.bridge.provider import judge_session
 from brain.dev_constants import MONOLOGUE_MERGE_TYPES
 from brain.emotion import engine
+from brain.emotion.engine_utils import day_of
 from brain.emotion.vocabulary import canonical_name
 from brain.health.json_io import append_jsonl
 from brain.health.report import report_io_fault
@@ -64,6 +66,7 @@ from brain.utils.failure_scope import ServiceCallFailed, settle_scope
 from brain.utils.file_lock import file_lock
 from brain.utils.llm_output import find_json_object_block
 from brain.utils.log_throttle import warn_throttled, without_messages
+from brain.utils.time import lenient_utc
 
 logger = logging.getLogger(__name__)
 
@@ -277,7 +280,7 @@ def run_consolidation(
     the lock. Does not raise on a bad candidate: the batch is CLAIMED (kept in a
     processing file until each item is settled), and an item whose work raises is
     requeued (the failure depends on the store or filesystem; the pass then ends and
-    the rest wait for the next run), quarantined in ``consolidation_quarantine.jsonl``
+    the rest of its kind, new or shown, wait for the next run), quarantined in ``consolidation_quarantine.jsonl``
     (it would fail the same way again; if that file cannot be written, the item waits and the run goes on), or left
     alone (already saved). A deferred
     Claude call (expired login) means "not now": nothing is promoted unclassified, the
@@ -364,14 +367,6 @@ def _run_locked(
     candidate_entries = [e for e in batch if not _is_reappraise_item(e)]
 
     result = ConsolidationResult(batch=len(candidate_entries))
-    if reappraise_entries and _handle_reappraisals(
-        store, persona_dir, pending, claim, reappraise_entries, reappraiser or _noop_reappraiser, result, emotion_tagger
-    ):
-        claim.close()
-        return result
-    if not candidate_entries:
-        claim.close()
-        return result
 
     candidates: list[tuple[dict, Memory]] = []
     for entry in candidate_entries:
@@ -437,8 +432,8 @@ def _run_locked(
                 raise  # it answered, with nothing usable: an ITEM failure, quarantined by the settle path
             except Exception as call_exc:
                 # The classifier call failed for ANY reason (the one call let through during an expired login, a CLI error, a
-                # timeout): the candidate was not classified, so it is NOT promoted. It is kept for a later run and the pass
-                # ends (one call per tick). A reply that arrives but gives no usable verdict never gets here: it is
+                # timeout): the candidate was not classified, so it is NOT promoted. It is kept for a later run and this
+                # loop ends. A reply that arrives but gives no usable verdict never gets here: it is
                 # `UnusableClassifierReply`, re-raised above, and the candidate is quarantined.
                 raise ServiceCallFailed(f"classifier call failed: {type(call_exc).__name__}: {call_exc}") from call_exc
             decision = _clean_decision(decision)
@@ -456,6 +451,10 @@ def _run_locked(
             links.link(store, hebbian, new_id, links.most_alike(store, hebbian, new_id))
         except Exception:  # noqa: BLE001 — a saved memory without links is a smaller loss than an aborted tick
             logger.warning("consolidation gate: no links by meaning for id=%s", new_id, exc_info=True)
+    # After the candidates and their links, so new memories do not wait behind the day's shown ones.
+    _handle_reappraisals(
+        store, persona_dir, pending, claim, reappraise_entries, reappraiser or _noop_reappraiser, result, emotion_tagger
+    )
     claim.close()  # last: its files can be held by another program (Windows), and that must not cost the links
     return result
 
@@ -608,7 +607,7 @@ def _settle_failed_item_inner(
         # `correction_of` set before the failed `store.create`), and the next run must judge it afresh (#470 review).
         pending.enqueue(Memory.from_dict(entry), source=source)
     else:
-        pending.enqueue_reappraisal(str(entry.get("memory_id")), source=source)
+        pending.enqueue_reappraisal(str(entry.get("memory_id")), source=source, stamp=entry.get("_enqueued_at"))
     logger.warning(
         "consolidation gate: %s requeued after an environment failure (%s: %s); ending this pass",
         label, type(exc).__name__, str(exc)[:200],
@@ -929,9 +928,8 @@ def _make_haiku_reappraiser(sessions: _JudgeSessions, persona_dir: Path | None =
     (Roy's jury-duty case) drops. It reads the WHOLE memory (the old
     first-400-character cut is gone, spec §5) and also returns the names found in
     it. Output is clamped [0, 10] by the caller (`_handle_reappraisals`) via the
-    shared `clamp_importance`. On any parse/provider failure the fallback is the
-    memory's CURRENT importance with no names (a no-op) — never a crash, never a
-    ratchet.
+    shared `clamp_importance`. An unusable reply leaves the CURRENT importance
+    with no names; a failed call raises, so the caller keeps the item.
 
     The memory goes in its <memory> fence after a KNOWN NAMES line: the display
     forms of the persona's listed names that occur in it (``[]`` without a persona
@@ -940,15 +938,9 @@ def _make_haiku_reappraiser(sessions: _JudgeSessions, persona_dir: Path | None =
     prompt = _REAPPRAISER_PROMPT
 
     def _reappraise(memory: Memory) -> Reappraisal:
-        try:
-            offered = listed_display_forms(persona_dir, memory.content)
-            raw = sessions.generate(prompt, _reappraiser_user_message(memory, offered))
-            return _parse_reappraisal(raw, memory.importance)
-        except ThrottleDeferred:
-            raise  # "not now" (expired login, shutdown): the item is retried, not consumed unchanged (#473)
-        except Exception:  # noqa: BLE001 — a provider fault must not lose the row
-            logger.warning("consolidation Haiku reappraise failed; importance unchanged")
-            return Reappraisal(memory.importance)
+        offered = listed_display_forms(persona_dir, memory.content)
+        raw = sessions.generate(prompt, _reappraiser_user_message(memory, offered))
+        return _parse_reappraisal(raw, memory.importance)
 
     return _reappraise
 
@@ -962,7 +954,7 @@ def _handle_reappraisals(
     reappraiser: Reappraiser,
     result: ConsolidationResult,
     emotion_tagger: EmotionTagger | None = None,
-) -> bool:
+) -> None:
     """Process Change-3 existing-memory re-appraise items: load the target
     row, compute a new importance (and names) via the injectable `reappraiser`,
     and UPDATE it in place (never an INSERT — C3.1).
@@ -984,11 +976,20 @@ def _handle_reappraisals(
     ``created_at`` set to now (`_write_back_faded_emotions`): remembering a memory restarts its fading. The date it had before
     the reset goes to the start of its text first, unless it is already there.
 
-    Each item runs in its own try (#459): a failure is settled by `_settle_failed_item`, and True is returned when the pass
-    must end (an environment failure or a deferred call); the unsettled items stay in the processing file.
+    Each item runs in its own try (#459): a failure is settled by `_settle_failed_item`, which may end the step (an
+    environment failure or a deferred call); the unsettled items stay in the processing file.
+
+    Once a day (#1065): an item waits until the local day of its showing has ended. Accepted (P4): a memory without feelings
+    gets them only here, so from its third showing before then the mood stays lower than if it had them sooner; and a call
+    that always fails is tried once in each quiet run with no end, its memory not fading meanwhile.
     """
     for entry in entries:
         try:
+            stamp = lenient_utc(entry.get("_enqueued_at"))  # none or unreadable: due
+            if stamp is not None and day_of(stamp) == day_of(datetime.now(UTC)):
+                continue
+            if not cli_throttle.is_chat_idle():
+                return
             memory_id = entry.get("memory_id")
             if not memory_id or not isinstance(memory_id, str):
                 logger.warning("consolidation gate: dropping unparseable reappraise item")
@@ -1001,16 +1002,14 @@ def _handle_reappraisals(
             try:
                 appraisal = reappraiser(memory)
                 # Attribute access inside the same try: a reappraiser that returns a
-                # bare number is skipped with a log line, as before.
+                # bare number is a failed call too.
                 new_importance = appraisal.importance
                 names = appraisal.names
                 not_names = getattr(appraisal, "not_names", ())
             except ThrottleDeferred:
                 raise  # "not now": the item is not consumed (#473)
-            except Exception:  # noqa: BLE001 — a reappraiser fault must not lose the batch
-                logger.exception("consolidation gate: reappraiser raised; skipping")
-                claim.settle(entry)
-                continue
+            except Exception as exc:
+                raise ServiceCallFailed(f"reappraiser call failed: {type(exc).__name__}: {exc}") from exc
             try:
                 store.update(memory_id, importance=clamp_importance(new_importance))
             except KeyError:
@@ -1025,8 +1024,7 @@ def _handle_reappraisals(
             claim.settle(entry)
         except Exception as exc:  # noqa: BLE001 — settled per item
             if _settle_failed_item(store, pending, persona_dir, claim, entry, None, "reappraise", exc, result):
-                return True
-    return False
+                return
 
 
 def _tag_feelingless_soft(
@@ -1197,6 +1195,9 @@ def _dispatch(
             # extra check and the incoming memory's own commit event counts it if its type is counted. That same-type case
             # of the counted/uncounted requirement is deferred to Phase 5 with the "newer memory keeps the feelings" rule
             # (owner S13, S14).
+            #
+            # Accepted until Phase 4 (#1065): a target whose showing still waits keeps its older date here, so its step later
+            # fades the newcomer's feelings from that date, and a target that had none is left with only the newcomer's.
             store.merge_into(target, cand, merged, engine_live=live)
         except KeyError:
             # Target hard-deleted between the read and the write (a concurrent

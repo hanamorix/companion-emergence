@@ -807,7 +807,8 @@ def _dedup_sweep_handler(args: argparse.Namespace) -> int:
     try:
         report = run_dedup_sweep(store, persona_dir)
     except SoulExemptionsUnavailableError as exc:
-        # The sweep fails closed (#392): it touched nothing. The loader has logged each failed read.
+        # The sweep fails closed (#392): it touched nothing. The loader has logged a failed soul read;
+        # a failed queue read is printed here and has its row in the alarm log.
         print(f"dedup-sweep stopped, nothing was deleted: {exc}.", file=sys.stderr)
         return 1
     finally:
