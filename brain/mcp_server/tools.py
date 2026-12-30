@@ -44,12 +44,6 @@ _BRIDGE_ROUTED_TOOLS = frozenset({"search_memories"})
 # scripts/select_always_loaded_tools.py prints the set.
 ALWAYS_LOADED_TOOLS: tuple[str, ...] = ("record_monologue",)
 
-# Must match brain.mcp_server.audit._RESULT_SUMMARY_MAX_CHARS — both
-# files truncate at the same boundary so the audit log preview length
-# stays consistent regardless of which truncation triggered first.
-_RESULT_SUMMARY_MAX_CHARS = 140
-
-
 def _search_via_bridge(persona_dir: Path, arguments: dict[str, Any]) -> dict:
     """Forward a search_memories call to the running bridge over HTTP (INC-4).
 
@@ -165,7 +159,7 @@ def register_tools(
                     persona_dir,
                     name=name,
                     arguments=arguments,
-                    result_summary=_summarize(summary),
+                    result_summary=summary,
                     monologue_text=None,
                     stored_image_path=stored_image_path,
                 )
@@ -191,7 +185,7 @@ def register_tools(
                 persona_dir,
                 name=name,
                 arguments=arguments,
-                result_summary=_summarize(payload),
+                result_summary=payload,
                 error=refusal_error,
                 outcome="refused" if refusal_error else ("deduped" if deduped else "ok"),
                 monologue_text=monologue_text,
@@ -209,11 +203,3 @@ def register_tools(
                 outcome="error",
             )
             return [TextContent(type="text", text=err_payload)]
-
-
-def _summarize(payload: str) -> str:
-    """Single-line preview matching tool_loop._summarize_result behaviour."""
-    s = payload.replace("\n", " ").strip()
-    if len(s) <= _RESULT_SUMMARY_MAX_CHARS:
-        return s
-    return s[:_RESULT_SUMMARY_MAX_CHARS] + "…"
