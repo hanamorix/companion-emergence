@@ -322,7 +322,7 @@ def run_consolidation(
                     else _noop_reappraiser
                 )
             if emotion_tagger is None and provider is not None:
-                emotion_tagger = make_emotion_tagger(provider)
+                emotion_tagger = make_emotion_tagger(provider, persona_dir.name)
             result = _run_locked(store, persona_dir, classifier, hebbian, salience_floor, reappraiser, emotion_tagger)
         except BaseException:
             sessions.close()  # the step is over: no judge process outlives it, on any way out
@@ -908,7 +908,7 @@ def _parse_reappraisal(raw: str, current: float) -> Reappraisal:
     data: object = None
     if re.search(r"\{.*\}", raw, re.DOTALL):
         try:
-            data = json.loads(_extract_json(raw))
+            data = json.loads(_extract_json(raw), strict=False)
         except ValueError:
             data = None
     if isinstance(data, dict):
@@ -1308,7 +1308,7 @@ def _make_haiku_classifier(sessions: _JudgeSessions) -> Classifier:
         if block is None:
             raise UnusableClassifierReply("no JSON object in the reply", reply)
         try:
-            data = json.loads(block)
+            data = json.loads(block, strict=False)
         except (ValueError, RecursionError) as exc:
             raise UnusableClassifierReply("the reply is not valid JSON", reply) from exc
         if not isinstance(data, dict):

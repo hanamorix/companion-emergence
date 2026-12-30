@@ -281,7 +281,7 @@ def test_a_tagger_that_returns_nothing_leaves_the_row_as_it_is(persona, monkeypa
 def test_without_a_provider_or_a_tagger_no_model_call_is_made(persona, monkeypatch):
     tmp, store, hebbian, queue = persona
     built: list[object] = []
-    monkeypatch.setattr(consolidation, "make_emotion_tagger", lambda provider: built.append(provider) or (lambda _m: {"joy": 1.0}))
+    monkeypatch.setattr(consolidation, "make_emotion_tagger", lambda provider, name: built.append(provider) or (lambda _m: {"joy": 1.0}))
     cand = _mem("Bob's tea")
     queue.enqueue(cand, source="x")
     res = run_consolidation(store, persona_dir=tmp, hebbian=hebbian, classifier=lambda c, _ctx: Decision("new"))
@@ -306,6 +306,7 @@ def test_a_provider_builds_the_tagger_and_its_reply_tags_the_row(persona):
     queue.enqueue(cand, source="x")
     run_consolidation(store, persona_dir=tmp, hebbian=hebbian, classifier=lambda c, _ctx: Decision("new"), provider=provider)
     assert len(provider.prompts) == 1 and cand.content in provider.prompts[0]
+    assert f"The memory belongs to {tmp.name}," in provider.prompts[0]  # the persona folder's name
     assert _emotions(store, cand.id) == {"joy": 5.0}
 
 

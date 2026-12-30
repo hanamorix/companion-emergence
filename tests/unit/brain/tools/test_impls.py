@@ -6,6 +6,7 @@ from pathlib import Path
 
 import pytest
 
+from brain.ingest.buffer import ingest_turn
 from brain.memory.hebbian import HebbianMatrix
 from brain.memory.store import Memory, MemoryStore
 
@@ -553,6 +554,8 @@ def test_boot_context_prose_names_configured_user(tmp_path: Path) -> None:
     (tmp_path / "persona_config.json").write_text(
         json.dumps({"user_name": "Henryk", "model": "claude-sonnet-4-6"})
     )
+    # boot names the user in the "been away" sentence, which needs a user turn more than a day old
+    ingest_turn(tmp_path, {"speaker": "user", "text": "hi", "ts": "2026-01-01T00:00:00+00:00"})
     ctx = _ctx(tmp_path)
     result = boot(**ctx)
 

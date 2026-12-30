@@ -164,6 +164,6 @@ def test_a_real_message_before_the_one_from_the_future_in_the_same_conversation_
 
 @pytest.mark.parametrize("folder", ["active_conversations", "archived_conversations"])
 def test_a_user_who_only_wrote_under_the_wrong_clock_did_write(tmp_path: Path, folder: str) -> None:
-    """Not 999 days, which means never: the companion would be told she was left alone, and start to act on it."""
+    """The silence is 0 days, not minus a year: the only message lies ahead of the clock."""
     _user_turn(tmp_path, f"{folder}/s1.jsonl", NOW + YEAR)
     assert days_since_human(NOW, persona_dir=tmp_path) == 0.0

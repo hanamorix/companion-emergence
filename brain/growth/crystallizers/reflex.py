@@ -725,7 +725,7 @@ def _parse_response(text: str) -> dict | None:
     if not isinstance(text, str):
         return None
     try:
-        parsed = json.loads(text)
+        parsed = json.loads(text, strict=False)
     except json.JSONDecodeError as exc:
         logger.warning("crystallize_reflex: malformed JSON response: %s", exc)
         return None

@@ -368,7 +368,7 @@ def _parse_response(raw: str) -> dict[str, Any] | None:
         if text.startswith("```"):
             lines = text.split("\n")
             text = "\n".join(lines[1:-1]) if lines[-1].startswith("```") else "\n".join(lines[1:])
-        data = json.loads(text)
+        data = json.loads(text, strict=False)
     except (json.JSONDecodeError, ValueError) as exc:
         logger.warning("crystallize_creative_dna: parse failed: %s", exc)
         return None

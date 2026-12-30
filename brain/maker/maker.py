@@ -41,7 +41,7 @@ def build_making_prompt(*, charge_sources: list[str], emotion_summary: str) -> s
 def parse_making(raw: str) -> Making:
     """Parse the model's making. Raises ValueError on malformed JSON / missing fields."""
     try:
-        data = json.loads(raw[raw.index("{") : raw.rindex("}") + 1])
+        data = json.loads(raw[raw.index("{") : raw.rindex("}") + 1], strict=False)
     except (ValueError, json.JSONDecodeError) as exc:
         raise ValueError(f"making output not parseable: {exc}") from exc
     for key in ("type", "title", "content"):
