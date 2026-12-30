@@ -143,6 +143,7 @@
   "REBUILD_NOTICE_FILENAME": "'rebuild_notice.json'",
   "RECALL_DIAGNOSTICS_LOG_FILENAME": "'recall_diagnostics.log.jsonl'",
   "RECALL_RESULT_GROUP_ORDER": "('reranked_genuine', 'reranked_family', 'cosine_genuine', 'keyword_genuine', 'cosine_family', 'keyword_family')",
+  "RECENT_KEEP_FROM_IMPORTANCE": "1.0",
   "RECENT_LIVED_HOURS": "720.0",
   "RECOVER_BACKUP_PREFIX": "'recover-backup-'",
   "RERANK_MIN_REAL_CANDIDATES": "5",

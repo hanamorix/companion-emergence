@@ -37,7 +37,7 @@ DEFAULT_WEIGHTS: dict[str, float] = {
 _EMOTION_DENOMINATOR = 10.0
 _HEBBIAN_DENOMINATOR = 20.0
 _RECALL_DENOMINATOR = 10.0
-_FRESHNESS_LIVED_HOURS_HORIZON = 2160.0  # 90 lived-days — soft landing past the 30-day recency grace
+_FRESHNESS_LIVED_HOURS_HORIZON = 2160.0  # 90 lived-days — soft landing past the recency grace (30 days or longer)
 
 # v0.0.33 Track 3 — peak blend. The FIELD never decays; its salience
 # contribution lingers over a long lived-time horizon so forgetting stays

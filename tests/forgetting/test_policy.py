@@ -97,6 +97,15 @@ def test_not_exempt_when_old():
     )
 
 
+def test_importance_lengthens_the_safe_time_of_an_active_memory():
+    old_created = (datetime.now(UTC) - timedelta(days=31)).isoformat()
+    for state, importance, exempt in (("active", 2.0, True), ("active", 1.0, False), ("fading", 2.0, False)):
+        m = _make_memory(state=state, created_iso=old_created)
+        m.importance = importance
+        got = is_exempt(m, soul_crystallised_ids=set(), under_review_ids=set(), now_lived_age_hours=500.0)
+        assert got is exempt, (state, importance)
+
+
 # ---------------------------------------------------------------------------
 # is_within_import_grace — migration settling window
 # ---------------------------------------------------------------------------

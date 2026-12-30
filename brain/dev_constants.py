@@ -524,13 +524,14 @@ JUDGE_TUNE_GRADE_ORDER = (JUDGE_TUNE_GRADE_KNOB_REFIT, JUDGE_TUNE_GRADE_LORA, JU
 #   FADE_THRESHOLD     salience < this drives active -> fading
 #   LOST_THRESHOLD     salience < this for LOST_PASS_COUNT consecutive passes drives fading -> lost
 #   LOST_PASS_COUNT    two-pass safety guard against single-pass dips
-#   RECENT_LIVED_HOURS memories younger than this are exempt (see the note on the value)
+#   RECENT_LIVED_HOURS the shortest time a memory is exempt after it was made (see the note on the value)
 # LOST_THRESHOLD and LOST_PASS_COUNT are the deletion floor (the cd808dbc invariant): a retention lever only delays
 # fading, it does not lower the deletion floor. FADE_IMPORTANCE_GAIN and HORIZON_IMPORTANCE_GAIN below are such levers.
 FADE_THRESHOLD = 0.25
 LOST_THRESHOLD = 0.10
 LOST_PASS_COUNT = 2
-RECENT_LIVED_HOURS = 720.0  # 30 days. NOTE: compared against WALL-CLOCK age (see is_exempt), not lived-age: the name is historical. Recent memories stay fully active+verbatim for a month.
+RECENT_LIVED_HOURS = 720.0  # 30 days. NOTE: compared against WALL-CLOCK age (see is_exempt), not lived-age: the name is historical. An active memory is safe longer the more important it is (memory_utils.importance_keep_stretch).
+RECENT_KEEP_FROM_IMPORTANCE = 1.0  # the highest importance that still gets the plain 30 days
 
 # P3 retention rework, Change 2: importance lowers the EFFECTIVE fade gate
 # (never LOST_THRESHOLD/LOST_PASS_COUNT: those stay the final deletion gate,
@@ -548,7 +549,8 @@ FADE_IMPORTANCE_GAIN = 2.0
 # FADE_IMPORTANCE_GAIN). This is the gain of `importance_stretch`
 # (`brain/memory/memory_utils.py`), the one function that holds the formula;
 # the forgetting freshness horizon and the emotion fade (`brain.emotion.engine_utils.fade`)
-# both take their stretch from it, and nothing else reads this gain. A no-op at
+# both take their stretch from it, the top of `importance_keep_stretch` is its
+# value at importance 10, and nothing else reads this gain. A no-op at
 # importance 0 (the stretch is 1.0). Tuned against the C2 simulation alongside
 # FADE_IMPORTANCE_GAIN so importance-10 survives >= 2 lived-years.
 HORIZON_IMPORTANCE_GAIN = 52.0

@@ -2921,7 +2921,7 @@ def _run_narrative_memory_pass(
             )
 
         def _is_exempt(memory):
-            # Not forgetting's own rule: that one also protects every memory of the last 30 days, and a fresh memory is
+            # Not forgetting's own rule: that one also protects every recent memory, and a fresh memory is
             # the likeliest to belong to an open arc (#952).
             return memory.id in soul_linked
 
