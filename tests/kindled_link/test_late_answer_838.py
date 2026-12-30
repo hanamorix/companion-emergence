@@ -70,7 +70,9 @@ def sides(tmp_path):
     a, b, c = (_Side(tmp_path, name) for name in "abc")
     a.knows(b)
     b.knows(a)
-    return a, b, c
+    yield a, b, c
+    for side in (a, b, c):
+        side.db.close()
 
 
 @pytest.mark.parametrize("case", ["late answer", "peer on 0.0.42", "both repaired", "opening of an older version"])

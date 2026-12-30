@@ -107,6 +107,7 @@ def test_a_failed_save_goes_to_the_repair(persona, name, damage):
             _remember_on(store)
         else:
             _save(path, "w2", "pear")
+    store.close()
 
     assert _note(persona) is not None
 
