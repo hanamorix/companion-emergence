@@ -170,21 +170,25 @@ _DISPATCH: dict[str, Any] = {
 
 
 # The model can close `monologue` with a wrong tag, so the fields after it arrive inside the text (#1067).
-# Accepted (#1070): a thought that itself quotes a closing tag and a summary opening, sent without a summary and with
-# no other "<" after them, is cut there and the rest is shown in the Feed as the summary. Also left: a quote of this
-# markup can keep a note off the Feed or cut a brought summary short, and other stray markup in a thought that came
-# with its summary is stored as written.
-_SURFACE_OPEN = r"<(?i:(?=[\w:])[^<>]*?surface)"
+# A mark written in a text can keep the note off the Feed, never put it there.
+# Accepted (#1070). Shown in the Feed: a thought that quotes a closing tag and a summary opening, sent without a summary
+# and with no other "<" after them, is cut there and the rest becomes the note. A "no" mark is not read as a longer word
+# ("surfaced"), as a cut tag in capitals, or, in texts with no tag of this call, under another tag name, in capitals
+# other than <surface>false or </surface>, or as plain "surface: false"; a call split over such a name can be refused.
+# A text that only talks about this markup can keep its note off the Feed or cut a brought summary short. Other stray
+# markup, and a closing tag that is not this call's, stay as sent.
+_SURFACE_OPEN = r'<(?:\w+:)?+(?:parameter name="surface\b"?|surface\b)'
 _SUMMARY_OPEN = r'<(?:parameter name="feed_digest"|feed_digest(?: name="feed_digest"|")?+)>'
 _LEAK = re.compile(rf"</[\w:]++>\s*+(?={_SUMMARY_OPEN}|{_SURFACE_OPEN})")
 _AROUND = rf"""(?:\s|</[\w:]++>|{_SURFACE_OPEN}["']?+>?+\s*+\w*+)*+"""
 _LEAKED_SUMMARY = re.compile(rf"{_AROUND}{_SUMMARY_OPEN}(?P<digest>[^<]*+){_AROUND}")
-_HIDDEN = re.compile(
-    rf'(?!<(?:(?:\w+:)?+parameter name="surface"|surface)>\s*+true\s*+(?:<|\Z)){_SURFACE_OPEN}'
-    r'|(?i:<\s++(?:parameter name="?)?+surface|</surface>\s*+false'
-    r'|<(?:parameter name="?)?+s(?:u(?:r(?:f(?:a(?:ce?)?)?)?)?)?\Z)'
+_CALL_TAGS = r"(?:\w+:)?+(?:monologue|feed_digest|parameter|surface|invoke|function_calls)\b"
+_MARKUP = re.compile(rf"<\s*+/?+{_CALL_TAGS}|(?i:</(?:\w+:)?+surface>|<(?:\w+:)?+surface>\s*+false)")
+_CLEAN_TRUE = re.compile(
+    r'<(?:\w+:)?+(?:parameter name="surface"|surface)>\s*+true\s*+(?:</(?:\w+:)?+surface>|(?=<)|\Z)'
 )
-_CLOSING_TAGS = re.compile(r"(?<!\s)(?:\s*+</[\w:]++>)++\s*+")
+_CUT = re.compile(r'<(?:\w+:)?+(?:parameter name="?)?+s(?:u(?:r(?:f(?:a(?:ce?)?)?)?)?)?\s*+\Z')
+_CLOSING_TAGS = re.compile(rf"(?<!\s)(?:\s*+</{_CALL_TAGS}>)++\s*+")
 
 
 def _dispatch_record_monologue(
@@ -210,7 +214,11 @@ def _dispatch_record_monologue(
     from brain.chat.monologue_capture import CaptureRejected, capture_monologue
 
     if isinstance(monologue, str) and isinstance(feed_digest, str):
-        if surface not in (True, "true") or _HIDDEN.search(monologue) or _HIDDEN.search(feed_digest):
+        texts = (monologue, feed_digest)
+        marked = any(map(_MARKUP.search, texts)) and any(
+            re.search(r"(?i)(?<![a-z])surface(?![a-z])", _CLEAN_TRUE.sub(" ", text)) for text in texts
+        )
+        if surface not in (True, "true") or marked or any(map(_CUT.search, texts)):
             surface = False
         if leak := _LEAK.search(feed_digest):
             feed_digest = feed_digest[: leak.start()]
