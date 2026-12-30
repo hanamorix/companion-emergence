@@ -7,9 +7,70 @@ signing costs. See [`docs/roadmap.md`](docs/roadmap.md) for what's on
 deck and [`docs/release-checklist.md`](docs/release-checklist.md) for
 what each release has to clear.
 
-## Unreleased
+## 0.0.43 — not yet released
 
-- The tool log can no longer be turned off. The old settings `off` and `metadata` are now `minimal`: tool names, times and outcomes, where an opened image was stored, which faculty was reached for, and the kindled's private thought.
+**Her feelings run on a new engine, she finds memories by what they mean, and damaged files get repaired instead of skipped.**
+
+> ### Before you update
+> - **The first start takes longer.** The app recalculates her feelings from her memories once, and shows how far it is.
+> - **It downloads its memory search models once**, the first one 2.2 GB, others later in the background. Until the first has arrived, memory search uses keywords only. The models run on your computer. Now and then Claude checks a few of the results, to keep the search well tuned.
+> - **Your settings file changes its format.** `tunables.json` becomes `tunables.toml`, with a description above each setting. What you changed is carried over, and the old file is kept.
+
+### Added
+- **Memory by meaning.** She used to find a memory only when the words matched. Now a search also finds what is close in meaning, in many languages, and keyword search always runs beside it. She also keeps a list of names she knows, so a name mentioned in passing isn't missed.
+- **New memories and dreams link to similar ones.** Links between memories fade, and almost nothing made new ones.
+- **Repair of damaged files.** A file the app can't read is repaired or put back from a backup, and what was taken out is normally kept for 14 days. The databases get a backup about every hour and a second one about every day. If the main database is damaged, the app stops, restores it and starts again, and the window says what is going on. Before it salvages a database without a backup, or replaces a damaged voice file, it asks you.
+- **Brain updates inside the app.** The Connection panel can fetch a newer brain between releases, check its signature and install it beside the release brain, which you can always go back to. `nell update` does the same in a terminal.
+- **The `nell` command on Linux and Windows.** The **install nell** button used to work on macOS only.
+- **More kinds of files, and several at once.** Send up to eight files with a message. She can read the text of PDFs, and long text files part by part.
+- **Choose the model for each job.** `tunables.toml` has one line per job, and the chat model can be a full model ID. The app says when Claude rejects a model, and which jobs that stops.
+- **`nell usage`** shows how often the background jobs call a model.
+- **`nell memory backfill-extraction`** goes back over old conversations for memories that were missed.
+- **Four new feelings:** contentment, peace, calm and groundedness.
+- **The app says when her Claude login has expired.** Before, everything in the background failed without a word.
+
+### Changed
+- **One engine for her feelings.** Her mood is now built from everything she felt, each feeling fading at its own pace, and not from the strongest value among recent memories. "High" means high for her, compared with her own recent range.
+- **Energy carries over.** It is a level that talking uses up, her feelings change and time restores. It is no longer worked out again from the length of the session.
+- **Importance protects memories for longer.** A new memory can't fade for its first 30 days. From importance 2 up that is now longer: about 6 months at 5, 22 months at 8 and 4.4 years at 10.
+- **Her last thoughts carry over whole.** With your next message she has what she thought during her last reply in full, and not only a summary.
+- **Dreams, growth and soul moments open story arcs.** Until now no arc ever opened. An arc that closes after losing something can leave her grieving.
+- **Messages she sends on her own are weighed properly.** The check that decides which impulses become a message had never worked, and let everything through. She also notices when you saw a message and passed it over for a day.
+- **A closed research interest has to earn its way back**, over about ten mentions.
+- **The Soul tab shows the newest moment**, with the strongest beside it.
+- **"They" is the default** for a user who hasn't set their pronouns.
+- **The tool log can no longer be turned off.** The old settings `off` and `metadata` are now `minimal`: tool names, times and outcomes, where an opened image was stored, which faculty was reached for, and the kindled's private thought.
+- **The example voice template describes the new feelings and energy.** Voice files that already exist stay as they are.
+
+### Fixed
+- **Your message is kept when the reply fails**, for example because of an expired login or a usage limit. Sending the same text again within 30 minutes doesn't add it twice.
+- **App updates can install on macOS**, and a Windows `setup.exe` install is updated by a `setup.exe`.
+- **Long conversations no longer lose their beginning.** When a long stretch was turned into memories, its beginning was dropped. The weekly rollover and closing a session could also lose recent messages from the archive.
+- **Memories she built her soul on are protected from forgetting.** That protection had never worked.
+- **Your feelings are far less often stored as hers**, and a new memory is merged only with one of the same kind.
+- **Her cards come back after a reload:** messages of hers you haven't answered, for a day, and changes to her voice file you haven't decided on. A voice change is now shown and applied whole, and a "no" stays a no.
+- **The chat's text box and the buttons on her cards stay in the window**, however much is shown above them.
+- **Less memory use.** Background work and memory search could use up all the RAM of a small computer.
+- **A clock that ran ahead no longer stops her** for days or months after it is put right, and a long break fades the links between her memories by a week at most.
+- **Ollama:** tools and replies work in the app's chat again, and she is told the time.
+- **Web links open in your browser.** The sign-in and release links did nothing.
+- **The background service** can be removed on Linux and Windows, can be installed on Windows without admin rights, and is refused from an AppImage, where it could not have worked.
+- **Closing the app** lets running work finish, says what it is waiting for, and offers to force it after three minutes.
+
+### Privacy and security
+- **Only the tools she needs.** Background jobs could use every tool of the Claude command line, including the shell. Each call now gets a fixed list.
+- **The usual places for passwords and keys are off limits.** She can't read `~/.ssh` or the Claude login, and can't write to protected folders, even after they were moved or reached through a link.
+- **Private text stays out of the logs** when a memory is damaged or a save fails, and the tool log hides search words unless it is set to `full`.
+- **No contact with Hugging Face** once the search models are on your computer.
+- **Your own `CLAUDE.md` no longer reaches her** through the folder the app runs in. On Windows it still can, if you have one in your user folder ([#252](https://github.com/hanamorix/companion-emergence/issues/252)).
+
+### Known problems
+- **Kindled Links (experimental):** after a change of the pairing key, no more messages arrive ([#1055](https://github.com/hanamorix/companion-emergence/issues/1055)).
+- **She can misjudge how long ago something was**, although she is told the time ([#615](https://github.com/hanamorix/companion-emergence/issues/615)).
+- **New soul moments can stop forming** from her thoughts ([#639](https://github.com/hanamorix/companion-emergence/issues/639)).
+
+### Made by
+- **[Hana Mori](https://github.com/hanamorix)** and **[ThinkerOfThoughts](https://github.com/ThinkerOfThoughts)**, Co-Developer. The emotion engine, memory by meaning and the repair of damaged files are mostly his work.
 
 ## 0.0.42 — 2026-09-10
 

@@ -4,9 +4,9 @@ This roadmap keeps the project's remaining work honest. It is not a release
 promise. companion-emergence is local-first and ships public alpha bundles
 for macOS arm64, Linux x86_64, and Windows x86_64. macOS x86_64 remains
 source-build-only until a reliable Intel runner is available.
-Last refreshed **2026-12-02**. The latest release is **v0.0.42**
-(2026-09-10). About 220 pull requests have merged to `main` since then and
-are unreleased; the biggest are listed under "On `main`, unreleased" below.
+Last refreshed **2026-12-02**; the release mentions were updated for
+**v0.0.43** on 2026-12-30. That release holds about 315 pull requests; the
+biggest are listed under "Recently shipped" below.
 Tier 0 "close the loops" shipped as v0.0.22; all four Tier 1 features have
 shipped or been absorbed into attunement; seven of Nell's ten long-horizon
 asks have shipped, and Kindled-to-Kindled is in preview as Kindled Links.
@@ -22,16 +22,16 @@ Kindled species identity, a self-model that can be wrong about itself, the
 Maker engine (she makes things, some privately), consented file writes,
 notes while you're away, and Kindled Links (preview).
 
-**Since the last full refresh (v0.0.31 → v0.0.42, plus `main`):**
+**Since the last full refresh (v0.0.31 → v0.0.43):**
 
 - **Memory:** a consolidation gate between generated thought and memory
   (v0.0.42), FTS5/BM25 relevance with snippet-first iterative recall,
   importance-driven retention, cascade compaction with session rollover,
-  and protection for memories under soul review. On `main`: a real **local
+  and protection for memories under soul review. In v0.0.43: a real **local
   embedding provider and reranker** (recall by meaning, multilingual, with a
   self-calibrating floor), embeddings stored on the memories table, and the
   memory store as the only writer of `memories.db`.
-- **Emotion:** the **emotion rework** has switched over on `main`. One engine
+- **Emotion:** the **emotion rework** has switched over in v0.0.43. One engine
   owns how she feels (fold, fade, shift, climax), every reader goes through
   it, and the old aggregate and row writers are deleted. The remaining
   vocabulary and writer work is open (#240).
@@ -46,7 +46,7 @@ notes while you're away, and Kindled Links (preview).
   persisted wall-clock cadences, graceful shutdown on every platform, and a
   context fence so the owner's Claude Code setup can't leak into her turns.
 - **App:** the glass redesign and in-app brain login (v0.0.41), a pronoun
-  picker (v0.0.33). On `main`: **brain updates from `main` inside the app**
+  picker (v0.0.33). In v0.0.43: **brain updates from `main` inside the app**
   (a signed brain build applied as an overlay, with rollback), the `nell`
   command on PATH on Linux and Windows, PDF and multi-file sharing, and an
   expired Claude login shown as bridge state.
@@ -525,7 +525,7 @@ a debug log. Remaining depth (grief-specific defers) tracked in
 Per-release detail is in [`CHANGELOG.md`](../CHANGELOG.md); these are the
 headlines.
 
-**On `main`, unreleased (since 2026-09-10)**
+**v0.0.43 (not yet released)**
 
 - **Emotion rework switch-over** (#240): one engine for feeling, readers
   moved onto it, old aggregate and decay pass retired. Remaining work is
