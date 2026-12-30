@@ -3159,7 +3159,7 @@ def _build_parser() -> argparse.ArgumentParser:
         choices=["she/her", "he/him", "they/them"],
         help=(
             "How the Kindled refers to you in its inner life "
-            "(she/her, he/him, they/them). Defaults to she/her until set."
+            "(she/her, he/him, they/them). Defaults to they/them until set."
         ),
     )
     src_group = init_sub.add_mutually_exclusive_group()

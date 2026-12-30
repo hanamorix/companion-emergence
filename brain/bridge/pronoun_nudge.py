@@ -54,8 +54,8 @@ def build_pronoun_nudge_entries(persona_dir: Path) -> list:
             type="pronoun_nudge",
             ts=data.get("ts", ""),
             opener=TYPE_OPENER["pronoun_nudge"],
-            body=(f"You can tell {name} your pronouns now — set them in the "
-                  "Connection panel. Until then I'll keep the old default."),
+            body=(f"You can tell {name} your pronouns now: set them in the "
+                  "Connection panel. Until then I'll say \"they\"."),
             audit_id=None,
         )
     ]

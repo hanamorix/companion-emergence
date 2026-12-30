@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, fields
 
-DEFAULT_KEY = "she/her"  # unset/malformed fallback — exact pre-feature behaviour
+DEFAULT_KEY = "they/them"  # unset/malformed fallback (#1047)
 
 
 @dataclass(frozen=True)
@@ -41,7 +41,7 @@ _STR_FIELDS = tuple(f.name for f in fields(PronounSet) if f.name != "plural_verb
 
 
 def resolve(value: object) -> PronounSet:
-    """Preset key, PronounSet passthrough, full dict (future custom sets), or None/garbage → she/her.
+    """Preset key, PronounSet passthrough, full dict (future custom sets), or None/garbage → they/them.
 
     Never raises — config corruption must not break prompt assembly.
     """
