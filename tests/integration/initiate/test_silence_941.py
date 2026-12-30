@@ -291,8 +291,8 @@ def test_her_memory_of_an_unclear_answer_says_only_what_was_checked(tmp_path: Pa
     _chat(tmp_path, 1.5)
     _tick(tmp_path)
     assert _remembers(tmp_path).endswith(
-        " seen it. She wrote in the chat within an hour. "
-        "I can't tell if she was responding to my message or moving on."
+        " seen it. They wrote in the chat within an hour. "
+        "I can't tell if they were responding to my message or moving on."
     )
 
 

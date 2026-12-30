@@ -3988,16 +3988,18 @@ class MemoryStore:
             keep_budget.finish(chars if judged else 0)
         return kept
 
-    def active_state_memory_types(self) -> dict[str, str]:
+    def active_state_memory_types(self, min_chars: int) -> tuple[dict[str, str], set[str]]:
         """`{id: memory_type}` for every memory that is `active = 1` AND in
-        `state = 'active'`: the semantic candidate pool's membership in one
-        narrow two-column SELECT (name-recall fix R6, plan P-27), no JSON
+        `state = 'active'`, and which of those ids have content under
+        `min_chars`: the semantic candidate pool's membership in one
+        narrow SELECT (name-recall fix R6, plan P-27), no JSON
         decoding, no bump. The full rows are fetched afterwards for the few
         candidates that survive the cosine cut (`get_active_by_ids`)."""
         rows = self._conn.execute(
-            "SELECT id, memory_type FROM memories WHERE active = 1 AND state = 'active'"
+            "SELECT id, memory_type, length(content) < ? FROM memories WHERE active = 1 AND state = 'active'",
+            (min_chars,),
         ).fetchall()
-        return {row[0]: row[1] for row in rows}
+        return {row[0]: row[1] for row in rows}, {row[0] for row in rows if row[2]}
 
     def active_emotion_names(self) -> dict[str, list[str]]:
         """`{id: [stored emotion name, ...]}` for every `active = 1` memory (fading ones included) that has stored emotions.

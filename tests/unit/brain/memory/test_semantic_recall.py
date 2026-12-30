@@ -243,7 +243,7 @@ def test_run_semantic_recall_is_fail_soft_when_pool_build_raises(
     is actually reached.)"""
     reached: list[bool] = []
 
-    def _raise(self: MemoryStore) -> dict:
+    def _raise(self: MemoryStore, min_chars: int) -> tuple:
         reached.append(True)
         raise RuntimeError("sqlite3.OperationalError: database is locked (simulated)")
 

@@ -373,9 +373,9 @@ def _slow_store_reads(monkeypatch: pytest.MonkeyPatch, clock: _Clock, seconds: f
     """The lean pool read is part of `T_m`: it advances the clock."""
     real = MemoryStore.active_state_memory_types
 
-    def _slow(self):
+    def _slow(self, min_chars):
         clock.advance(seconds)
-        return real(self)
+        return real(self, min_chars)
 
     monkeypatch.setattr(MemoryStore, "active_state_memory_types", _slow)
 

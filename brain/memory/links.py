@@ -40,7 +40,7 @@ def most_alike(
         return []
     found: list[Memory] = []
     # One read of all types: thousands of near rows may be left out, too many to read one by one.
-    types = store.active_state_memory_types() if exclude_types else {}
+    types = store.active_state_memory_types(0)[0] if exclude_types else {}
     for i in np.argsort(-(unit @ unit[ids.index(memory_id)])):
         if ids[i] == memory_id or types.get(ids[i]) in exclude_types:
             continue
