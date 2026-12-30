@@ -16,7 +16,8 @@ logger = logging.getLogger(__name__)
 def _slug(s: str) -> str:
     s = re.sub(r"[^\w\s-]", "", s).strip()
     s = re.sub(r"\s+", " ", s)
-    return s[:60] or "note"
+    # 230 bytes of whole characters: with the date and a number suffix the file name stays under 255 bytes.
+    return s[:60].encode()[:230].decode(errors="ignore") or "note"
 
 
 def _audit(persona_dir: Path, *, path: str, ok: bool, error: str | None = None) -> None:

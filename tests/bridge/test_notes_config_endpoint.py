@@ -16,6 +16,7 @@ from fastapi.testclient import TestClient
 
 from brain.bridge.server import build_app
 from brain.notes.recover import recover_lost_notes
+from brain.update_errors import IndependentUpdateError
 
 
 def _make_client(tmp_path: Path, *, auth_token: str | None = None):
@@ -49,14 +50,18 @@ def test_switching_notes_on_writes_the_lost_notes(tmp_path: Path, monkeypatch):
     monkeypatch.setattr("brain.notes.config.user_documents_dir", lambda: str(tmp_path / "Documents"))
     row = {"ts": "2026-03-04T05:06:07+00:00", "site": "notes", "raw": '{"body": "hi\nBob"}'}
     (persona_dir / "parse_failures.jsonl").write_text(json.dumps(row) + "\n")
+    config = persona_dir / "persona_config.json"
+    config.write_text(json.dumps(json.loads(config.read_text()) | {"last_main_number": 7}))
     recover_lost_notes(persona_dir)
     assert not (tmp_path / "Documents").exists()
     with client:
         with monkeypatch.context() as broken:
             broken.setattr("brain.notes.recover.commit_note", lambda *a, **k: None)
             assert client.post("/persona/config/notes", json={"enabled": True}).status_code == 200
-            with pytest.raises(RuntimeError):  # so that the update's number is not recorded
+            with pytest.raises(IndependentUpdateError):
                 recover_lost_notes(persona_dir)
+        # so the next start runs the updates again, though a number was recorded while notes were off
+        assert json.loads((persona_dir / "persona_config.json").read_text())["last_main_number"] == 0
         client.post("/persona/config/notes", json={"enabled": True})
     assert (tmp_path / "Documents" / "nell Notes" / "2026-03-04 — a note.md").exists()
 

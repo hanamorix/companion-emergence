@@ -136,11 +136,6 @@ def delete_tree(path: str | Path) -> None:
     retry_transient(_remove_tree, path)
 
 
-def make_dirs(folder: str | Path) -> None:
-    """Make ``folder`` and its missing parents, with the default mode; one already there is not an error."""
-    os.makedirs(folder, exist_ok=True)
-
-
 def list_dir(folder: str | Path) -> list[str]:
     """The names of the entries in ``folder``, sorted. A missing folder is ``[]`` and is not created; any other error raises."""
     try:
