@@ -17,6 +17,7 @@ from brain import dev_constants
 from brain.engines.reflex import ReflexArc, read_reflex_arcs
 from brain.health.json_io import JsonFileError, Recovery, read_json, write_json
 from brain.utils import file_ops
+from brain.utils.log_throttle import without_messages
 
 logger = logging.getLogger(__name__)
 
@@ -171,8 +172,9 @@ def migrate_reflex_arcs(
         try:
             ReflexArc.from_dict(arc_dict)  # an arc the file's own check would refuse is not written
         except (KeyError, TypeError, ValueError) as exc:
-            logger.warning("reflex arcs: OG arc %r is not usable and is left out (%s)", arc_dict.get("name"), exc)
-            dropped.append(f"arc {arc_dict.get('name')}: {exc}")
+            name = arc_dict.get("name")
+            logger.warning("reflex arcs: OG arc %r is not usable and is left out", name, exc_info=without_messages())
+            dropped.append(f"arc {name}: {exc}")
             continue
         arcs_to_write.append(arc_dict)
 

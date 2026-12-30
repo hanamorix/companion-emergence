@@ -25,6 +25,7 @@ from typing import Any
 
 from brain.engines.reflex import ArcFire
 from brain.health.json_io import Recovery, read_json, write_json
+from brain.utils.log_throttle import without_messages
 
 logger = logging.getLogger(__name__)
 
@@ -73,7 +74,8 @@ def migrate_reflex_log(
         try:
             ArcFire.from_dict(new_fire)  # a fire the file's own check would refuse is not written
         except (KeyError, TypeError, ValueError, AttributeError) as exc:
-            logger.warning("nell_reflex_log.json: a fire of arc %r is not usable and is left out (%s)", new_fire["arc"], exc)
+            text = "nell_reflex_log.json: a fire of arc %r is not usable and is left out"
+            logger.warning(text, new_fire["arc"], exc_info=without_messages())
             dropped.append(f"a fire of arc {new_fire['arc']}: {exc}")
             continue
         migrated_fires.append(new_fire)

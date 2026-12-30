@@ -236,7 +236,7 @@ def read_candidates(persona_dir: Path) -> list[InitiateCandidate]:
                 persona_dir,
                 queue,
                 f"an entry cannot be used; it is skipped and kept in the list: "
-                f"{raw.get('candidate_id')!r:.80}: {type(exc).__name__}: {exc}",
+                f"{raw.get('candidate_id')!r:.80}: {type(exc).__name__}",  # no message: it can quote the entry
             )
             continue
         out.append(candidate)

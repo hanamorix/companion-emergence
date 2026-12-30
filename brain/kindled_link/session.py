@@ -65,8 +65,9 @@ def renew_sessions(store: KindledLinkStore, identity: KindledIdentity, *, envelo
     - after a restart, an envelope that a relay serves again renews once more;
     - a waiting time from the privacy check still holds the new opening back;
     - never repaired: our own opening is refused but nothing is ended, so a released peer's messages on it stay unread;
-    - a paired peer that sends ever new session ids gets a new session at every tick, within the daily caps. One that gives a
-      friend's mailbox as its own costs messages with that friend, until it stops or the friend has this version too."""
+    - a paired peer that sends ever new session ids gets a new session at every tick: openings have no daily cap (the caps
+      count our messages and model calls). One that gives a friend's mailbox as its own costs messages with that friend,
+      until it stops or the friend has this version too."""
     peer_id = envelope.get("sender_key_id")
     case = hash((identity.key_id, peer_id, cause, envelope.get("session_id")))
     peer = store.get_peer(peer_id)

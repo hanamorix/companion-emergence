@@ -236,9 +236,11 @@ _LOST_CHANGES = {
 }
 # Errors that say nothing about what a file holds: a mend or a replay that meets one fails and is made again (spec 8.7 (d)).
 # Any other error of applying a log row says the log cannot be replayed; any other error of a mend leaves the damage standing.
+# One that never goes away (a full or read-only disk, PERM, NOLFS) is tried again without end.
 _NOT_THE_FILES_FAULT = frozenset(
     {sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED, sqlite3.SQLITE_FULL, sqlite3.SQLITE_NOMEM, sqlite3.SQLITE_CANTOPEN,
-     sqlite3.SQLITE_IOERR, sqlite3.SQLITE_READONLY}
+     sqlite3.SQLITE_IOERR, sqlite3.SQLITE_READONLY, sqlite3.SQLITE_PROTOCOL, sqlite3.SQLITE_PERM, sqlite3.SQLITE_NOLFS,
+     sqlite3.SQLITE_INTERRUPT}
 )
 
 
@@ -2831,10 +2833,7 @@ _WINDOWS_NOT_STARTED = frozenset({0xC0000135, 0xC0000139, 0xC0000142, 0xC000007B
 _CONTENT_FAULTS: tuple[type[Exception], ...] = (*integrity_retry.DATABASE_FAULTS, OverflowError)
 # SQLite's codes that say nothing about what the salvaged file holds: a held or locked file, one that cannot be opened or
 # written, a full disk or a disk fault, too little memory, a call that was broken off, and the app's own misuse.
-_NOT_THE_CONTENT = _NOT_THE_FILES_FAULT | {
-    sqlite3.SQLITE_PROTOCOL, sqlite3.SQLITE_PERM, sqlite3.SQLITE_NOLFS, sqlite3.SQLITE_INTERRUPT,
-    sqlite3.SQLITE_MISUSE, sqlite3.SQLITE_RANGE, sqlite3.SQLITE_INTERNAL,
-}  # fmt: skip
+_NOT_THE_CONTENT = _NOT_THE_FILES_FAULT | {sqlite3.SQLITE_MISUSE, sqlite3.SQLITE_RANGE, sqlite3.SQLITE_INTERNAL}
 _ENTRY_TYPES = frozenset({"table", "index", "trigger", "view"})  # what an entry of ``sqlite_master`` can be
 
 

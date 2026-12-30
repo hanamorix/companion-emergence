@@ -21,6 +21,7 @@ from typing import Any
 from brain.creative.dna import check_tendency, check_text, save_creative_dna
 from brain.health.json_io import Recovery, read_json
 from brain.memory.store import MemoryStore
+from brain.utils.log_throttle import without_messages
 
 logger = logging.getLogger(__name__)
 
@@ -81,7 +82,7 @@ def _usable(items: list, check: Callable[[Any], None], dropped: list[str]) -> li
         try:
             check(item)
         except (KeyError, ValueError) as exc:
-            logger.warning("creative_dna migration: an item is not usable and is left out (%s)", exc)
+            logger.warning("creative_dna migration: an item is not usable and is left out", exc_info=without_messages())
             dropped.append(str(exc))
             continue
         out.append(item)

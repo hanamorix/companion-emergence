@@ -500,9 +500,11 @@ class KindledLinkStore:
         self._conn.commit()
 
     def recent_transcript(self, peer_id: str, *, limit: int = 10) -> list[dict]:
+        # ``seq`` starts again in each session, so newest is by our own clock; one poll shares a time and ``rowid`` keeps the
+        # arrival order. Accepted (P4): rows from before our clock was set back sort as the newer ones until the time passes.
         rows = self._conn.execute(
             "SELECT * FROM transcript WHERE peer_id = ? "
-            "ORDER BY seq DESC LIMIT ?",
+            "ORDER BY ts DESC, rowid DESC LIMIT ?",
             (peer_id, limit),
         ).fetchall()
         return [dict(r) for r in rows]
@@ -699,8 +701,7 @@ class KindledLinkStore:
         return row["value"] if row else None
 
     def awaits_first_session(self, peer_id: str) -> bool:
-        """True if a repair has held the links (:meth:`hold_links` deletes every session key) and we have no session key for
-        this peer since."""
+        """True when a repair has held the links, which deletes every session key, and none came for this peer since."""
         if self.links_held_at() is None:
             return False
         return self._conn.execute("SELECT 1 FROM session_keys WHERE peer_id = ? LIMIT 1", (peer_id,)).fetchone() is None

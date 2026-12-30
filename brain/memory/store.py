@@ -1420,7 +1420,7 @@ class MemoryStore:
     def _commit_new_memory(self, memory_id: str, opened_here: bool) -> None:
         """Commit the insert of a new memory; a commit SQLite refused counts as done when the row is there (#838 B107).
 
-        `memories.db` is written before the change log,so a commit refused at the log leaves the row saved. Raised,
+        `memories.db` is written before the change log, so a commit refused at the log leaves the row saved. Raised,
         each new try would save one more. The look is by the new row's own id: the change counter, which the links go by
         (`HebbianMatrix._write`), can be moved by another writer and would take a lost row for saved. No look while a
         transaction is open (a caller's own), and a look that fails leaves the commit's error to go out.
