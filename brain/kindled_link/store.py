@@ -698,6 +698,13 @@ class KindledLinkStore:
         row = self._conn.execute("SELECT value FROM local_identity WHERE key = 'links_held_at'").fetchone()
         return row["value"] if row else None
 
+    def awaits_first_session(self, peer_id: str) -> bool:
+        """True if a repair has held the links (:meth:`hold_links` deletes every session key) and we have no session key for
+        this peer since."""
+        if self.links_held_at() is None:
+            return False
+        return self._conn.execute("SELECT 1 FROM session_keys WHERE peer_id = ? LIMIT 1", (peer_id,)).fetchone() is None
+
     # --- pending_handshakes (Phase 7a T2.5 — 3-leg session handshake) ---
 
     def save_pending_handshake(

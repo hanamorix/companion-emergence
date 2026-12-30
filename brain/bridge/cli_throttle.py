@@ -12,12 +12,13 @@ governs all of them. It fails CLOSED (reports "not idle") on any internal
 error and logs the failure at a rate-limited pace (S63) — background work is
 paused, never silently unblocked, while the check itself is malfunctioning.
 
-One job is exempt from the lull: pass 2 (#817) waits only for "no reply in flight" (``reply_gate_open``, which never reads
-the tunable). Its slot calls pass ``lull_required=False``; every other caller keeps the default and the lull. Pass 2 runs on
-a short-lived thread of its own per reply (``pass2_queue.drain_in_own_thread``): it waits for the reply to end
+One job with a slot is exempt from the lull: pass 2 (#817) waits only for "no reply in flight" (``reply_gate_open``, which
+never reads the tunable). Its slot calls pass ``lull_required=False``; every other caller keeps the default and the lull.
+Pass 2 runs on a short-lived thread of its own per reply (``pass2_queue.drain_in_own_thread``): it waits for the reply to end
 (``wait_for_no_reply_in_flight``) and, when another job holds the slot, for its release (``wait_for_background_slot``).
 The heartbeat's energy step waits for the end of that drain on the same release notification
-(``wait_for_background_release``, via ``pass2_queue.wait_until_drained``).
+(``wait_for_background_release``, via ``pass2_queue.wait_until_drained``). The first new session with a linked peer after a
+repair asks the same gate (#838 E1, ``SessionEngine.can_start_session``); it calls no model and takes no slot.
 
 The slot-cap half of this module (``_max_concurrent_background`` /
 ``_inflight_background``) keeps its own FAIL-OPEN posture on internal error —
@@ -485,9 +486,10 @@ def should_yield(*, now: float | None = None) -> bool:
 
 
 def reply_gate_open() -> bool:
-    """True iff the bridge is not stopping and no reply is in flight. This is the gate of the one job that does not wait for
-    the quiet-chat lull (pass 2, #817): it reads neither the lull nor the ``chat.idle_lull_seconds`` tunable, so
-    ``is_chat_idle`` stays that tunable's sole reader. Fails CLOSED on any internal error, like ``is_chat_idle``."""
+    """True iff the bridge is not stopping and no reply is in flight. This is the gate of what does not wait for the
+    quiet-chat lull (pass 2, #817; the first new session with a linked peer after a repair, #838 E1): it reads neither the
+    lull nor the ``chat.idle_lull_seconds`` tunable, so ``is_chat_idle`` stays that tunable's sole reader. Fails CLOSED on
+    any internal error, like ``is_chat_idle``."""
     try:
         return not _shutdown.is_set() and not reply_in_flight()
     except Exception:  # noqa: BLE001  (fail CLOSED, as is_chat_idle does)
