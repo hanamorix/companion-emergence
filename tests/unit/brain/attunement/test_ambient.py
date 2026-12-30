@@ -67,7 +67,7 @@ def test_block_renders_forming_patterns_hedged(tmp_path: Path):
     _append_pattern(tmp_path, _make_pattern("p1", "forming", description="goes terse when tired"))
     block = build_attunement_block(tmp_path)
     assert "goes terse when tired" in block
-    assert "she seems to" in block.lower() or "it feels like" in block.lower()
+    assert "they seem to" in block.lower() or "it feels like" in block.lower()
 
 
 def test_block_hides_recently_addressed_pattern(tmp_path: Path):
@@ -116,17 +116,17 @@ def test_attunement_header_marks_private_read(tmp_path: Path):
     _append_pattern(tmp_path, _make_pattern("p1", "known", description="she softens about the dog"))
     block = build_attunement_block(tmp_path)
     assert (
-        "# What you've come to know about her "
-        "(your private read — when you speak to her, that's 'you')"
+        "# What you've come to know about them "
+        "(your private read — when you speak to them, that's 'you')"
     ) in block
 
 
-def test_forming_patterns_describe_her_not_you(tmp_path: Path):
-    """Forming patterns must use 'She seems to', not 'You seem to'."""
+def test_forming_patterns_describe_them_not_you(tmp_path: Path):
+    """Forming patterns must use 'They seem to', not 'You seem to'."""
     write_current_read(tmp_path, _make_read())
     _append_pattern(tmp_path, _make_pattern("p1", "forming", description="goes terse when tired"))
     block = build_attunement_block(tmp_path)
-    assert "She seems to" in block
+    assert "They seem to" in block
     assert "You seem to" not in block
 
 
@@ -169,10 +169,10 @@ def test_ambient_renders_they_them_verb_agreement(tmp_path: Path):
     assert "They seems" not in block
 
 
-def test_ambient_defaults_she_her_when_unset(tmp_path: Path):
+def test_ambient_defaults_they_them_when_unset(tmp_path: Path):
     write_current_read(tmp_path, _make_read())
     _append_pattern(tmp_path, _make_pattern("p1", "forming", description="softens about the dog"))
     block = build_attunement_block(tmp_path)
-    assert "She sounds" in block
-    assert "# What you sense about her right now" in block
-    assert "- She seems to" in block
+    assert "They sound " in block
+    assert "# What you sense about them right now" in block
+    assert "- They seem to" in block

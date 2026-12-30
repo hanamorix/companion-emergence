@@ -30,6 +30,7 @@ from brain.bridge.model_tier import MODEL_RELEVANCE_JUDGE
 from brain.memory import judge_eval, judge_full_ft, judge_lora, judge_selftune, relevance_judge
 from brain.memory.relevance_judge import FakeRelevanceJudgeProvider
 from brain.memory.store import MemoryStore
+from tests.judge_checkpoint import write_checkpoint
 
 
 @pytest.fixture
@@ -134,8 +135,7 @@ def _small_tunables(monkeypatch: pytest.MonkeyPatch, *, gate: int = 2, min_n: in
 
 
 def _write_plain_checkpoint(d: Path, marker: str = "x") -> None:
-    d.mkdir(parents=True, exist_ok=True)
-    (d / "model.safetensors.txt").write_text(marker, encoding="utf-8")
+    write_checkpoint(d, marker.encode())
 
 
 class Env:

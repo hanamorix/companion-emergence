@@ -37,8 +37,9 @@ MARKER = re.compile(r"#\s*atomic-write:\s*ok\b(?:\s*--\s*(\S.*?)?)?\s*$")
 RETRY_HELPERS = {"replace_file", "retry_transient"}
 OS_FUNCS = {"replace", "rename", "renames"}
 
-# The exact number of markers in brain/ (1-spec.md section 3): 14 from the base scan, the staging publish, the two
-# shutil.move directory moves, and the three heal moves in attempt_heal.py. (The base scan had 15 until #524 replaced the
+# The exact number of markers in brain/ (1-spec.md section 3): 14 from the base scan, the staging publish and the two
+# shutil.move directory moves. (The three heal moves of attempt_heal.py's text heal went with `attempt_heal_text` when json_io's
+# shared text read replaced it, #838 step 8: 21 - 3 = 18.) (The base scan had 15 until #524 replaced the
 # whole-buffer poison rename in brain/ingest/pipeline.py with a span-only append, which has no rename to mark.) Plus one
 # for the settings migration, which renames the finished old tunables.json aside as its backup (#529). (The emotion rebuild's
 # move-aside of an unreadable state copy, SW4, is gone: an unreadable state is simply replaced by the rebuild's write, owner S88.
@@ -48,8 +49,22 @@ OS_FUNCS = {"replace", "rename", "renames"}
 # brain/migrator/install_swap.py (the first-install rename, the move aside, the rename in, and the put-back after a failed
 # rename in): 20 - 5 + 4. Plus one for the works merge, which renames the old data/works.db (and any sidecars) aside as
 # works.db.migrated (#606). Plus one for the protected-folder identities file, whose remember step moves a corrupt copy
-# aside before starting fresh (#704, S8).
-EXPECTED_MARKERS = 21
+# aside before starting fresh (#704, S8). (known_names.py's two, the corrupt database and its journal moved aside, went with its
+# own mover `_rename_aside` when the one database mover of sqlite_open.py replaced it, which moves through
+# `damaged_files.move_aside`: 18 - 2 = 16, #838 step 19, spec 8.1.) Plus one for the hourly database copy, which renames a
+# finished, checked copy onto `<name>.bak1` (brain/health/db_copy.py, #838 step 20, spec 8.3). Plus one for the daily copy of a
+# log, which renames a finished, read-back copy into `backups/` (brain/health/daily_copy.py, #838 step 28, spec 7.7). Plus one
+# for the backup zips, which renames a finished, tested copy of a zip onto it (brain/health/backup_zip.py, #838 step 29, 7.9).
+# Plus one for the queue files that cannot be read: the undo of a move into damaged_files/ (brain/health/unreadable.py, #838
+# step 26d, spec 2.3; the moves themselves are `damaged_files.move_aside`'s).
+# Plus two for the repair of a damaged database (brain/bridge/db_repair.py, #838 step 24, 8.7): a temp copy put in place over
+# a temp that is there, and a checked copy published over the damaged database.
+# Minus one for #838 step 10: protected_memory's own move of a corrupt file aside is gone (the shared heal does it).
+# Plus one for a judge folder that cannot move into damaged_files/: it is renamed beside itself (brain/memory/judge_selftune.py,
+# #838 step 11e, spec 3.10).
+# Plus three for a damaged backup zip made new (brain/health/backup_zip.py, #838 step 40, 7.8): the publish of the checked new
+# zip, the moved zip going back after a refused publish, and the checked zip a killed run left taking its empty place.
+EXPECTED_MARKERS = 25
 
 
 def flagged_calls(source: str, tree: ast.Module | None = None) -> list[tuple[int, int, str]]:

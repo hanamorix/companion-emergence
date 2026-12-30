@@ -376,16 +376,17 @@ def test_a_content_failure_is_cached_once_and_leaves_the_notice(t, tmp_path, mon
     from brain.utils import toml_io
 
     real = toml_io.read_toml_result
-    reads = {"n": 0}
+    reads = []
 
-    def counting(*args, **kwargs):
-        reads["n"] += 1
-        return real(*args, **kwargs)
+    def counting(path, *args, **kwargs):
+        reads.append(path.name)
+        return real(path, *args, **kwargs)
 
     monkeypatch.setattr(toml_io, "read_toml_result", counting)
     assert t.get_tunable("a", 5) == 5
+    first = len(reads)
     assert t.get_tunable("a", 5) == 5
-    assert reads["n"] == 1
+    assert reads.count("tunables.toml") == 1 and len(reads) == first
     notice = t.current_notice()
     assert notice is not None and notice["kind"] == "unreadable" and notice["line"] == 1
 

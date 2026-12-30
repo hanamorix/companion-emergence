@@ -21,8 +21,8 @@ def test_three_presets_exist_with_full_sets():
     assert he.plural_verbs is False
 
 
-def test_resolve_none_falls_back_to_she_her():
-    assert resolve(None) == PRESETS[DEFAULT_KEY] == PRESETS["she/her"]
+def test_resolve_none_falls_back_to_they_them():
+    assert resolve(None) == PRESETS[DEFAULT_KEY] == PRESETS["they/them"]
 
 
 def test_resolve_preset_key():
@@ -44,7 +44,7 @@ def test_resolve_full_dict_custom_set():
 
 def test_resolve_garbage_falls_back():
     for garbage in ("zir", 42, {"subject": "xe"}, {"subject": 1}, []):
-        assert resolve(garbage) == PRESETS["she/her"]
+        assert resolve(garbage) == PRESETS["they/them"]
 
 
 def test_verb_agreement_and_cap():

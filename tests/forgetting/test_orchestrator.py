@@ -4,6 +4,7 @@ from unittest.mock import MagicMock
 
 import pytest
 
+from brain import dev_constants
 from brain.felt_time.state import FeltTimeState
 from brain.felt_time.state import persist as persist_felt_time
 from brain.forgetting import FORGETTING_STATE_FILENAME, run_pass
@@ -529,6 +530,8 @@ def test_run_pass_changes_nothing_when_the_soul_exemptions_cannot_be_read(
     with caplog.at_level(logging.WARNING, logger="brain.forgetting"):
         summary = run_pass(tmp_path, event_bus=bus)
 
+    # A damaged soul database leaves a damage note (#838), which refuses the read below.
+    (tmp_path / dev_constants.DAMAGE_NOTE_FILENAME).unlink(missing_ok=True)
     assert _state_of(tmp_path, memory_id) == "active"
     assert summary["faded"] == summary["unfaded"] == summary["lost"] == 0
     assert summary["exemptions_unavailable"] == 1

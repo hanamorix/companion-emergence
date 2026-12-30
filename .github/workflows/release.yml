@@ -343,6 +343,18 @@ jobs:
           bash ../../scripts/appimage_cli_smoke.sh "$APPIMAGE"
         shell: bash
 
+      # The in-app update on macOS unpacks a gzip-compressed tar of the .app; it cannot read the
+      # .dmg (#966). It is packed here from the same .app that is in the .dmg.
+      - name: Pack the Mac app for in-app updates
+        if: runner.os == 'macOS'
+        working-directory: app/src-tauri
+        run: |
+          bundle="target/release/bundle"
+          name="$(basename "$bundle"/dmg/*.dmg .dmg)"
+          python-runtime/bin/python3 ../../scripts/release_updater.py pack-app \
+            "$bundle/macos/Companion Emergence.app" "$bundle/macos/$name.app.tar.gz"
+        shell: bash
+
       - name: Prepare release artifacts and checksums
         working-directory: app/src-tauri
         env:
@@ -363,10 +375,10 @@ jobs:
           root = Path("target/release/bundle")
           out_dir = Path("target/release/release-assets")
           out_dir.mkdir(parents=True, exist_ok=True)
-          suffixes = {".dmg", ".deb", ".AppImage", ".msi", ".exe"}
+          suffixes = (".dmg", ".app.tar.gz", ".deb", ".AppImage", ".msi", ".exe")
           packages = sorted(
               path for path in root.rglob("*")
-              if path.is_file() and path.suffix in suffixes
+              if path.is_file() and path.name.endswith(suffixes)
           )
           if not packages:
               raise SystemExit(f"no release package files found under {root}")
@@ -387,34 +399,29 @@ jobs:
           PY
         shell: bash
 
-      - name: Sign update artifact
+      # Which file each kind of install updates from is in scripts/release_updater.py (#966, #967).
+      - name: Sign update files
         env:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_UPDATER_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_UPDATER_KEY_PASSWORD }}
-          UPDATER_PLATFORM_KEY: ${{ matrix.platform.label == 'macos-arm64' && 'darwin-aarch64' || matrix.platform.label == 'linux-x86_64' && 'linux-x86_64' || 'windows-x86_64' }}
+          PLATFORM_LABEL: ${{ matrix.platform.label }}
         working-directory: app
         run: |
-          # Find the main update asset for this platform.
-          # pnpm runs from app/ (where package.json is), so all paths
-          # are relative to app/.
-          case "$RUNNER_OS" in
-            macOS)   asset_glob="src-tauri/target/release/release-assets/*.dmg" ;;
-            Linux)   asset_glob="src-tauri/target/release/release-assets/*.AppImage" ;;
-            Windows) asset_glob="src-tauri/target/release/release-assets/*.msi" ;;
-          esac
-          asset="$(ls $asset_glob 2>/dev/null | head -1)"
-          if [ -z "$asset" ]; then
-            echo "ERROR: no update asset found for $RUNNER_OS" >&2
-            exit 1
+          # pnpm runs from app/ (where package.json is), so all paths are relative to app/.
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            PY="src-tauri/python-runtime/python.exe"
+          else
+            PY="src-tauri/python-runtime/bin/python3"
           fi
-          asset_name="$(basename "$asset")"
-          asset_url="https://github.com/hanamorix/companion-emergence/releases/download/${RELEASE_TAG}/${asset_name}"
-          sig="$(pnpm tauri signer sign -k "$TAURI_SIGNING_PRIVATE_KEY" -p "$TAURI_SIGNING_PRIVATE_KEY_PASSWORD" "$asset" | sed -n '/^dW50/p')"
-          mkdir -p src-tauri/target/release/updater-fragments
-          cat > "src-tauri/target/release/updater-fragments/${UPDATER_PLATFORM_KEY}.json" <<JSON
-          {"platform":"${UPDATER_PLATFORM_KEY}","url":"${asset_url}","signature":"${sig}"}
-          JSON
-          echo "Signed $asset_name → ${UPDATER_PLATFORM_KEY}"
+          assets="src-tauri/target/release/release-assets"
+          to_sign="$("$PY" ../scripts/release_updater.py to-sign --label "$PLATFORM_LABEL" --assets "$assets" | tr -d '\r')"
+          while IFS= read -r asset; do
+            # Writes <asset>.sig beside it. The key comes from the environment: pnpm prints the
+            # command it runs. stdin is closed so it cannot eat the rest of the list.
+            pnpm tauri signer sign "$asset" < /dev/null
+          done <<< "$to_sign"
+          "$PY" ../scripts/release_updater.py fragments --label "$PLATFORM_LABEL" --assets "$assets" \
+            --tag "$RELEASE_TAG" --out src-tauri/target/release/updater-fragments
         shell: bash
 
       - name: Upload updater fragment
@@ -458,6 +465,11 @@ jobs:
     needs: build
     runs-on: ubuntu-22.04
     steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ env.RELEASE_REF }}
+
       - name: Download all updater fragments
         uses: actions/download-artifact@v7
         with:
@@ -465,37 +477,12 @@ jobs:
           merge-multiple: true
           path: fragments
 
+      # Fails when an entry is missing, unsigned or points at the wrong kind of file, so
+      # latest.json is never published in that state.
       - name: Assemble latest.json
-        env:
-          RELEASE_TAG: ${{ env.RELEASE_TAG || inputs.tag }}
         run: |
-          export VERSION="${RELEASE_TAG#v}"
-          export PUB_DATE="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-          python3 -c "
-          import json, glob, os, sys
-          version = os.environ.get('VERSION', '0.0.0')
-          pub_date = os.environ.get('PUB_DATE', '')
-          platforms = {}
-          for frag_path in sorted(glob.glob('fragments/*.json')):
-              with open(frag_path) as fh:
-                  frag = json.load(fh)
-              platforms[frag['platform']] = {
-                  'signature': frag['signature'],
-                  'url': frag['url'],
-              }
-          manifest = {
-              'version': version,
-              'notes': 'See the release page for changes.',
-              'pub_date': pub_date,
-              'platforms': platforms,
-          }
-          with open(os.environ.get('RUNNER_TEMP', '/tmp') + '/latest.json', 'w') as fh:
-              json.dump(manifest, fh, indent=2)
-          print(json.dumps(manifest, indent=2))
-          "
-
-          echo "=== latest.json ==="
-          cat "$RUNNER_TEMP/latest.json"
+          python3 scripts/release_updater.py manifest --fragments fragments \
+            --tag "$RELEASE_TAG" --out "$RUNNER_TEMP/latest.json"
 
       - name: Publish latest.json to release
         uses: softprops/action-gh-release@v3

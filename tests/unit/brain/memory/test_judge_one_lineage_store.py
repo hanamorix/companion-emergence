@@ -14,7 +14,9 @@ from pathlib import Path
 
 import pytest
 
+from brain.health import json_io
 from brain.memory import judge_lora, judge_selftune
+from tests.judge_checkpoint import write_checkpoint
 
 
 def _place(root: Path, *, adapter_layout: bool = False, point: bool = True) -> Path:
@@ -23,7 +25,7 @@ def _place(root: Path, *, adapter_layout: bool = False, point: bool = True) -> P
     if adapter_layout:
         (d / "adapter_config.json").write_text("{}", encoding="utf-8")
     else:
-        (d / "model.safetensors.txt").write_text("x", encoding="utf-8")
+        write_checkpoint(d)
     if point:
         judge_lora.swap_champion_pointer(root, d)
     return d
@@ -106,14 +108,14 @@ def test_reap_skips_when_the_pointer_cannot_be_read(tmp_path: Path, monkeypatch:
     served = _place(root)
     leftover = _place(root, point=False)
     judge_lora.swap_champion_pointer(root, served)
-    real_read_text = Path.read_text
+    real_read = json_io.read_bytes_stat
 
-    def read_text(self, *a, **k):
-        if self.name == "current":
+    def read(path):
+        if path.name == "current":
             raise PermissionError("locked")
-        return real_read_text(self, *a, **k)
+        return real_read(path)
 
-    monkeypatch.setattr(Path, "read_text", read_text)
+    monkeypatch.setattr(json_io, "read_bytes_stat", read)
     judge_lora.reap_unreferenced(root)
     assert served.exists() and leftover.exists()
 
@@ -136,11 +138,9 @@ def test_refused_delete_is_logged_not_raised(tmp_path: Path, monkeypatch: pytest
     assert leftover.exists()
 
 
-def test_read_pointer_name_and_discard(tmp_path: Path) -> None:
-    root = judge_lora.champion_dir(tmp_path)
-    assert judge_lora.read_pointer_name(root) is None
-    d = _place(root)
-    assert judge_lora.read_pointer_name(root) == d.name
+@pytest.mark.no_base_failure(reason="renamed: the half about the deleted read_pointer_name is gone, the discard is unchanged (#838 11c)")
+def test_discard_a_stored_dir(tmp_path: Path) -> None:
+    d = _place(judge_lora.champion_dir(tmp_path))
     judge_lora.discard_stored_dir(d)
     assert not d.exists()
     judge_lora.discard_stored_dir(d)  # idempotent

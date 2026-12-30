@@ -1,0 +1,38 @@
+name: main-number
+
+# #594: adds 1 to main's number at every push to main and numbers the new update lines (scripts/main_number.py).
+# The workflow's own token starts no workflow, so this cannot loop; a PAT would. No "[skip ci]": it would also stop a tag's release run.
+# No concurrency group: every push must add its own 1, so a refused run starts again.
+# Accepted: two runs committing on one main in the same second make the same commit; one number covers both.
+
+on:
+  push:
+    branches: [main]
+
+permissions:
+  contents: write
+
+jobs:
+  main-number:
+    if: github.repository == 'hanamorix/companion-emergence'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Add 1 to main's number
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          while true; do
+            git fetch origin main
+            git reset --hard origin/main
+            python3 scripts/main_number.py
+            git commit -m "main number $(cat brain/main_number.txt)" brain/main_number.txt brain/folder_updates.py
+            git push origin HEAD:main && break
+            git fetch origin main
+            if [ "$(git rev-parse origin/main)" = "$(git rev-parse HEAD^)" ]; then
+              echo "::error::The push was refused and main has not moved."
+              exit 1
+            fi
+          done

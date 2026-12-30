@@ -44,6 +44,7 @@ _DEFAULT_CONFIG_KEYS = frozenset(
         "notes_folder",
         "kindled_link_enabled",
         "kindled_relay_url",
+        "last_main_number",
     }
 )
 
@@ -91,6 +92,7 @@ def test_default_config_byte_identical(
         "notes_folder": None,
         "kindled_link_enabled": False,
         "kindled_relay_url": None,
+        "last_main_number": 0,
     }
     assert cfg == expected, f"default config drifted: {cfg!r}"
 

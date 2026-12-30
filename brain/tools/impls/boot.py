@@ -60,7 +60,7 @@ def boot(
     try:
         from brain.persona_config import PersonaConfig
 
-        cfg = PersonaConfig.load(persona_dir / "persona_config.json")
+        cfg = PersonaConfig.load(persona_dir / "persona_config.json", persona_dir=persona_dir)
         user_name = cfg.user_name or None
     except Exception:  # noqa: BLE001
         pass
