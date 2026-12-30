@@ -67,41 +67,28 @@ def test_log_invocation_redacts_urls(tmp_path: Path) -> None:
     assert "example.com" not in rec["result_summary"]
 
 
-def test_log_invocation_metadata_mode_omits_arguments_and_summary(
-    tmp_path: Path, monkeypatch
-) -> None:
+def test_minimal_keeps_only_what_the_app_reads_back(tmp_path: Path) -> None:
     (tmp_path / "persona_config.json").write_text(
-        json.dumps({"mcp_audit_log_level": "metadata"}), encoding="utf-8"
+        json.dumps({"mcp_audit_log_level": "OFF"}), encoding="utf-8"
     )
     log_invocation(
         tmp_path,
-        name="add_memory",
-        arguments={"content": "private body text"},
-        result_summary='{"content": "private body text"}',
+        name="reach_for_capability",
+        arguments={"capability": "files", "why": "private body text"},
+        result_summary="private body text",
+        error="private body text",
     )
     rec = json.loads((tmp_path / "tool_invocations.log.jsonl").read_text(encoding="utf-8"))
-    assert rec["audit_level"] == "metadata"
-    assert rec["arguments"] == "[OMITTED]"
-    assert rec["result_summary"] == ""
+    assert rec["audit_level"] == "minimal"
+    assert rec["arguments"] == {"capability": "files"}
+    assert "private body text" not in json.dumps(rec)
 
 
-def test_log_invocation_off_mode_writes_nothing(tmp_path: Path, monkeypatch) -> None:
-    (tmp_path / "persona_config.json").write_text(
-        json.dumps({"mcp_audit_log_level": "off"}), encoding="utf-8"
-    )
-    log_invocation(
-        tmp_path,
-        name="add_memory",
-        arguments={"content": "private body text"},
-        result_summary="secret",
-    )
-    assert not (tmp_path / "tool_invocations.log.jsonl").exists()
-
-
-def test_log_invocation_persona_config_beats_environment(tmp_path: Path, monkeypatch) -> None:
+@pytest.mark.parametrize("level", ["metadata", "minimal"])
+def test_log_invocation_persona_config_beats_environment(tmp_path: Path, monkeypatch, level: str) -> None:
     monkeypatch.setenv("NELL_MCP_AUDIT_LOG_LEVEL", "full")
     (tmp_path / "persona_config.json").write_text(
-        json.dumps({"mcp_audit_log_level": "metadata"}), encoding="utf-8"
+        json.dumps({"mcp_audit_log_level": level}), encoding="utf-8"
     )
 
     log_invocation(
@@ -112,7 +99,7 @@ def test_log_invocation_persona_config_beats_environment(tmp_path: Path, monkeyp
     )
 
     rec = json.loads((tmp_path / "tool_invocations.log.jsonl").read_text(encoding="utf-8"))
-    assert rec["audit_level"] == "metadata"
+    assert rec["audit_level"] == "minimal"
     assert "private body text" not in json.dumps(rec)
 
 

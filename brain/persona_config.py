@@ -82,7 +82,9 @@ def _audit_level(raw: object) -> str:
     if raw is None or raw == "":
         return DEFAULT_MCP_AUDIT_LOG_LEVEL
     level = raw.strip().lower() if isinstance(raw, str) else ""
-    if level not in {"off", "metadata", "redacted", "full"}:
+    if level in {"off", "metadata"}:  # retired names (#1074)
+        return "minimal"
+    if level not in {"minimal", "redacted", "full"}:
         raise ValueError(f"unknown audit level {raw!r}")
     return level
 

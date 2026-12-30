@@ -7,6 +7,10 @@ signing costs. See [`docs/roadmap.md`](docs/roadmap.md) for what's on
 deck and [`docs/release-checklist.md`](docs/release-checklist.md) for
 what each release has to clear.
 
+## Unreleased
+
+- The tool log can no longer be turned off. The old settings `off` and `metadata` are now `minimal`: tool names, times and outcomes, where an opened image was stored, which faculty was reached for, and the kindled's private thought.
+
 ## 0.0.42 — 2026-09-10
 
 **Images work again, her memory stopped talking to itself, and the bridge stopped dropping things across a session rollover.**

@@ -109,7 +109,7 @@ def test_status_reports_persona_config_memory_and_bridge_state(
     assert "persona_exists: yes" in captured.out
     assert "provider: fake" in captured.out
     assert "searcher: noop" in captured.out
-    assert "mcp_audit_log_level: metadata" in captured.out
+    assert "mcp_audit_log_level: minimal" in captured.out
     assert "memories_active: 0" in captured.out
     assert "bridge: running" in captured.out
     assert "pid: 12345" in captured.out
@@ -167,7 +167,7 @@ def test_dream_handler_friendly_message_when_no_seed(
     "Dream skipped: ..." message and exits 0."""
     persona_dir = _make_persona(tmp_path, "freshie")
     monkeypatch.setenv("NELLBRAIN_HOME", str(tmp_path / "home"))
-    PersonaConfig(provider="fake", searcher="noop", mcp_audit_log_level="metadata").save(
+    PersonaConfig(provider="fake", searcher="noop", mcp_audit_log_level="minimal").save(
         persona_dir / "persona_config.json"
     )
     from brain.emotion.engine import ensure_engine_ready
