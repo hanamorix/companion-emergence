@@ -126,10 +126,10 @@ def test_a_body_that_is_not_json_is_handled_like_no_bridge(tmp_path: Path, monke
 
 
 def test_no_bridge_and_a_file_that_cannot_be_read_leaves_only_the_framework_names(tmp_path: Path, bridge_calls: list) -> None:
-    (tmp_path / FILE).write_text("{not json", encoding="utf-8")
+    (tmp_path / FILE).mkdir()  # there, and cannot be read
     found = vocabulary_access.lookup(tmp_path, ["joy", "quiet_dread"])
     assert found["joy"] is not None and found["quiet_dread"] is None
-    assert (tmp_path / FILE).read_text(encoding="utf-8") == "{not json"  # nothing quarantined, reset or rewritten
+    assert (tmp_path / FILE).is_dir()  # nothing quarantined, reset or rewritten
 
 
 # ---------------------------------------------------------------------------------------------
@@ -268,7 +268,7 @@ def test_with_no_bridge_the_file_is_read_once_while_it_is_unchanged_and_again_wh
     path = _write(tmp_path, [_entry("Quiet Dread")])
     loads: list[Path] = []
     real = vocabulary_file.reload
-    monkeypatch.setattr(vocabulary_file, "reload", lambda p: (loads.append(p), real(p))[1])  # the copy's reload is the one read
+    monkeypatch.setattr(vocabulary_file, "reload", lambda p, **kw: (loads.append(p), real(p, **kw))[1])  # the copy's reload is the one read
     for _ in range(5):
         assert vocabulary_access.lookup(tmp_path, ["no_such_word"])["no_such_word"] is None  # misses: the file is still read once
     assert loads == [path]
@@ -282,10 +282,10 @@ def test_with_no_bridge_a_file_that_cannot_be_read_is_reported_once_and_read_onc
 ) -> None:
     from brain.emotion import vocabulary_file
 
-    (tmp_path / FILE).write_text("{not json", encoding="utf-8")
+    (tmp_path / FILE).mkdir()  # there, and cannot be read
     loads: list[Path] = []
     real = vocabulary_file.reload
-    monkeypatch.setattr(vocabulary_file, "reload", lambda p: (loads.append(p), real(p))[1])
+    monkeypatch.setattr(vocabulary_file, "reload", lambda p, **kw: (loads.append(p), real(p, **kw))[1])
     with caplog.at_level(logging.WARNING):
         for _ in range(3):
             vocabulary_access.lookup(tmp_path, ["no_such_word"])

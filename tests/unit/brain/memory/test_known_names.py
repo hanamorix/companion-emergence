@@ -2,9 +2,8 @@
 
 Criteria: C5 (matcher half), C6 (missing/corrupt file, admission, change
 signature), CONC-2/2b (reader cache), CONC-4 (two writer processes), CONC-5
-(reader and writer against a locked file), INV-I13a (rename-aside failure,
-hot journal, short header, writers use ``file_lock``), and the stopword-set
-move (P-30).
+(reader and writer against a locked file), INV-I13a (hot journal, short
+header, writers use ``file_lock``), and the stopword-set move (P-30).
 
 Every test is deterministic: the CONC-2 windows are opened by seams on
 ``_read_rows``, the CONC-2b same-mtime case restores the modification time with
@@ -16,6 +15,7 @@ released by a barrier file. All data is synthetic, in ``tmp_path``.
 from __future__ import annotations
 
 import contextlib
+import json
 import logging
 import os
 import shutil
@@ -30,6 +30,7 @@ import pytest
 from brain import dev_constants
 from brain.memory import known_names as kn
 from brain.memory.recall_stopwords import RECALL_STOPWORDS
+from brain.utils import sqlite_open
 
 T0 = datetime(2026, 9, 29, 12, 0, 0, tzinfo=UTC)
 
@@ -63,7 +64,8 @@ def _counter(path: Path) -> int:
 
 
 def _aside(persona: Path) -> list[Path]:
-    return sorted(p for p in persona.iterdir() if ".corrupt-" in p.name)
+    """Every file kept aside by a repair of this persona folder (#838 spec 5.1: ``damaged_files/<stamp>/<relative path>``)."""
+    return sorted(p for p in (persona / dev_constants.DAMAGED_FILES_DIRNAME).rglob("*") if p.is_file())
 
 
 @pytest.fixture
@@ -71,6 +73,13 @@ def persona(tmp_path: Path) -> Path:
     d = tmp_path / "persona"
     d.mkdir()
     return d
+
+
+@pytest.fixture
+def opened_before(persona: Path) -> None:
+    """The process has opened the file once, so this open runs no first-open check: damage is then met by the statement that
+    reaches it, not by the open (#838 spec 8.5)."""
+    sqlite_open._checked.add(str(_db(persona).absolute()))
 
 
 @pytest.fixture
@@ -400,7 +409,7 @@ def test_lists_of_two_personas_do_not_mix(tmp_path: Path) -> None:
 
 
 # ---------------------------------------------------------------------------
-# C6: a corrupt file reads as empty, the first write renames it aside
+# C6: a corrupt file reads as empty and is never moved by this module
 # ---------------------------------------------------------------------------
 
 _GARBAGE = b"this is not a sqlite database, only text\n" * 200
@@ -414,23 +423,34 @@ def test_a_corrupt_file_reads_as_empty_and_is_left_alone_by_the_reader(persona: 
     assert _aside(persona) == []
 
 
-def test_the_first_write_renames_a_corrupt_file_aside_and_recreates_it(persona: Path) -> None:
+@pytest.mark.no_base_failure(reason="pins what the move must keep: a reader never moves or reports a corrupt file; the old code passes it")
+def test_no_reader_moves_a_corrupt_file_or_writes_a_row(persona: Path, opened_before: None) -> None:
+    """Spec 8.9: the three readers log a corrupt file and read it as empty."""
     _db(persona).write_bytes(_GARBAGE)
-    assert _names(persona) == set()
-    assert kn.admit_names(persona, ["pretzel"], "tool") == ["pretzel"]
-    aside = _aside(persona)
-    assert len(aside) == 1 and aside[0].name.startswith(_db(persona).name + ".corrupt-")
-    assert aside[0].read_bytes() == _GARBAGE  # never deleted, never altered
-    assert _names(persona) == {"pretzel"}  # the writer's rename changed the signature
+    assert kn.load_known_names(persona).names == frozenset()
+    assert kn.listed_display_forms(persona, "pretzel and wren") == []
+    kn.note_tool_call(persona, "search_memories", {}, add_tool_name="add_name")
+    assert _db(persona).read_bytes() == _GARBAGE
+    assert _aside(persona) == [] and not (persona / dev_constants.HEARTBEAT_LOG_NAME).exists()
 
 
-def test_repeated_corruption_keeps_every_renamed_file(persona: Path) -> None:
+@pytest.mark.parametrize("checked_before", [False, True], ids=["first-open", "later-open"])
+def test_a_damaged_file_is_left_where_it_is_and_the_write_is_skipped(
+    persona: Path, _no_real_stop: list, checked_before: bool
+) -> None:
+    """#838 spec 8.9: known_names keeps no policy of its own. A process's first open finds the damage and stops the app; a later
+    open only fails the write. Neither moves the file or makes a fresh one in its place."""
+    if checked_before:
+        sqlite_open._checked.add(str(_db(persona).absolute()))
     _db(persona).write_bytes(_GARBAGE)
-    kn.admit_names(persona, ["pretzel"], "tool")
-    _db(persona).write_bytes(_GARBAGE + b"second")
-    kn.admit_names(persona, ["wren"], "tool")
-    assert len(_aside(persona)) == 2
-    assert _names(persona) == {"wren"}
+    assert kn.admit_names(persona, ["pretzel"], "tool") == []
+    assert _db(persona).read_bytes() == _GARBAGE and _aside(persona) == []
+    note = persona / dev_constants.DAMAGE_NOTE_FILENAME
+    if checked_before:
+        assert not note.exists() and _no_real_stop == []
+    else:
+        assert json.loads(note.read_text(encoding="utf-8"))["databases"] == [_db(persona).name]
+        assert [call[0] for call in _no_real_stop] == ["spawn"]
 
 
 def test_a_zero_byte_file_is_an_empty_database_not_a_corrupt_one(persona: Path) -> None:
@@ -450,24 +470,6 @@ def test_a_healthy_file_with_the_wrong_schema_is_never_renamed(persona: Path) ->
     kn.admit_names(persona, ["pretzel"], "tool")
     assert _aside(persona) == []
     assert _names(persona) == {"pretzel"}
-
-
-def test_a_rename_aside_that_cannot_happen_skips_the_write_and_keeps_the_file(
-    persona: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
-) -> None:
-    # INV-I13a: Windows open-file semantics (or permissions) raise PermissionError.
-    _db(persona).write_bytes(_GARBAGE)
-
-    def refuse(src: object, dst: object) -> None:
-        raise PermissionError("in use")
-
-    monkeypatch.setattr(kn.os, "replace", refuse)
-    with caplog.at_level(logging.WARNING, logger=kn.logger.name):
-        assert kn.admit_names(persona, ["pretzel"], "tool") == []
-    assert _db(persona).read_bytes() == _GARBAGE
-    assert _aside(persona) == []
-    assert any("could not rename" in r.message for r in caplog.records)
-    assert _names(persona) == set()  # still reads as empty, no crash
 
 
 # ---------------------------------------------------------------------------
@@ -645,6 +647,11 @@ def test_the_reader_opens_read_only_and_never_waits_on_a_lock(
     database, kwargs = seen[0]
     assert database.startswith("file:") and database.endswith("?mode=ro")
     assert kwargs["uri"] is True and kwargs["timeout"] == 0
+    # the two other readers open read-only too
+    assert kn.listed_display_forms(persona, "alpha") == ["alpha"]
+    assert kn._read_pending(_db(persona)) is None
+    assert len(seen) == 3
+    assert all(name.endswith("?mode=ro") and kw["uri"] is True for name, kw in seen)
 
 
 def test_a_reader_with_no_previous_list_does_not_cache_an_error_as_empty(persona: Path) -> None:
@@ -672,7 +679,7 @@ def test_a_writer_that_meets_a_locked_healthy_file_never_renames_it(
 
 
 def test_writers_use_sqlites_default_busy_timeout_not_the_memories_db_constant(
-    persona: Path, monkeypatch: pytest.MonkeyPatch
+    persona: Path, monkeypatch: pytest.MonkeyPatch, opened_before: None
 ) -> None:
     # S88: no timeout argument on any writer-side connect (SQLite's default, 5 s),
     # whatever memories.db's constant is set to.
@@ -685,21 +692,11 @@ def test_writers_use_sqlites_default_busy_timeout_not_the_memories_db_constant(
         return real(database, *args, **kwargs)  # type: ignore[arg-type]
 
     monkeypatch.setattr(kn.sqlite3, "connect", spy)
-    _db(persona).write_bytes(_GARBAGE)  # exercises _insert_rows and _confirmed_corrupt
     assert kn.admit_names(persona, ["pretzel"], "tool") == ["pretzel"]
-    assert len(seen) >= 3  # failed insert, quick_check, insert into the fresh file
+    assert seen
     for call in seen:
         assert "timeout" not in call and call["args"] == ()
     assert real(str(_db(persona))).execute("PRAGMA busy_timeout").fetchone()[0] == 5000
-
-
-def test_a_locked_file_is_not_confirmed_corrupt(persona: Path, quick_busy: None) -> None:
-    kn.admit_names(persona, ["alpha"], "gate")
-    with _exclusive_lock(persona):
-        assert kn._confirmed_corrupt(_db(persona)) is False
-    assert kn._confirmed_corrupt(_db(persona)) is False
-    _db(persona).write_bytes(_GARBAGE)
-    assert kn._confirmed_corrupt(_db(persona)) is True
 
 
 def _make_hot_journal(src: Path, dst_dir: Path) -> None:
@@ -765,14 +762,14 @@ def test_the_write_happens_inside_the_os_file_lock(
         finally:
             events.append("unlock")
 
-    real_insert = kn._insert_rows
+    real_insert = kn._insert_in_txn
 
-    def recording_insert(path: Path, rows: list[tuple[str, str, str, str]]) -> None:
+    def recording_insert(conn: sqlite3.Connection, rows: list[tuple[str, str, str, str]]) -> set[str]:
         events.append("insert")
-        real_insert(path, rows)
+        return real_insert(conn, rows)
 
     monkeypatch.setattr(kn, "file_lock", recording_lock)
-    monkeypatch.setattr(kn, "_insert_rows", recording_insert)
+    monkeypatch.setattr(kn, "_insert_in_txn", recording_insert)
     assert kn.admit_names(persona, ["pretzel"], "tool") == ["pretzel"]
     assert events == [f"lock {_db(persona).name}", "insert", "unlock"]
     events.clear()
@@ -815,10 +812,10 @@ def test_a_write_that_fails_for_any_database_or_value_reason_is_logged_not_raise
     caplog: pytest.LogCaptureFixture,
     exc: Exception,
 ) -> None:
-    def boom(path: Path, rows: list[tuple[str, str, str, str]]) -> None:
+    def boom(conn: sqlite3.Connection, rows: list[tuple[str, str, str, str]]) -> set[str]:
         raise exc
 
-    monkeypatch.setattr(kn, "_insert_rows", boom)
+    monkeypatch.setattr(kn, "_insert_in_txn", boom)
     with caplog.at_level(logging.WARNING, logger=kn.logger.name):
         assert kn.admit_names(persona, ["pretzel"], "gate") == []
     assert any("could not write" in r.message for r in caplog.records)
@@ -863,13 +860,13 @@ def test_a_file_the_reader_cannot_get_past_warns_once_but_plain_busy_does_not(
     assert len(warnings) == 1 and "cannot be read now" in warnings[0].message
 
 
-def test_renaming_a_corrupt_file_aside_takes_its_journal_sidecar_with_it(persona: Path) -> None:
-    # Called directly: on a real write SQLite itself disposes of an unusable
-    # journal before the rename is reached, so the sidecar branch is exercised here.
+def test_moving_a_corrupt_file_aside_takes_its_journal_sidecar_with_it(persona: Path) -> None:
+    # The shared mover, on known_names.db with a journal beside it.
     journal = Path(str(_db(persona)) + "-journal")
     _db(persona).write_bytes(_GARBAGE)
     journal.write_bytes(b"stale journal bytes")
-    assert kn._rename_aside(_db(persona)) is True
+    kept = sqlite_open.move_database_aside(_db(persona), persona, replacement_follows=False)
+    assert kept is not None
     assert not _db(persona).exists() and not journal.exists()
     aside = _aside(persona)
     assert len(aside) == 2
@@ -877,6 +874,7 @@ def test_renaming_a_corrupt_file_aside_takes_its_journal_sidecar_with_it(persona
     assert moved.read_bytes() == b"stale journal bytes"
     (db_aside,) = [p for p in aside if not p.name.endswith("-journal")]
     assert db_aside.read_bytes() == _GARBAGE
+    assert db_aside == kept and moved.parent == db_aside.parent  # one stamp folder for the set
     assert moved.name == db_aside.name + "-journal"
 
 

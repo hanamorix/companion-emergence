@@ -3,13 +3,298 @@
 from __future__ import annotations
 
 import logging
+import os
+import signal
+import sqlite3
+import subprocess
+import sys
+from contextlib import closing, contextmanager
+from pathlib import Path
 
 import pytest
 
+import brain
+from brain import dev_constants
+from brain.bridge import persisted_cadence
 from brain.memory.hebbian import MAX_WEIGHT, HebbianMatrix
-from brain.utils import log_throttle
+from brain.utils import log_throttle, sqlite_open
 
 HEBB_LOG = "brain.memory.hebbian"
+
+
+RATE = 0.001
+
+
+def _links(folder) -> HebbianMatrix:
+    """A recorded store with unlike weights, gaps in the key and one weight under ``RATE``."""
+    matrix = HebbianMatrix(folder / "hebbian.db", integrity_check=False)
+    for i in range(30):
+        matrix.set_edge_weight(f"a{i:02}", "b", 0.0005 + i / 7)
+    for i in range(1, 30, 3):
+        matrix.remove_memory(f"a{i:02}")
+    return matrix
+
+
+def _weights(matrix: HebbianMatrix) -> dict[str, float]:
+    return dict(matrix._conn.execute("SELECT memory_a, weight FROM hebbian_edges ORDER BY rowid").fetchall())
+
+
+def _lowered(before: dict[str, float]) -> dict[str, float]:
+    """``before`` after the one statement the decay was before the change log."""
+    with closing(sqlite3.connect(":memory:")) as twin:
+        twin.execute("CREATE TABLE t (k TEXT, weight REAL)")
+        twin.executemany("INSERT INTO t VALUES (?, ?)", before.items())
+        twin.execute("UPDATE t SET weight = MAX(weight - ?, 0.0)", (RATE,))
+        return dict(twin.execute("SELECT k, weight FROM t").fetchall())
+
+
+def _log_rows(folder) -> list[tuple]:
+    with closing(sqlite3.connect(folder / "change_log" / "hebbian_changes.db")) as log_db:
+        return log_db.execute("SELECT seq, op, k0 FROM hebbian_changes ORDER BY seq").fetchall()
+
+
+def _counter(matrix: HebbianMatrix) -> int:
+    return sqlite_open.database_counter(matrix._conn)
+
+
+def test_a_decay_is_one_log_row_and_gives_each_link_the_weight_one_statement_gives(tmp_path) -> None:
+    with closing(_links(tmp_path)) as matrix:
+        before, counter, rows = _weights(matrix), _counter(matrix), _log_rows(tmp_path)
+        matrix.decay_all(RATE)
+        assert _weights(matrix) == _lowered(before)
+        assert _counter(matrix) == counter + 2
+        assert _log_rows(tmp_path) == rows + [(counter + 2, "decay", RATE)]
+        matrix.strengthen("a00", "b", delta=1.0)  # the trigger is there again
+        assert _log_rows(tmp_path)[-1][:2] == (counter + 3, "update")
+
+
+@pytest.mark.parametrize("case", ["amount-zero", "no-links"])
+def test_a_decay_that_changes_nothing_writes_nothing(tmp_path, case) -> None:
+    with closing(_links(tmp_path)) as matrix:
+        if case == "no-links":
+            matrix.garbage_collect(100.0)
+        before, counter, rows = _weights(matrix), _counter(matrix), _log_rows(tmp_path)
+        matrix.decay_all(0.0 if case == "amount-zero" else RATE)
+        assert (_weights(matrix), _counter(matrix), _log_rows(tmp_path)) == (before, counter, rows)
+
+
+@pytest.mark.parametrize("rate", [float("nan"), float("inf")], ids=["nan", "inf"])
+def test_a_decay_of_no_finite_amount_is_refused(tmp_path, rate) -> None:
+    with closing(_links(tmp_path)) as matrix:
+        before = _weights(matrix)
+        with pytest.raises(ValueError, match="finite"):
+            matrix.decay_all(rate)
+        assert _weights(matrix) == before and not matrix._conn.in_transaction
+
+
+def test_a_decay_on_a_connection_that_only_counts_moves_the_counter_by_two(tmp_path) -> None:
+    (tmp_path / "change_log").write_bytes(b"")  # a file where the log's folder belongs
+    with closing(_links(tmp_path)) as matrix:
+        before, counter = _weights(matrix), _counter(matrix)
+        matrix.decay_all(RATE)
+        assert _weights(matrix) == _lowered(before)
+        assert _counter(matrix) == counter + 2
+        matrix.strengthen("a00", "b", delta=1.0)  # its counting trigger is there again
+        assert _counter(matrix) == counter + 4
+
+
+# The start of each statement of a decay, in order, and its commit.
+_STEPS = [
+    "DROP TRIGGER",
+    "UPDATE main.hebbian_edges",
+    "CREATE TEMP TRIGGER",
+    "UPDATE change_counter",
+    "INSERT INTO chg_log",
+    "COMMIT",
+]
+_STEP_IDS = ["drop", "lower", "remake", "count", "row", "commit"]
+
+
+@pytest.mark.parametrize("step", _STEPS, ids=_STEP_IDS)
+def test_a_decay_interrupted_before_its_commit_keeps_nothing(tmp_path, step) -> None:
+    with closing(_links(tmp_path)) as matrix:
+        before, counter, rows = _weights(matrix), _counter(matrix), _log_rows(tmp_path)
+
+        def interrupt(sql: str = "COMMIT") -> None:
+            if sql.startswith(step):
+                raise KeyboardInterrupt
+
+        real = matrix._conn
+        matrix._conn = _ConnProxy(real, on_execute=interrupt, on_commit=interrupt)
+        with pytest.raises(KeyboardInterrupt):
+            matrix.decay_all(RATE)
+        matrix._conn = real
+        assert not real.in_transaction
+        assert (_weights(matrix), _counter(matrix), _log_rows(tmp_path)) == (before, counter, rows)
+        matrix.strengthen("a00", "b", delta=1.0)  # the trigger came back with the rollback
+        assert _log_rows(tmp_path)[-1][:2] == (counter + 1, "update")
+
+
+def test_a_decay_interrupted_in_a_callers_transaction_leaves_nothing_when_the_caller_commits(tmp_path) -> None:
+    with closing(_links(tmp_path)) as matrix:
+        before, counter, real = _weights(matrix), _counter(matrix), matrix._conn
+
+        def interrupt(sql: str) -> None:
+            if sql.startswith("INSERT INTO chg_log"):
+                raise KeyboardInterrupt
+
+        real.execute("BEGIN")
+        real.execute("UPDATE hebbian_edges SET weight = 5.0 WHERE memory_a = 'a00'")  # the caller's own change
+        matrix._conn = _ConnProxy(real, on_execute=interrupt)
+        with pytest.raises(KeyboardInterrupt):
+            matrix.decay_all(RATE)
+        matrix._conn = real
+        real.commit()
+        assert (_weights(matrix), _counter(matrix)) == (before | {"a00": 5.0}, counter + 1)
+        matrix.strengthen("a00", "b", delta=1.0)  # the trigger is there
+        assert _log_rows(tmp_path)[-1][:2] == (counter + 2, "update")
+
+
+def _in_a_child(code: str, *args: str) -> int:
+    env = os.environ | {"PYTHONPATH": str(Path(brain.__file__).parents[1])}
+    return subprocess.run([sys.executable, "-c", code, *args], env=env, check=False).returncode
+
+
+_KILLED_DECAY = """
+import os, sys
+from brain.memory.hebbian import HebbianMatrix
+
+matrix = HebbianMatrix(sys.argv[1], integrity_check=False)
+matrix._conn.set_trace_callback(lambda sql: os._exit(7) if sql.startswith(sys.argv[2]) else None)
+matrix.decay_all(0.001)
+os._exit(7)
+"""
+
+
+@pytest.mark.parametrize("step", [*_STEPS, "never"], ids=[*_STEP_IDS, "after"])
+def test_a_process_killed_during_a_decay_keeps_all_of_it_or_nothing(tmp_path, step) -> None:
+    with closing(_links(tmp_path)) as matrix:
+        before, counter, rows = _weights(matrix), _counter(matrix), _log_rows(tmp_path)
+    assert _in_a_child(_KILLED_DECAY, str(tmp_path / "hebbian.db"), step) == 7
+    with closing(HebbianMatrix(tmp_path / "hebbian.db")) as matrix:
+        kept = (_weights(matrix), _counter(matrix), _log_rows(tmp_path))
+    if step == "never":
+        assert kept == (_lowered(before), counter + 2, rows + [(counter + 2, "decay", RATE)])
+    else:
+        assert kept == (before, counter, rows)
+
+
+# No file may grow past the log's write-ahead log: a commit writes the links' file, then is refused at the log (POSIX).
+_NO_ROOM_IN_LOG = """
+import os, resource
+
+def no_room_in_log(matrix):
+    matrix._conn.execute("PRAGMA wal_autocheckpoint = 0")
+    matrix._conn.execute("CREATE TABLE IF NOT EXISTS chg_log.ballast (x)")
+    matrix._conn.execute("INSERT INTO chg_log.ballast VALUES (zeroblob(2000000))")
+    matrix._conn.commit()
+    log_wal = next(row[2] for row in matrix._conn.execute("PRAGMA database_list") if row[1] == "chg_log") + "-wal"
+    hard = resource.getrlimit(resource.RLIMIT_FSIZE)[1]
+    resource.setrlimit(resource.RLIMIT_FSIZE, (os.path.getsize(log_wal), hard))
+"""
+
+_KILLED_IN_THE_COMMIT = (
+    _NO_ROOM_IN_LOG
+    + """
+import signal, sys
+from brain.memory.hebbian import HebbianMatrix
+
+matrix = HebbianMatrix(sys.argv[1], integrity_check=False)
+no_room_in_log(matrix)
+signal.signal(signal.SIGXFSZ, signal.SIG_DFL)  # Python ignores it, which would only refuse the write
+matrix.decay_all(0.001)
+"""
+)
+
+
+@contextmanager
+def _log_without_room(matrix: HebbianMatrix):
+    resource = pytest.importorskip("resource")
+    limits = resource.getrlimit(resource.RLIMIT_FSIZE)
+    helper: dict = {}
+    exec(_NO_ROOM_IN_LOG, helper)  # noqa: S102 (this module's own text, shared with the child process)
+    try:
+        helper["no_room_in_log"](matrix)
+        yield
+    finally:
+        resource.setrlimit(resource.RLIMIT_FSIZE, limits)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="no file-size limit on Windows")
+def test_a_process_killed_between_the_two_files_of_the_commit_leaves_a_break_that_is_reported(tmp_path, caplog) -> None:
+    with closing(_links(tmp_path)) as matrix:
+        before, counter, rows = _weights(matrix), _counter(matrix), _log_rows(tmp_path)
+    assert _in_a_child(_KILLED_IN_THE_COMMIT, str(tmp_path / "hebbian.db")) == -signal.SIGXFSZ
+    with closing(HebbianMatrix(tmp_path / "hebbian.db")) as matrix:
+        assert (_weights(matrix), _counter(matrix), _log_rows(tmp_path)) == (_lowered(before), counter + 2, rows)
+    assert any("log_behind" in r.getMessage() for r in caplog.records)  # the next open reports the short log
+    due =persisted_cadence.load_cadence(tmp_path, dev_constants.DB_COPY_CADENCE_FILE)
+    assert due.next_at is not None  # the short log makes the copy due
+
+
+@pytest.mark.skipif(os.name == "nt", reason="no file-size limit on Windows")
+@pytest.mark.parametrize("write", ["decay", "clean-up"])
+def test_a_commit_the_log_refuses_counts_as_done_when_the_change_stands(tmp_path, caplog, write) -> None:
+    with closing(_links(tmp_path)) as matrix:
+        before, counter, rows = _weights(matrix), _counter(matrix), _log_rows(tmp_path)
+        with caplog.at_level(logging.DEBUG, logger=HEBB_LOG), _log_without_room(matrix):
+            if write == "decay":
+                matrix.decay_all(RATE)
+                expected, moved = _lowered(before), 2
+            else:
+                assert matrix.garbage_collect(1.0) > 0
+                expected = {k: w for k, w in before.items() if w >= 1.0}
+                moved = len(before) - len(expected)
+        assert not matrix._conn.in_transaction
+        assert (_weights(matrix), _counter(matrix), _log_rows(tmp_path)) == (expected, counter + moved, rows)
+        assert any("change log" in r.getMessage() for r in caplog.records if r.name == HEBB_LOG)
+        matrix.decay_all(RATE)  # with room again it is logged
+        assert _log_rows(tmp_path)[-1] == (counter + moved + 2, "decay", RATE)
+
+
+_RAISED_AS_BEFORE = pytest.mark.no_base_failure(reason="a guard of the new rule: the error is raised, as it was before")
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "landed",
+        *(
+            pytest.param(name, marks=_RAISED_AS_BEFORE)
+            for name in ("nothing-landed", "interrupt", "counter-unreadable", "callers-transaction")
+        ),
+    ],
+)
+def test_a_refused_commit_is_raised_unless_the_change_is_seen_to_stand(tmp_path, case) -> None:
+    with closing(_links(tmp_path)) as matrix:
+        before, real = _weights(matrix), matrix._conn
+        refused = [False]
+        error = KeyboardInterrupt() if case == "interrupt" else sqlite3.OperationalError("refused at the commit")
+
+        def commit() -> None:
+            refused[0] = True
+            if case in ("landed", "interrupt", "counter-unreadable"):
+                real.commit()
+            raise error
+
+        def read(sql: str) -> None:
+            if case == "counter-unreadable" and refused[0] and "FROM main.change_counter" in sql:
+                raise sqlite3.OperationalError("cannot read the counter")
+
+        if case == "callers-transaction":
+            real.execute("BEGIN")
+        matrix._conn = _ConnProxy(real, on_execute=read, on_commit=commit)
+        if case == "landed":
+            matrix.decay_all(RATE)
+        else:
+            with pytest.raises(type(error)) as raised:
+                matrix.decay_all(RATE)
+            assert raised.value is error
+        matrix._conn = real
+        assert real.in_transaction == (case == "callers-transaction")
+        if case != "callers-transaction":
+            assert _weights(matrix) == (before if case == "nothing-landed" else _lowered(before))
+        real.rollback()
 
 
 @pytest.fixture
@@ -360,10 +645,14 @@ class _ConnProxy:
     """Delegates to a real sqlite3 connection (whose methods cannot be patched)
     so a test can intercept execute() or rollback()."""
 
-    def __init__(self, conn, *, on_execute=None, rollback_error=None) -> None:
+    def __init__(self, conn, *, on_execute=None, on_commit=None, rollback_error=None) -> None:
         self._c = conn
         self._on_execute = on_execute
+        self._on_commit = on_commit
         self._rollback_error = rollback_error
+
+    def commit(self):
+        return self._c.commit() if self._on_commit is None else self._on_commit()
 
     def __getattr__(self, name):
         return getattr(self._c, name)

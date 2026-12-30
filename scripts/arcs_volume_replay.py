@@ -85,7 +85,7 @@ def copy_persona(source: Path, copy: Path) -> None:
     for name in _COPIED:
         if (source / name).exists():
             shutil.copyfile(source / name, copy / name)
-        for archive in year_archives(source / name):  # felt time reads a log's earlier years from these (#954)
+        for archive in year_archives(source, Path(name).stem):  # felt time reads a log's earlier years from these (#954)
             shutil.copyfile(archive, copy / archive.name)
     if (source / "state").is_dir():  # the emotion engine's state, on a persona that has been switched over
         shutil.copytree(source / "state", copy / "state")

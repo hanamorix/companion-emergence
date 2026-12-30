@@ -75,7 +75,9 @@ def _backup_world(tmp_path: Path, rows=(), *, saved_at=None, start=True, live=Fa
 def _count_saves(monkeypatch: pytest.MonkeyPatch) -> list[int]:
     saves: list[int] = []
     real = engine_files.save_state
-    monkeypatch.setattr(engine_files, "save_state", lambda persona_dir, state: (saves.append(state.queue_line), real(persona_dir, state))[1])
+    monkeypatch.setattr(
+        engine_files, "save_state", lambda persona_dir, state, **kw: (saves.append(state.queue_line), real(persona_dir, state, **kw))[1]
+    )
     return saves
 
 

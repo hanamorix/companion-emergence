@@ -13,6 +13,7 @@ on:
       - app/build_python_runtime.sh
       - app/src-tauri/tauri.conf.json
       - .github/workflows/macos-app-check.yml
+      - scripts/check_bundled_sqlite3.py
   workflow_dispatch:
 
 permissions:

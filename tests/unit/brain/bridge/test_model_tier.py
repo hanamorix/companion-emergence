@@ -430,7 +430,7 @@ def test_build_tier_provider_reads_the_kind_strictly(tmp_path, monkeypatch) -> N
     def boom(path):
         raise OSError("transient")
 
-    monkeypatch.setattr(persona_config.PersonaConfig, "load", classmethod(lambda cls, path: boom(path)))
+    monkeypatch.setattr(persona_config.PersonaConfig, "load", classmethod(lambda cls, path, **kw: boom(path)))
     with pytest.raises(OSError):
         build_tier_provider(persona_dir, TIER_BACKGROUND_CLASSIFIER)
 

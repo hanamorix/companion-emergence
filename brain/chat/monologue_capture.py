@@ -57,7 +57,7 @@ def capture_monologue(
     if not isinstance(monologue, str) or not monologue.strip():
         raise CaptureRejected("monologue must be a non-whitespace string")
     if not isinstance(feed_digest, str) or not feed_digest.strip():
-        raise CaptureRejected("feed_digest must be a non-whitespace string")
+        raise CaptureRejected("feed_digest is missing: send the short note as its own field")
     if len(monologue) > MAX_MONOLOGUE_LEN:
         raise CaptureRejected(f"monologue exceeds {MAX_MONOLOGUE_LEN} chars")
     if len(feed_digest) > MAX_FEED_DIGEST_LEN:

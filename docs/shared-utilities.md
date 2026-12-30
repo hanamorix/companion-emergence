@@ -18,21 +18,28 @@ Use these for every JSON/JSONL read or write; do not call json.load/open/os.repl
 | `JsonFileError` (class) | brain/health/json_io.py:167 | Exception for an unusable JSON file; `.kind` is missing, io, empty, malformed, encoding, shape, schema or line; is both an OSError and a ValueError. |
 | `JsonFileNotFound` (class) | brain/health/json_io.py:195 | The `kind == "missing"` JsonFileError; also a FileNotFoundError. |
 | `JsonRead` (class) | brain/health/json_io.py:204 | Result record of read_json_result: `data`, `outcome` (ok, missing, defaulted, restored, reset), `kind` and any `anomaly`. |
-| `read_json` | brain/health/json_io.py:273 | Read a whole JSON file under a Recovery policy (default factory, expected type, validator, fallback files) and return its data. |
-| `read_json_result` | brain/health/json_io.py:293 | Same read as read_json but returns a JsonRead, so the caller can see whether the file was missing, defaulted or restored. |
+| `read_json` | brain/health/json_io.py:273 | Read a whole JSON file under a Recovery policy (default factory, expected type, validator, fallback files, and `persona_dir=` the persona folder that holds the file) and return its data. |
+| `read_key` | brain/health/json_io.py | The private-key read under the one heal: a damaged key is kept aside owner-only and replaced by its other copy, a missing one restored from it, the other copy stays; used by `kindled_link/identity.py` (#838 9.3). |
+| `read_json_result` | brain/health/json_io.py:293 | Same read as read_json but returns a JsonRead, so the caller can see whether the file was missing, defaulted or restored; with `persona_dir=` a heal keeps the damaged bytes under `damaged_files/<stamp>/` and writes a row of the persona's alarm log. |
 | `write_json` | brain/health/json_io.py:766 | Atomically write data as JSON: strict encoding (no NaN), optional .bak1..N chain, file mode, read-back verify, create-only, and log-instead-of-raise; returns True if written. |
 | `encode_jsonl` | brain/health/json_io.py:884 | The one JSONL encoder: dict records to ASCII lines (newline terminated) as bytes; raises before anything is written. |
 | `parse_jsonl` | brain/health/json_io.py:912 | Parse JSONL text or bytes already in memory, skipping bad lines (or raising when strict); a line the JSON parser cannot load stops the read. |
 | `iter_jsonl` | brain/health/json_io.py:942 | Yield the dict records of a JSONL file (.gz by suffix), skipping bad lines with a warning (a line the JSON parser cannot load stops the read); a missing file yields nothing. |
 | `read_jsonl` | brain/health/json_io.py:977 | iter_jsonl collected into a list. |
 | `iter_jsonl_raw` | brain/health/json_io.py:983 | Like iter_jsonl but yields (line_text, record), for callers that must rewrite the lines exactly as read or still see unparsable lines. |
+| `read_keeping_damaged` | brain/health/json_io.py | Read a JSONL file for a caller that then rewrites or empties it: each damaged line is kept aside first (a failure raises and nothing has changed); returns the good entries and whether any line was damaged. Takes the persona folder; the pending queue's reads go through it. |
+| `keep_lines_aside` | brain/health/json_io.py | The keep-aside step itself: appends the damaged `(position, text)` lines (raw bytes, source file, position, time) to one file under `damaged_files/<stamp>/` of the persona folder, after `keep_aside_decision`, and writes the `kept_aside` alarm-log row; a failure raises `JsonFileError` kind io with a throttled failure row. |
 | `read_jsonl_tail` | brain/health/json_io.py:1113 | Return the records on the last n non-blank lines, reading backwards in byte chunks so the I/O is bounded. |
 | `iter_jsonl_reversed` | brain/health/json_io.py:1187 | Yield the dict records of a .jsonl file from the last line back, reading only as far back as the caller goes (for "the newest row that matches"); a bad line is skipped with a throttled warning naming its position from the end; a missing file yields nothing; a .gz path raises ValueError. |
 | `append_jsonl` | brain/health/json_io.py:1247 | Append dict records as JSONL in one write under the file lock; starts with a newline if the file ends in a torn line; returns bytes written. |
 | `write_jsonl` | brain/health/json_io.py:1314 | Atomically replace a JSONL file with the given records (same writer as write_json). |
-| `write_jsonl_bytes` | brain/health/json_io.py | Atomically replace a JSONL file with bytes written exactly as given (lines kept as `iter_jsonl_raw` read them, valid UTF-8 or not); must end in a newline; raises on a fault with the file as it was. |
+| `write_jsonl_bytes` | brain/health/json_io.py | Atomically replace a JSONL file with bytes written exactly as given (lines kept as `iter_jsonl_raw` read them, valid UTF-8 or not); must end in a newline; takes the new file's permission bits (`mode`); raises on a fault with the file as it was. |
+| `rewrite_jsonl_lines` | brain/health/json_io.py | Replace a JSONL file with the lines a caller kept (text as `iter_jsonl_raw` yields it, each plus a newline, original bytes back): keeps the file's permission bits, returns False and creates nothing for a file that is gone; the one rewrite of the JSONL pass and of the emotion engine's change-log repair (spec 4.1 step 2, 4.6). |
+| `is_fail_closed_jsonl` | brain/utils/damaged_files.py | The one list of the JSONL files in which the JSONL pass leaves a line the parser cannot load in place (#646: their reader's abort is relied on); beside `is_skipped_dir_name`, the one list of folders the JSONL pass and the database walk skip. |
+| `LineVerdict.unloadable` | brain/health/jsonl_reader.py | Whether a `classify_line` verdict is a line that is valid JSON the parser cannot load (over-long integer, nesting deeper than the parser accepts): the one test of the abort `_parse_lines` makes (#646) and of the lines the JSONL pass leaves in place in the fail-closed files. |
+| `QUEUE_FILE_NAMES` | brain/memory/pending.py | The pending queue's four files at the persona root, one tuple: the JSONL pass skips each (the queue keeps its own damaged lines). |
 | `read_jsonl_from` | brain/health/json_io.py:1079 | Read a JSONL file from a line position: skip the first `start_line` complete lines, return each later complete line as a `JsonlRecord` (line number, object or bad-line reason) and `end_line`, the position to pass next time; a torn last line is left for the next read. Streams the file line by line (one pass; only the returned records are held). |
-| `JsonlRecord` (class) | brain/health/json_io.py:1059 | One line from read_jsonl_from: `line` (1-based), `data` (the object, or None for a bad line) and `reason` (why it is bad, never the line's content). |
+| `JsonlRecord` (class) | brain/health/json_io.py:1059 | One line from read_jsonl_from: `line` (1-based), `data` (the object, or None for a bad line) and `reason` (why it is bad, never the line's content), and `text` (the line's content for a bad line only, so a caller can keep its bytes aside). |
 | `JsonlRead` (class) | brain/health/json_io.py:1072 | Result of read_jsonl_from: `records` and `end_line` (the number of complete lines in the file). |
 
 ### `brain/health/jsonl_reader.py`
@@ -43,6 +50,7 @@ Use these for every JSON/JSONL read or write; do not call json.load/open/os.repl
 | `UnloadableJsonlLineError` (class) | brain/health/jsonl_reader.py:38 | ValueError (stable `code` "jsonl_unloadable_line", plus `path`, `line`, `reason`; `line` is None for `read_jsonl_tail` on a plain file, whose `reason` gives the position in the window of the last lines) that stops a read at a line the JSON parser cannot load (integer past the digit limit, nesting too deep); a known abort, see #646. |
 | `classify_line` | brain/health/jsonl_reader.py:92 | The one place a JSONL line is judged: a usable object, a blank line, or a bad line (invalid UTF-8, unparsable JSON, not an object) with the reason; every JSONL reader calls it. |
 | `LineVerdict` (class) | brain/health/jsonl_reader.py:65 | What classify_line returns: the line's text, its object, the kind of fault and a `reason` property. |
+| `first_damaged_line` | brain/health/jsonl_reader.py | The first unparsable line (invalid UTF-8 or not JSON) of a JSONL file's bytes, or None; the shared save's check before a rotation. |
 
 ## File access: atomic writes, locks, TOML, SQLite
 
@@ -54,24 +62,52 @@ Use these for retried replace and delete, whole-file byte reads, folder listing 
 |---|---|---|
 | `retry_transient` | brain/utils/file_ops.py:32 | The one retry loop: call a function again after a Windows `PermissionError` (sharing violation) on a short growing sleep, and raise if it persists; `windows_only=True` makes one attempt elsewhere. |
 | `stat_key` | brain/utils/file_ops.py:64 | The `(inode, mtime_ns, size)` triple a cache compares to see that a file has not changed; the one definition. |
+| `handle_key` | brain/utils/file_ops.py | `stat_key` of the file an open handle holds, so the key of bytes just read compares with `stat_path(path).key` (used by `read_bytes_stat` and the blob check). |
 | `read_bytes_stat` | brain/utils/file_ops.py:75 | Read a whole file and return its bytes with the stat key taken from the open handle; retries a Windows sharing violation. |
 | `open_read` | brain/utils/file_ops.py:85 | Open a file for reading bytes (for a caller that streams it) with the read retry: a Windows sharing violation is retried, one attempt elsewhere; the caller closes it. |
+| `safetensors_damage` | brain/utils/file_ops.py | What the safetensors library's own reader says is wrong with a file (header and size, nothing loaded), or None when it opens; the library is imported only when called, and any other error raises. |
+| `write_bytes_at` | brain/utils/file_ops.py | Write bytes over a file in place at an offset (no temp file, no fsync), for a caller that owns the file, such as a working copy of a damaged database. |
 | `replace_file` | brain/utils/file_ops.py:95 | `os.replace` of a file or folder with the transient-failure retry. |
 | `delete_file` | brain/utils/file_ops.py:100 | Delete a file with the retry; a missing file is not an error, a failure that persists raises, a folder raises IsADirectoryError at once on every system (never retried). |
+| `make_private` | brain/utils/file_ops.py | Best-effort owner-only mode (0o600) for a file that holds a secret; never raises; no effect on who may read it on Windows. |
 | `delete_tree` | brain/utils/file_ops.py:121 | Delete a folder and its content with the retry; a missing folder is not an error; a file or a symbolic link is refused, never followed. |
+| `is_link` | brain/utils/file_ops.py | Whether a path is itself a symbolic link (`stat_path` follows links). |
+| `is_dangling_link` | brain/utils/file_ops.py | Whether a path is a symbolic link whose target is gone; nothing is written there just because a read found nothing (#838 B75). |
+| `make_dirs` | brain/utils/file_ops.py | Make a folder and its missing parents if it is not there; a file in the way raises. |
+| `is_writable` | brain/utils/file_ops.py | Whether this process may write a path (True when it is not there); for a caller that must know before SQLite opens a file read-only. |
 | `list_dir` | brain/utils/file_ops.py:131 | The sorted names of the entries in a folder; a missing folder is `[]` and is not created. |
 | `PathStat` (class) | brain/utils/file_ops.py:139 | One `os.stat` of a path: inode, mtime_ns, size, is_file, is_dir, and a `key` property equal to stat_key. |
-| `stat_path` | brain/utils/file_ops.py:154 | One `os.stat` of a path as a PathStat, or None if the path is missing; any other OSError raises. The accessor for exists, size, file-or-folder and a cache's currency key. |
+| `stat_path` | brain/utils/file_ops.py:154 | One `os.stat` of a path as a PathStat, or None if the path is missing; any other OSError raises. The accessor for exists, size, file-or-folder, the permission bits (`mode`) and a cache's currency key. |
 
 ### `brain/utils/atomic_write.py`
 
 | function | where (path:line) | what it is for |
 |---|---|---|
 | `fsync_dir` | brain/utils/atomic_write.py:224 | fsync a directory so a new or renamed entry is durable; POSIX only, best effort, never fails a save. |
-| `save_with_backup_text` | brain/utils/atomic_write.py:276 | Atomic raw-text save with a rotating .bak1..N chain; the live path always holds a complete file. |
-| `save_bytes_atomic` | brain/utils/atomic_write.py:319 | Atomic raw-bytes save: unique temp in the same directory, optional mode and fsync, one retried replace, no backup chain. |
-| `save_stream_atomic` | brain/utils/atomic_write.py:332 | Atomic save of a payload a callback writes into the temp piece by piece (`write(fh)`), so a large file is never held in memory; same temp, fsync, retried replace and directory fsync as the bytes writer. |
-| `save_blob_once` | brain/utils/atomic_write.py:350 | Write a content-addressed blob once; skips if the target exists and tolerates a concurrent writer of the same content (used by images and file_store). |
+| `save_with_backup_text` | brain/utils/atomic_write.py:276 | Atomic raw-text save with a rotating .bak1..N chain; the live path always holds a complete file. A damaged current file is set aside under `persona_dir`'s `damaged_files/` instead of being rotated, so pass `persona_dir`. |
+| `parse_json_bytes`, `decode_text`, `BadContentError` (class) | brain/utils/atomic_write.py | The parse-only tests of a damaged file: a JSON file's bytes to its value, a text file's bytes to text with no NUL; the error says which kind (`encoding`, `empty`, `malformed`). `json_io`'s readers and the save's check use them. |
+| `save_bytes_atomic` | brain/utils/atomic_write.py:334 | Atomic raw-bytes save: unique temp in the same directory, optional mode and fsync, one retried replace; the .bak1..N chain of `save_with_backup_text` on request (`keep_backups`, `backup_count`, `backup_mode`), none by default. With a chain, pass `damage_of` (a check of the file's own kind) and `persona_dir`: a damaged current file is set aside instead of rotated. |
+| `copy_synced` | brain/utils/atomic_write.py | Copy a file, fsynced, to the caller's own temp name, for a caller that then changes and publishes the copy; with `should_stop` it copies in pieces, and a stop between two removes the copy. |
+| `save_blob_once` | brain/utils/atomic_write.py:368 | Write a content-addressed blob once; an existing target is skipped only when the required `on_existing(target)` check says its bytes hash to its name, and a concurrent writer of the same content is tolerated. Call it through `blob_repair.save_blob_checked` (used by images and file_store). |
+| `move_aside` | brain/utils/damaged_files.py | The one mover into `damaged_files/<stamp>/`: one atomic rename of a damaged file (a corrupt backup, a damaged blob, a damaged database set via `sqlite_open.move_database_aside`) to `kept_aside_path`, a taken name gets `-<n>`; `flat=True` (queue files only) puts it at `damaged_files/<name>.<stamp>`; the caller has run `keep_aside_decision` first. |
+| `queue_file_of` | brain/utils/damaged_files.py | The one reading of a set-aside queue file's name (`<name>.<stamp>[-n]`): `(queue file name, date)` or None; the take-ins and the clean-up use it. |
+| `link_aside` | brain/utils/damaged_files.py | The one linker into `damaged_files/<stamp>/`: keeps a file's bytes by a hard link (a copy with times and mode where links are unsupported) WITHOUT moving it, so the live path is never absent; a taken name gets `-<n>`; `FileNotFoundError` for a vanished file. |
+| `relative_to_persona` | brain/utils/damaged_files.py | A file's path relative to the persona folder (both resolved): the kept-aside path is built from it and report rows name a file by it (build answer B5 Q4). |
+| `stamp_folders` | brain/utils/damaged_files.py | The dated folders of `damaged_files/` with their dates; queue files are not among them. |
+| `kept_until` | brain/utils/damaged_files.py | The day a set-aside entry is deleted; with `folder=` the later of the name's date and the stamp folder's own (`folder_date`), which a database repair moves forward (build answer B66). |
+| `database_is_held` | brain/health/unreadable.py | Whether a fault met on a database says that another program holds it, also where Windows gives a held file as "cannot open". |
+
+### `brain/health/blob_repair.py`
+
+A stored blob (`images/<sha256>.<ext>`, `files/<sha256>`) is damaged when the sha256 of its bytes no longer equals its name (#838 spec 9.2). One comparison, `_judge`; a damaged blob is moved aside (not linked), reported, and reads as missing afterwards.
+
+| function | where (path:line) | what it is for |
+|---|---|---|
+| `check_blob` | brain/health/blob_repair.py | Stream a blob and judge it: OK, MISMATCH, MISSING or UNREADABLE (also an error in the middle of the read), with the stat key of the bytes judged. |
+| `read_blob_bytes` | brain/health/blob_repair.py | The bytes of a blob and their verdict, for a caller that needs the bytes (`read_image_bytes`, the `read_file` tool). |
+| `CheckedReader` (class) | brain/health/blob_repair.py | A binary handle that hashes what is read through it and raises `BlobDamagedError` at the end of a stored blob that does not match its name; `file_store.open_stored_file` hands it to the `read_file` tool. |
+| `move_damaged_blob_aside` | brain/health/blob_repair.py | Keep a damaged blob aside for a persona folder (root decision first, a stat-key recheck, the shared mover, one `blob_moved_aside` row); True when its live path no longer holds the damaged bytes. |
+| `save_blob_checked` | brain/health/blob_repair.py | `save_blob_once` with the existing-target check: the one wrapper `images` and `file_store` call. |
 
 ### `brain/utils/file_lock.py`
 
@@ -101,11 +137,30 @@ Use these for retried replace and delete, whole-file byte reads, folder listing 
 
 | function | where (path:line) | what it is for |
 |---|---|---|
-| `PrivateTextConnection` (class) | brain/utils/sqlite_open.py:39 | The `factory=` of every `sqlite3.connect` in the brain: the error for a text that is not valid UTF-8 leaves the text out. A test holds every call to it. |
-| `OpenProfile` (class) | brain/utils/sqlite_open.py:61 | Settings that differ per store: busy timeout and WAL-failure policy. |
-| `close_on_error` | brain/utils/sqlite_open.py:81 | Context manager: if the body raises anything, close the sqlite connection and re-raise the same exception. |
-| `check_integrity` | brain/utils/sqlite_open.py:100 | Run PRAGMA integrity_check (with transient-error retry) and raise BrainIntegrityError unless the result is ok; does not close the connection. |
-| `open_store_connection` | brain/utils/sqlite_open.py:115 | Open a SQLite file with the store's busy-timeout and WAL profile, optionally run the integrity check, then the store's own setup callback; on any failure close the connection and re-raise. |
+| `PrivateTextConnection` (class) | brain/utils/sqlite_open.py:153 | The `factory=` of every `sqlite3.connect` in the brain: the error for a text that is not valid UTF-8 leaves the text out. A test holds every call to it, and names the places that set a `text_factory` of their own. |
+| `OpenProfile` (class) | brain/utils/sqlite_open.py:217 | Settings that differ per store: busy timeout, journal mode and WAL-failure policy, autocommit, read-only, and `record_changes` (change log and compare at open, #838 spec 8.4, 8.6). |
+| `PAIR_DATABASES` | brain/utils/sqlite_open.py | `memories.db` and `hebbian.db`: recorded, compared, copied and restored together. |
+| `unrecorded_transaction` | brain/utils/sqlite_open.py | One write transaction with no recording trigger and no change log, for a layout change whose filling is worked out from the rows themselves (#838 spec 8.4, the peak column). |
+| `is_lock_error` | brain/utils/sqlite_open.py | True when a SQLite error says someone else held a database (busy or locked). |
+| `DATABASE_FAULTS` | brain/health/integrity_retry.py | What a statement on a damaged or unusable database raises: `sqlite3.Error`, and `UnicodeDecodeError` when SQLite's error text is not UTF-8. Catch this, not `sqlite3.Error` alone, wherever an `except` decides about damage, reporting or repair (#838 step 23g). |
+| `stored_counter` | brain/utils/sqlite_open.py | The change counter held in a database file, read with no write. |
+| `clear_change_log` | brain/utils/sqlite_open.py | Delete a database's change-log rows up to the counter stored in its published copy (#838 spec 8.3); a failure is reported, never raised. |
+| `close_on_error` | brain/utils/sqlite_open.py:102 | Context manager: if the body raises anything, close the sqlite connection and re-raise the same exception. |
+| `check_integrity` | brain/utils/sqlite_open.py:121 | Run PRAGMA integrity_check (with transient-error retry) and raise BrainIntegrityError unless the result is ok; does not close the connection. |
+| `DatabaseFile` (class) | brain/utils/sqlite_open.py:136 | What `database_file_state` found: `PRESENT`, `NEW` or `EMPTIED`. |
+| `database_copy_path` | brain/utils/sqlite_open.py:144 | Where a database's copy is kept, `<name>.bak1`. |
+| `database_older_copy_path` | brain/utils/sqlite_open.py | Where a database's older copy is kept, `<name>.bak2` (#838 B92). |
+| `newest_copy_counter` | brain/utils/sqlite_open.py | The counter the pair record holds for `memories.db` or `hebbian.db`; None when the record does not name it (missing, empty or damaged). An unreadable record raises. |
+| `database_file_state` | brain/utils/sqlite_open.py:151 | Look at a database by existence and size BEFORE anything connects: a missing or zero-byte file is damaged when its copy exists, new when it does not; an `OSError` is an I/O fault (#838 build answer B14). |
+| `look_before_connect` | brain/utils/sqlite_open.py | Run before every connect to a database of the persona's own set: keeps a `-wal` beside an empty or missing one aside, treats an empty or missing one with a copy as damage, True when there is a file to read (#838 spec 8.1, 8.5). Another persona's folder is only looked at, with `database_file_state`. |
+| `open_store_connection` | brain/utils/sqlite_open.py:164 | Open a SQLite file with the store's busy-timeout and WAL profile, optionally run the integrity check, then the store's own setup callback; on any failure close the connection and re-raise. |
+| `reindex` | brain/utils/sqlite_open.py:198 | SQLite's own `REINDEX` on a connection, and `rebuild_search_index` for each FTS5 index: rebuilds every index from what it indexes (#838 spec 8.1, 8.7). On a failed check it runs only when no index holds an entry its table lacks. |
+| `rebuild_search_index` | brain/utils/sqlite_open.py | Rebuild one FTS5 search index; the one rebuild statement, for `memories` and `works.db` (#838 spec 8.7). |
+| `remove_database_files` | brain/utils/sqlite_open.py:207 | Delete a database file and its sidecars, each failure logged and none raised (cleanup of a copy that is not wanted). |
+| `open_copy_source` | brain/utils/sqlite_open.py:217 | A read-only, autocommit connection to copy a database from: writes nothing, never creates a file, sets no pragma (#838 spec 8.3). |
+| `check_database_file` | brain/utils/sqlite_open.py:224 | `check_integrity` on a database file (a finished copy, or read-only a live one), closing the connection; with `mends=` it first mends an index that is only wrong and checks again (#838 spec 8.7; in the live pair a damaged ordinary index is not mended while there is a verified copy). |
+| `copy_database` | brain/utils/sqlite_open.py:230 | Copy the database a connection has open into a NEW file with `sqlite3.Connection.backup` (every page, WAL content included); the copy and nothing else: no integrity check, no publishing; a failed backup removes the file and re-raises (#838 spec 8.1, 8.3, 8.10). |
+| `move_database_aside` | brain/utils/sqlite_open.py:257 | The one mover of a damaged database SET (file, `-journal`, `-wal`, `-shm`, the names in `dev_constants.DATABASE_SIDECAR_SUFFIXES`) into one stamp folder of `damaged_files/`: root decision first, rename or (when a replacement follows) hard link of the main file, one `kept_aside` row naming the live file by its persona-relative path; None when nothing was moved; `sidecars=` moves only those and leaves the main file (#838 spec 8.1, B3 Q3, B5 Q4). |
 
 ### `brain/utils/sqlite_program.py`
 
@@ -119,7 +174,34 @@ Use these for retried replace and delete, whole-file byte reads, folder listing 
 
 | function | where (path:line) | what it is for |
 |---|---|---|
-| `rotate_rolling_size` | brain/health/log_rotation.py:79 | Once a log exceeds max_bytes, gzip it to `<log>.1.gz`, shift older archives up (keeping archive_keep), truncate the live log; returns the new archive path or None. |
+| `rotate_rolling_size` | brain/health/log_rotation.py:97 | Once a log exceeds max_bytes, gzip it to `<log>.1.gz`, shift older archives up (keeping archive_keep), truncate the live log; returns the new archive path or None. |
+| `year_archives` | brain/health/log_rotation.py:347 | The yearly archives `<stem>.<YYYY>.jsonl.gz` of a persona folder, oldest year first (anchored: `<archive>.bak1` is not one); `is_year_archive_name` (:342) is the same test for one name (#838 spec 9.1). |
+| `read_year_archive` | brain/health/log_rotation.py:471 | The one read of a yearly archive: its good lines, a damaged archive repaired first (kept aside by hard link, rebuilt in one write from what reads plus the newest valid backup, bad lines kept aside); `repair=False` reads only for a dry run; `repair_year_archive` (:510) is the pass's step (#838 spec 9.1, A-28). |
+
+### `brain/health/report.py`
+
+The one writer of a persona's alarm log, `heartbeats.log.jsonl` (name: `dev_constants.HEARTBEAT_LOG_NAME`): a repair or a file that cannot be fixed is a row here; the alarm and the adaptive backup depth read it back. Use these; do not append to that log yourself.
+
+| function | where (path:line) | what it is for |
+|---|---|---|
+| `report_row` | brain/health/report.py | Append one row to the alarm log at a given path through `append_jsonl`; with a `failure_key` a repeating failure is written once per interval per process; an illegal (kind, action) pair is warned about and written. |
+| `report_anomaly` | brain/health/report.py | Write a `BrainAnomaly` as a row of a persona folder's alarm log; a repair passes no `failure_of`, a failure passes its file's path and is throttled per kind and file; never raises into a repair. |
+| `report_io_fault` | brain/health/report.py | The one builder of the `io_fault` row of a file that could not be read or moved (throttled per file; the detail cut to json_io's anomaly cap; named by `path.name` or by the `file` the caller gives, a database by its persona-relative path); never raises. |
+| `reporting_io_fault` | brain/health/report.py | Context manager around a plain read or write of a saved file: an `OSError` inside it is reported with `report_io_fault` and raised again (a missing file is not reported). |
+
+### `brain/health/unreadable.py` and `brain/health/question_notice.py`
+
+A file whose bytes cannot be read is noted in the question notice by whoever meets the fault and dealt with at the next look (a bridge start or a maintenance pass), by its class. A data-loss file is replaced only on a yes.
+
+| function | where (path:line) | what it is for |
+|---|---|---|
+| `note`, `noted`, `forget`, `read`, `update` | brain/health/question_notice.py | The notice file of the window's questions: a reader notes, the looks settle. `json_io`'s readers and `report_io_fault` note already. A new question uses this file and the same request files. |
+| `add_info`, `tell_repaired` | brain/health/question_notice.py | Tell the user something about one file until they close it; after an entry repair, say which of the user's settings changed (`USER_SETTINGS_FILES`). |
+| `run_unreadable_pass`, `answer_requests`, `start_look` | brain/health/unreadable.py | One look at the noted files, the window's answers, and the look of a bridge start. |
+| `classify`, `FileClass` (class) | brain/health/unreadable.py | The one list of what each saved file is (data that would be lost, restorable, rebuildable, left alone): class a new saved-file kind here. |
+| `read_fault` | brain/health/unreadable.py | One read of a whole file (a database through SQLite): None when it reads or is gone, else the error. |
+| `move_queue_aside` | brain/health/unreadable.py | Move a queue's files straight into `damaged_files/`, as `<name>.<stamp>` under one stamp, when one cannot be read, so that work goes on with a fresh one; the caller holds the queue's lock. |
+| `queue_leftovers` | brain/health/unreadable.py | A queue file's copies in `damaged_files/`, oldest first. |
 
 ### `brain/health/parse_failures.py`
 
@@ -138,12 +220,13 @@ Use these for retried replace and delete, whole-file byte reads, folder listing 
 | `validate_persona_name` | brain/paths.py:29 | Raise ValueError unless the name matches `[A-Za-z0-9_-]{1,40}`; the single persona-name validator. |
 | `home_for_env` | brain/paths.py:81 | Resolve the app home directory for this process or for another process's environment: KINDLED_HOME, then deprecated NELLBRAIN_HOME, then the platform default. |
 | `get_home` | brain/paths.py:117 | Root directory for all app state (home_for_env for this process). |
-| `get_persona_dir` | brain/paths.py:124 | Directory for one persona's private data, after validating the name. |
-| `list_persona_names` | brain/paths.py:136 | Sorted names of valid persona directories under `<home>/personas/`; `[]` if none. |
-| `get_cache_dir` | brain/paths.py:161 | Cache directory (embeddings, computed matrices), resolved like get_home. |
-| `get_log_dir` | brain/paths.py:173 | Log file directory, resolved like get_home. |
-| `cadence_state_path` | brain/paths.py:199 | Path of a persona's cadence state file under `<persona>/cadence/`, moving a legacy root-level file into place on first use. |
-| `presence_state_path` | brain/paths.py:227 | Path of the persona's `presence_state.json` sidecar (directly under the persona dir). |
+| `kindled_name` | brain/paths.py:124 | The kindled's name as a text for the user says it (folder name, underscores as spaces, first letter capital). |
+| `get_persona_dir` | brain/paths.py:132 | Directory for one persona's private data, after validating the name. |
+| `list_persona_names` | brain/paths.py:144 | Sorted names of valid persona directories under `<home>/personas/`; `[]` if none. |
+| `get_cache_dir` | brain/paths.py:169 | Cache directory (embeddings, computed matrices), resolved like get_home. |
+| `get_log_dir` | brain/paths.py:181 | Log file directory, resolved like get_home. |
+| `cadence_state_path` | brain/paths.py:207 | Path of a persona's cadence state file under `<persona>/cadence/`, moving a legacy root-level file into place on first use. |
+| `presence_state_path` | brain/paths.py:235 | Path of the persona's `presence_state.json` sidecar (directly under the persona dir). |
 
 ## Settings
 
@@ -251,8 +334,9 @@ Storage is UTC everywhere; local time is for display only.
 
 | function | where (path:line) | what it is for |
 |---|---|---|
-| `warn_throttled` | brain/utils/log_throttle.py:38 | Log a message at WARNING once per interval per key and at DEBUG in between; for errors that can repeat every tick. |
-| `count_throttled` | brain/utils/log_throttle.py:48 | Count one firing of an expected cap or gate under a key, log with the running count at a throttled level, and return the count. |
+| `warn_throttled` | brain/utils/log_throttle.py:50 | Log a message at WARNING once per interval per key and at DEBUG in between; for errors that can repeat every tick. |
+| `due_throttled` | brain/utils/log_throttle.py:39 | True once per interval per key (and restarts it): the yes or no of the same interval, for a caller that decides whether to act (write an alarm-log row for a repeating failure) rather than how loudly to log. |
+| `count_throttled` | brain/utils/log_throttle.py:60 | Count one firing of an expected cap or gate under a key, log with the running count at a throttled level, and return the count. |
 
 ## Process and network
 

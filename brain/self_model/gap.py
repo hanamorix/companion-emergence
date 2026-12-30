@@ -93,6 +93,7 @@ class Gap:
     channel_cooldowns: dict[str, str] = field(default_factory=dict)
     directions: dict[str, int] = field(default_factory=dict)
     reset_seen: str | None | _Unset = UNSET
+    extra: dict = field(default_factory=dict)  # saved names this app does not know, written back as read (#838 3.13)
 
 
 def gap_from_read(read: Mapping[str, Reading], *, unnamed_pressure: float) -> Gap:

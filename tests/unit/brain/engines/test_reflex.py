@@ -20,6 +20,9 @@ from brain.engines.reflex import (
     ReflexResult,
 )
 from brain.memory.store import Memory, MemoryStore
+from tests.home_support import home_is_tmp_path  # noqa: F401  (a fixture, used by name)
+
+pytestmark = pytest.mark.usefixtures("home_is_tmp_path")  # a heal applies 5.1's root order: the test's files are under the data home
 
 
 def _find_repo_root() -> Path:
@@ -162,8 +165,8 @@ def test_reflex_arc_set_load_corrupt_quarantines_restores_from_bak(tmp_path: Pat
     assert "bak1" in anomaly.action
     assert len(result.arcs) == 1
     assert result.arcs[0].name == "test_arc"
-    corrupt_files = list(tmp_path.glob("reflex_arcs.json.corrupt-*"))
-    assert len(corrupt_files) == 1
+    # no persona folder is passed yet (#838 5.1): nothing is kept aside, and nothing beside the file
+    assert not list(tmp_path.glob("reflex_arcs.json.corrupt-*")) and not (tmp_path / "damaged_files").exists()
 
 
 def test_reflex_arc_set_load_corrupt_no_bak_uses_defaults(tmp_path: Path, caplog, register_feelings):
@@ -223,9 +226,8 @@ def test_reflex_log_load_corrupt_quarantines_and_warns(tmp_path: Path, caplog) -
     path.write_text("{{{not json", encoding="utf-8")
     log = ReflexLog.load(path)
     assert log.fires == ()
-    # Quarantine file should have been created
-    corrupt_files = list(tmp_path.glob("log.json.corrupt-*"))
-    assert len(corrupt_files) == 1
+    # no persona folder is passed yet (#838 5.1): nothing is kept aside, and nothing beside the file
+    assert not list(tmp_path.glob("log.json.corrupt-*")) and not (tmp_path / "damaged_files").exists()
     # Warning logged
     warn_msgs = [r.getMessage() for r in caplog.records if "ReflexLog anomaly" in r.getMessage()]
     assert len(warn_msgs) == 1

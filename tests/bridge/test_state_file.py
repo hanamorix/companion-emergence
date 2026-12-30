@@ -9,6 +9,9 @@ import pytest
 
 from brain import process_identity
 from brain.bridge import state_file
+from tests.home_support import home_is_tmp_path  # noqa: F401  (a fixture, used by name)
+
+pytestmark = pytest.mark.usefixtures("home_is_tmp_path")  # a heal applies 5.1's root order: the test's files are under the data home
 
 
 def test_round_trip_preserves_all_fields(persona_dir: Path):
