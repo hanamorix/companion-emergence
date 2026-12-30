@@ -102,8 +102,8 @@ def test_build_record_passive_shape():
     assert rec["total_width"] == 12
     assert rec["budget"] == 4.5
     assert rec["paragraphs"] == [
-        {"path": "reranked", "width": 5, "pass_mark": 0.4, "scale": "normalized"},
-        {"path": "cosine", "width": 7, "pass_mark": 0.31, "scale": "cosine"},
+        {"path": "reranked", "width": 5, "pass_mark": 0.4, "scale": "normalized", "scores": []},
+        {"path": "cosine", "width": 7, "pass_mark": 0.31, "scale": "cosine", "scores": []},
     ]
 
 

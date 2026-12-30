@@ -5,7 +5,7 @@ The file is ``<persona_dir>/recall_diagnostics.log.jsonl`` (S59). It is
 diagnostic data only: nothing here touches memories.db or the calibration log
 (S30). Each record carries message-level fields (paragraph count, whether the
 whole-message fallback was used, total rerank width, time budget) and a
-per-paragraph list of (path, width, pass mark, scale).
+per-paragraph list of (path, width, pass mark, scale, match numbers).
 
 Record shape (one JSON object per line)::
 
@@ -13,7 +13,13 @@ Record shape (one JSON object per line)::
      "paragraph_count": int, "whole_message_fallback": bool,
      "total_width": int, "budget": float | null,       # budget in seconds
      "paragraphs": [{"path": "reranked" | "cosine", "width": int,
-                     "pass_mark": float | null, "scale": str | null}, ...]}
+                     "pass_mark": float | null, "scale": str | null,
+                     "scores": [float | null, ...]}, ...],     # best first, passed or not
+     "no_vector": int, "damaged_vector": int}          # only as far as the search got
+
+``no_vector`` also counts a vector the search never loaded: another model's, or one that does not decode. It leaves
+out memories too short to be embedded. A vector of another length fails the search, and ``damaged_vector`` alone then
+says how many.
 
 Concurrency: every writer (append, prune) holds the same OS-level
 ``file_lock`` on the log path, so a prune's read -> rewrite window can never
@@ -74,6 +80,7 @@ class ParagraphDiagnostic:
     width: int
     pass_mark: float | None
     scale: str | None
+    scores: Sequence[float] = ()
 
 
 def diagnostics_path(persona_dir: Path) -> Path:
@@ -108,6 +115,7 @@ def build_record(
     paragraphs: Iterable[ParagraphDiagnostic],
     mode: str | None = None,
     now: datetime | None = None,
+    vectors: dict[str, int] | None = None,
 ) -> dict[str, Any]:
     """Build one diagnostics record. Strict: raises ``ValueError`` on an
     unknown ``source`` or paragraph ``path`` (a programming error; the
@@ -125,6 +133,7 @@ def build_record(
                 "width": int(para.width),
                 "pass_mark": _finite_or_none(para.pass_mark),
                 "scale": para.scale,
+                "scores": [_finite_or_none(round(float(s), 4)) for s in para.scores],
             }
         )
     record: dict[str, Any] = {
@@ -140,6 +149,7 @@ def build_record(
             "total_width": int(total_width),
             "budget": _finite_or_none(budget),
             "paragraphs": rows,
+            **(vectors or {}),
         }
     )
     return record
@@ -257,6 +267,7 @@ def log_recall(
     paragraphs: Sequence[ParagraphDiagnostic],
     mode: str | None = None,
     now: datetime | None = None,
+    vectors: dict[str, int] | None = None,
 ) -> bool:
     """Build and append one record. The call sites use this (in a ``finally``,
     P-22). Never raises: any failure (bad input included) is logged and the
@@ -271,6 +282,7 @@ def log_recall(
             paragraphs=paragraphs,
             mode=mode,
             now=now,
+            vectors=vectors,
         )
     except Exception:  # noqa: BLE001 — diagnostics must never reach recall
         logger.exception("recall diagnostics: could not build a record; dropped")
