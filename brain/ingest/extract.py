@@ -148,7 +148,7 @@ def parse_extraction(raw: str | None) -> list[ExtractedItem] | None:
         return None
 
     try:
-        data = json.loads(text[start : end + 1])
+        data = json.loads(text[start : end + 1], strict=False)
     except json.JSONDecodeError as exc:
         logger.warning("parse_extraction: JSON decode failed: %s | text: %r", exc, text[:200])
         return None

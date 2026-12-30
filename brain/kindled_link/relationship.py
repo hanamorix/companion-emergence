@@ -277,7 +277,7 @@ def run_relationship_reflection(
         raise _default_throttle.ThrottleDeferred("relationship reflection: no background slot")
 
     try:
-        data = json.loads(raw[raw.index("{"):raw.rindex("}") + 1])
+        data = json.loads(raw[raw.index("{"):raw.rindex("}") + 1], strict=False)
     except Exception as exc:  # noqa: BLE001 — malformed → unchanged
         record_parse_failure(
             persona_dir, site="kindled_relationship", raw=raw, error=type(exc).__name__, keep_raw=False
