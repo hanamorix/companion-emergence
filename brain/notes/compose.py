@@ -1,14 +1,13 @@
 """brain.notes.compose — build the note prompt from her interior + parse it."""
 from __future__ import annotations
 
-import json
 import logging
 from dataclasses import dataclass
 from pathlib import Path
 
 from brain import prompt_strings
 from brain.health.parse_failures import record_parse_failure
-from brain.utils.llm_output import whole_text
+from brain.utils.llm_output import loads_json_object
 
 logger = logging.getLogger(__name__)
 
@@ -36,12 +35,18 @@ def build_note_prompt(*, persona_name: str, user_name: str, dreams_summary: str,
 
 
 def parse_note(raw: str) -> Note:
+    # Accepted rare case of the shared reader (#1058): of two fenced objects it takes the first.
     try:
-        data = json.loads(raw[raw.index("{"): raw.rindex("}") + 1])
-    except (ValueError, json.JSONDecodeError) as exc:
+        try:
+            data = loads_json_object(raw)
+            if not str(data.get("body", "")).strip():
+                raise ValueError("no note in the object")
+        except ValueError:  # a note inside an array, or one quoting a code fence: the first "{" to the last "}"
+            data = loads_json_object(raw[raw.find("{") : raw.rfind("}") + 1])
+    except ValueError as exc:
         raise ValueError(f"note output not parseable: {exc}") from exc
-    subject = whole_text(str(data.get("subject", ""))).strip()
-    body = whole_text(str(data.get("body", ""))).strip()
+    subject = " ".join(str(data.get("subject", "")).split())  # it is the file's one-line heading
+    body = str(data.get("body", "")).strip()
     if not body:
         raise ValueError("note has no body")
     return Note(subject=subject or "a note", body=body)

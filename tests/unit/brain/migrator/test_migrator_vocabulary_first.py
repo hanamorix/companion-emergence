@@ -171,7 +171,7 @@ def test_a_name_the_gate_refuses_is_dropped_from_the_migrated_row(home, tmp_path
     assert _stored_names(persona) == {"m1": ["held_word_vx"]}
 
 
-def _cannot_write(path, items):
+def _cannot_write(path, items, **_kwargs):
     return [vocabulary_file.NameResult(raw, None, "cannot_write") for raw, _fields in items]
 
 
@@ -183,7 +183,7 @@ def test_a_vocabulary_that_cannot_be_written_still_checks_the_rows_and_keeps_the
     og = _og_source(tmp_path, [_mem("m1", {"Odd Word VX": 3.0, "odd_word_vx": 1.0, "---": 9.0, "joy": 1.0})])
     report = _migrate(og)
     persona = get_persona_dir("testpersona")
-    assert report.vocabulary_skipped_reason is not None and report.vocabulary_skipped_reason.startswith("migrate_error")
+    assert "(3 " in (report.vocabulary_skipped_reason or "")  # how many names were not written
     assert report.vocabulary_emotions_migrated == 0
     assert not (persona / VOCAB).exists()
     assert _stored_names(persona) == {"m1": ["joy", "odd_word_vx"]}
@@ -197,7 +197,7 @@ def test_a_vocabulary_that_cannot_be_written_still_checks_the_rows_and_keeps_the
 
 
 def test_the_count_is_the_entries_written_when_only_some_names_could_not_be_written(home, tmp_path, monkeypatch) -> None:
-    def one_written_one_not(path, items):
+    def one_written_one_not(path, items, **_kwargs):
         written = vocabulary_file.NameResult(items[0][0], items[0][0], "used", True)
         return [written] + [vocabulary_file.NameResult(raw, None, "cannot_write") for raw, _fields in items[1:]]
 
@@ -205,7 +205,7 @@ def test_the_count_is_the_entries_written_when_only_some_names_could_not_be_writ
     og = _og_source(tmp_path, [_mem("m1", {"first_word_vx": 3.0, "second_word_vx": 2.0})])
     report = _migrate(og)
     assert report.vocabulary_emotions_migrated == 1
-    assert report.vocabulary_skipped_reason is not None and report.vocabulary_skipped_reason.startswith("migrate_error")
+    assert "(1 " in (report.vocabulary_skipped_reason or "")
 
 
 def test_the_migrator_is_the_vocabulary_owner_while_it_creates_the_memories_and_not_after(home, tmp_path, monkeypatch) -> None:

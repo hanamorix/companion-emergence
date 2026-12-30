@@ -52,7 +52,7 @@ from brain.bridge.chat import (
 )
 from brain.bridge.model_tier import TIER_INTERACTIVE_CHAT, model_for_tier
 from brain.bridge.usage_log import log_usage
-from brain.health.json_io import append_jsonl
+from brain.health.json_io import append_jsonl, dry_kwargs
 from brain.utils.llm_output import whole_text
 from brain.utils.time import format_local, parse_iso_utc
 
@@ -99,7 +99,8 @@ _BUDGET_FALLBACK: float = tunables.register(
 )
 
 # What json.loads raises on a line it cannot take: JSONDecodeError and, on a hostile line, a plain ValueError
-# (a 5000-digit run) or RecursionError (nesting beyond the recursion limit). JSONDecodeError is a ValueError.
+# (a 5000-digit run) or RecursionError (nesting beyond the parser's limit: a fixed C-level limit on CPython 3.12 and 3.13, the calling
+# thread's C stack on 3.14; never `sys.getrecursionlimit()`). JSONDecodeError is a ValueError.
 _JSON_LINE_ERRORS: tuple[type[BaseException], ...] = (ValueError, RecursionError)
 
 
@@ -1130,7 +1131,11 @@ class ClaudeCliProvider(LLMProvider):
                 cmd.extend(["--system-prompt-file", sp_path])
 
             # #799: count the model start (it never raises or blocks), right before it happens.
-            count_model_start(model, persona_dir if persona_dir is not None else getattr(self, "_usage_persona_dir", None))
+            count_model_start(
+                model,
+                persona_dir if persona_dir is not None else getattr(self, "_usage_persona_dir", None),
+                **dry_kwargs(getattr(self, "_usage_dry_reads", None)),  # a --dry-run command's collector (#838 B11 Q4)
+            )
             try:
                 try:
                     result = subprocess.run(
@@ -1689,7 +1694,10 @@ class ClaudeCliProvider(LLMProvider):
                         # Over-budget catastrophe backstop: the CLI hit --max-budget-usd.
                         # Flush any partial text already streamed + append the cut-off note.
                         if _is_over_budget_frame(obj):
-                            partial = "".join(delta_chunks).strip() or result_text.strip()
+                            said = "".join(delta_chunks).strip()
+                            if said:  # the final text is not used once text was streamed, so the note is a piece too (#1040)
+                                yield TextDelta(text=f"\n\n{_BUDGET_EXCEEDED_MSG}")
+                            partial = said or result_text.strip()
                             cutoff = (
                                 f"{partial}\n\n{_BUDGET_EXCEEDED_MSG}"
                                 if partial
@@ -1709,7 +1717,7 @@ class ClaudeCliProvider(LLMProvider):
                                 # the EOF branch does, instead of a blank reply.
                                 content = (
                                     result_text
-                                    or "".join(delta_chunks)
+                                    or "".join(delta_chunks).strip()  # a line break alone is no reply (#1040)
                                     or (assistant_snapshot or "")
                                 )
                                 yield StreamDone(content=content, metadata=metadata)
@@ -1747,7 +1755,8 @@ class ClaudeCliProvider(LLMProvider):
                         if half:
                             delta_chunks.append(_text_only(half))
                             yield TextDelta(text=delta_chunks[-1])
-                        content = "".join(delta_chunks) or (assistant_snapshot or "")
+                        # Pieces without visible text strip to "", so the assistant frame's text is used (#1040).
+                        content = "".join(delta_chunks).strip() or (assistant_snapshot or "")
                         yield StreamDone(content=content, metadata={})
 
             except GeneratorExit:
@@ -2066,6 +2075,7 @@ class ClaudeCliSession:
             count_model_start(
                 _argv_model(self._live.cmd) or "",
                 persona_dir if persona_dir is not None else getattr(self._provider, "_usage_persona_dir", None),
+                **dry_kwargs(getattr(self._provider, "_usage_dry_reads", None)),
             )
             frame = self._ask(prompt)
             assert self._live is not None
@@ -3114,7 +3124,8 @@ class OllamaProvider(LLMProvider):
             Network-level failure (connection refused, DNS, etc.).
         ProviderError("ollama_parse", ...)
             A streamed line could not be JSON-decoded (including a line nested
-            past the recursion limit or a digit run past the integer limit).
+            past the parser's nesting limit (a fixed C-level limit on CPython 3.12 and 3.13, the thread's C stack on 3.14) or a digit
+            run past the integer limit).
         """
         payload: dict[str, Any] = {
             "model": self._model,
@@ -3181,7 +3192,8 @@ class OllamaProvider(LLMProvider):
         if system:
             messages.append(ChatMessage(role="system", content=system))
         messages.append(ChatMessage(role="user", content=prompt))
-        count_model_start(self._model, getattr(self, "_usage_persona_dir", None))  # #799: right before the model starts
+        dry = dry_kwargs(getattr(self, "_usage_dry_reads", None))  # a --dry-run command's collector (#838 B11 Q4)
+        count_model_start(self._model, getattr(self, "_usage_persona_dir", None), **dry)  # #799: right before the model starts
         response = self.chat(messages)
         return response.content
 

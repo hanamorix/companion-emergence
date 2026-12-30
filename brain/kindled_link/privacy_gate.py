@@ -140,7 +140,7 @@ def _parse_verdict(raw: str, persona_dir: Path | None = None) -> GateDecision:
     try:
         start = raw.index("{")
         end = raw.rindex("}") + 1
-        data = json.loads(raw[start:end])
+        data = json.loads(raw[start:end])  # strict on purpose: this outbound gate holds back what it cannot read
         action = data.get("decision")
         if action not in {"send", "revise", "hold", "end_or_pause"}:
             record_parse_failure(persona_dir, site="privacy_gate", raw=raw,

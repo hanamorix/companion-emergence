@@ -161,11 +161,11 @@ def test_name_dedups_near_duplicate_of_existing_channel(tmp_path: Path) -> None:
     """R-A: a blend whose name already exists in the vocabulary is not re-minted."""
     import json
 
-    from brain.health.attempt_heal import save_with_backup
+    from brain.health.json_io import write_json
 
     # Pre-seed the vocab with the exact blend the evidence would propose.
     vocab_path = tmp_path / "emotion_vocabulary.json"
-    save_with_backup(
+    write_json(
         vocab_path,
         {
             "version": 1,

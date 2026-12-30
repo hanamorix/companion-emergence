@@ -19,6 +19,7 @@ from pathlib import Path
 
 import pytest
 
+from brain.chat.compaction import CompactionResult
 from brain.chat.rollover import perform_rollover
 from brain.health.json_io import append_jsonl
 from brain.ingest.buffer import (
@@ -39,6 +40,11 @@ from brain.memory.store import MemoryStore
 from tests.thread_support import finish_threads
 
 _PERSONA_NAME = "persona"
+
+
+def _no_fold(*_args, **_kwargs) -> CompactionResult:
+    """The fold, stubbed out: it changes nothing."""
+    return CompactionResult(False, 0, 0, False, False)
 
 
 def _persona(tmp_path: Path) -> Path:
@@ -566,7 +572,7 @@ def test_summary_only_carries_residual_raw_not_dropped(
     persona_dir = _persona(tmp_path)
     old_sid = "sess_sumonly"
     # Fold no-op: the buffer already reflects a post-fold state with residual raw.
-    monkeypatch.setattr(rollover_mod, "compact_conversation", lambda *a, **k: None)
+    monkeypatch.setattr(rollover_mod, "compact_conversation", _no_fold)
     ingest_turn(persona_dir, {"session_id": old_sid, "speaker": "summary", "text": "[folded]"})
     ingest_turn(persona_dir, {"session_id": old_sid, "speaker": "user", "text": "fresh-user"})
     ingest_turn(persona_dir, {"session_id": old_sid, "speaker": "assistant", "text": "fresh-asst"})
@@ -618,7 +624,7 @@ def test_persist_during_summary_only_rollover_window_not_orphaned(
     reset_registry()
     persona_dir = _persona(tmp_path)
     old_sid = "sess_sowin"
-    monkeypatch.setattr(rollover_mod, "compact_conversation", lambda *a, **k: None)
+    monkeypatch.setattr(rollover_mod, "compact_conversation", _no_fold)
     ingest_turn(persona_dir, {"session_id": old_sid, "speaker": "summary", "text": "[folded]"})
 
     at_delete = threading.Event()
@@ -1095,7 +1101,7 @@ def test_stale_resume_rollover_gives_the_archive_only_its_stats_row(tmp_path: Pa
     reset_registry()
     persona_dir = _persona(tmp_path)
     old_sid = "sess_stats_stale"
-    monkeypatch.setattr(rollover_mod, "compact_conversation", lambda *a, **k: None)
+    monkeypatch.setattr(rollover_mod, "compact_conversation", _no_fold)
     base = datetime.now(UTC) - timedelta(days=2)
     ingest_turn(persona_dir, {"session_id": old_sid, "speaker": "summary", "text": "[folded]"})
     for i in range(4):

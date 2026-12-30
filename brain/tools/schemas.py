@@ -678,12 +678,14 @@ SCHEMAS: dict[str, dict] = {
         ),
         "parameters": {
             "type": "object",
-            "required": ["monologue", "feed_digest"],
+            "required": ["monologue"],
             "properties": {
                 "monologue": {
                     "type": "string",
                     "minLength": 1,
-                    "maxLength": 3000,
+                    # MAX_MONOLOGUE_LEN + 2 * MAX_FEED_DIGEST_LEN of chat/monologue_capture.py (importing them is a
+                    # cycle): a thought with its summary and markup inside it must reach the split (#1067).
+                    "maxLength": 3000 + 2 * 400,
                     "description": (
                         "The raw associative drift — first-person, freeform. "
                         "Half-thoughts and tangents are exactly what belongs here."
@@ -691,7 +693,6 @@ SCHEMAS: dict[str, dict] = {
                 },
                 "feed_digest": {
                     "type": "string",
-                    "minLength": 1,
                     "maxLength": 400,
                     "description": (
                         "A short note of this thought in first person, in {companion_name}'s own "

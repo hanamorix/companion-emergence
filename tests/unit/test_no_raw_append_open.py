@@ -18,11 +18,11 @@ from __future__ import annotations
 
 import ast
 import re
-from pathlib import Path
 
 import pytest
 
-REPO = Path(__file__).resolve().parents[2]
+from tests.source_tree import brain_sources, brain_trees
+
 MARKER = re.compile(r"#\s*append:\s*ok\s*--\s*\S")
 _MODE_CHARS = set("rwxabtU+")
 _MODULE_OPENS = {"io", "gzip", "bz2", "lzma", "codecs", "builtins"}  # mod.open(path, mode): the mode is the 2nd arg
@@ -55,11 +55,11 @@ def _mentions_o_append(call: ast.Call) -> bool:
     )
 
 
-def append_opens(source: str) -> list[int]:
+def append_opens(source: str, tree: ast.Module | None = None) -> list[int]:
     """Line numbers of the append-mode opens in ``source`` that carry no ``# append: ok --`` marker."""
     lines = source.splitlines()
     found = []
-    for call in ast.walk(ast.parse(source)):
+    for call in ast.walk(tree or ast.parse(source)):
         if not isinstance(call, ast.Call):
             continue
         func = call.func
@@ -86,10 +86,9 @@ def append_opens(source: str) -> list[int]:
 
 def test_brain_has_no_unmarked_append_mode_open() -> None:
     offenders = []
-    for path in sorted((REPO / "brain").rglob("*.py")):
-        rel = path.relative_to(REPO).as_posix()
-        for line in append_opens(path.read_text(encoding="utf-8")):
-            offenders.append(f"{rel}:{line}")
+    for rel, source in brain_sources().items():
+        if "open" in source:  # every form the scanner knows has it in its name
+            offenders += [f"{rel}:{line}" for line in append_opens(source, brain_trees()[rel])]
     assert not offenders, (
         "append-mode open outside the shared appenders; use brain.health.json_io.append_jsonl or append_text, "
         "or mark a deliberate one with `# append: ok -- <reason>`: " + ", ".join(offenders)

@@ -19,7 +19,7 @@ from pathlib import Path
 
 from brain import dev_constants
 from brain.attunement.store import BufferTurn
-from brain.health.json_io import Recovery, iter_jsonl, read_json, write_json
+from brain.health.json_io import Recovery, iter_jsonl, json_bytes, read_json, write_json
 
 _log = logging.getLogger(__name__)
 _STATE_FILE = "backfill_state.json"
@@ -125,19 +125,62 @@ def _state_path(persona_dir: Path) -> Path:
     return persona_dir / "attunement" / _STATE_FILE
 
 
+def done_state_if_learned(persona_dir: Path) -> bytes | None:
+    """The bytes of :func:`_done_state`, for the look at unreadable files, which writes them in the place of a lost state."""
+    state = _done_state(persona_dir)
+    return None if state is None else json_bytes(state, sort_keys=True)
+
+
+def _done_state(persona_dir: Path) -> dict | None:
+    """A state that says the backfill is done, when patterns have been learned, else None. Raises ``OSError`` while the learned
+    patterns cannot be read.
+
+    Stands in for a state that is lost (#838 B73): a pass over the history it already covered would count the same evidence
+    again. No windows are recorded, so no feed line comes of it."""
+    from brain.attunement.schemas import BackfillState
+    from brain.attunement.store import read_learned_patterns
+
+    if not read_learned_patterns(persona_dir):
+        return None
+    state =BackfillState(
+        started_at=_now_iso_str(_datetime.now(UTC)),
+        total_windows=0,
+        sampled_windows=0,
+        processed_windows=0,
+        patterns_emitted=0,
+        status="complete",
+        last_cursor="",
+        schema_version=dev_constants.ATTUNEMENT_SCHEMA_VERSION,
+    )
+    return asdict(state)
+
+
 def _now_iso_str(now: _datetime) -> str:
     return now.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def read_state_file(persona_dir: Path) -> dict:
+    """The state file's data, the one read of it; ``{}`` when it is missing. One that cannot be read raises ``OSError``.
+
+    A damaged one is replaced by the "done" state when patterns have been learned (#838 B72), since ``{}`` would start the
+    pass over history it already counted; while the patterns cannot be read it is left as it is."""
+    path = _state_path(persona_dir)
+
+    return read_json(
+        path,
+        default=(lambda: _done_state(persona_dir) or {}) if path.exists() else dict,
+        recover=Recovery.CONTENT,
+        expect=dict,
+        persona_dir=persona_dir,
+    )
 
 
 def _load_state(persona_dir: Path):  # -> BackfillState | None
     from brain.attunement.schemas import BackfillState
     from brain.state_compat import from_known_fields
 
-    # CONTENT: an unreadable file still raises (as it always did); a missing or corrupt one is "no state".
-    raw = read_json(
-        _state_path(persona_dir), default=lambda: None, recover=Recovery.CONTENT, expect=dict
-    )
-    if raw is None:
+    raw = read_state_file(persona_dir)
+    if not raw:
         return None
     try:
         return from_known_fields(BackfillState, raw)
@@ -157,7 +200,7 @@ def _read_buffer_turns(persona_dir: Path) -> list[BufferTurn]:
         return []
     rows: list[tuple[str, BufferTurn]] = []
     for jsonl_file in sorted(convs.glob("*.jsonl")):
-        for row in iter_jsonl(jsonl_file, recover=Recovery.RAISE):
+        for row in iter_jsonl(jsonl_file, recover=Recovery.RAISE, persona_dir=persona_dir):
             if row.get("role") != "user":
                 continue
             tid = str(row.get("id") or row.get("ts") or "")
@@ -313,7 +356,7 @@ def run_backfill(
         try:  # same fail-soft PersonaConfig read as the live pass-2 path
             from brain.persona_config import PersonaConfig
 
-            _cfg = PersonaConfig.load(persona_dir / "persona_config.json")
+            _cfg = PersonaConfig.load(persona_dir / "persona_config.json", persona_dir=persona_dir)
             _uname = _cfg.user_name or ""
             _upron = _cfg.user_pronouns
         except Exception:  # noqa: BLE001

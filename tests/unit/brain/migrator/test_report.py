@@ -136,7 +136,7 @@ def test_format_report_renumbers_next_steps_when_inspect_cmds_absent() -> None:
         elapsed_seconds=0.0,
         source_manifest=[],
         next_steps_inspect_cmds=[],
-        next_steps_install_cmd="uv run brain ...",
+        next_steps_install_cmd="uv run brain ... --install-as <persona-name>",
     )
     text = format_report(report)
     assert "1. When satisfied, install as a persona:" in text

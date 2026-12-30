@@ -150,7 +150,7 @@ export function KindledLinksPanel({ persona }: Props) {
       try {
         const rows = await fetchKindledTranscript(persona, selectedPeerId);
         if (!cancelled) {
-          // API returns seq DESC; stored as-is, reversed at render to oldest→newest.
+          // API returns newest first; stored as-is, reversed at render to oldest→newest.
           setTranscript(rows);
           setTranscriptError(null);
         }
@@ -521,7 +521,7 @@ export function KindledLinksPanel({ persona }: Props) {
 
           {transcript.length > 0 && (
             <ul style={{ listStyle: "none", margin: 0, padding: 0 }}>
-              {/* API returns seq DESC; reverse to conversation order (oldest → newest) */}
+              {/* API returns newest first; reverse to conversation order (oldest → newest) */}
               {[...transcript].reverse().map((row) => {
                 const isOutbound = row.direction === "outbound";
                 // Format timestamp: HH:MM if today, else short date

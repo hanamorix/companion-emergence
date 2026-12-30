@@ -38,7 +38,7 @@ def _make_log(directory: Path, name: str = "a.jsonl", rows: int = 40, tag: str =
 
 
 def _make_archive(log: Path, n: int, content: str) -> None:
-    with gzip.open(lr._archive_path(log, n), "wb") as g:
+    with gzip.open(lr.archive_path(log, n), "wb") as g:
         g.write(content.encode())
 
 

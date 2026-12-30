@@ -106,7 +106,7 @@ def make_emotion_tagger(provider: LLMProvider) -> EmotionTagger:
                         exc_info=False,
                     )
                 return {}
-            return _normalize(json.loads(block))
+            return _normalize(json.loads(block, strict=False))
         except Exception as exc:  # noqa: BLE001
             from brain.bridge.cli_throttle import ThrottleDeferred
 

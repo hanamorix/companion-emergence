@@ -16,7 +16,8 @@ logger = logging.getLogger(__name__)
 def _slug(s: str) -> str:
     s = re.sub(r"[^\w\s-]", "", s).strip()
     s = re.sub(r"\s+", " ", s)
-    return s[:60] or "note"
+    # 230 bytes of whole characters: with the date and a number suffix the file name stays under 255 bytes.
+    return s[:60].encode()[:230].decode(errors="ignore") or "note"
 
 
 def _audit(persona_dir: Path, *, path: str, ok: bool, error: str | None = None) -> None:
@@ -28,12 +29,15 @@ def _audit(persona_dir: Path, *, path: str, ok: bool, error: str | None = None) 
     )
 
 
+def note_file(note: Note, now: datetime) -> tuple[str, str]:
+    day = now.date().isoformat()
+    return f"{day} — {_slug(note.subject)}", f"# {note.subject}\n\n_{day}_\n\n{note.body}\n"
+
+
 def commit_note(persona_dir: Path, folder: Path, note: Note, *, now: datetime | None = None) -> str | None:
     """Write the note inside `folder` (create-only, collision-suffixed). Returns
     the path, or None if the guard refuses (escape / deny-list / disabled)."""
-    now = now or datetime.now(UTC)
-    base = f"{now.date().isoformat()} — {_slug(note.subject)}"
-    content = f"# {note.subject}\n\n_{now.date().isoformat()}_\n\n{note.body}\n"
+    base, content = note_file(note, now or datetime.now(UTC))
     i = 1
     while True:
         candidate = folder / (f"{base}.md" if i == 1 else f"{base}-{i}.md")

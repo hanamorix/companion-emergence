@@ -9,6 +9,9 @@ from pathlib import Path
 import pytest
 
 from brain.engines._interests import Interest, InterestSet
+from tests.home_support import home_is_tmp_path  # noqa: F401  (a fixture, used by name)
+
+pytestmark = pytest.mark.usefixtures("home_is_tmp_path")  # a heal applies 5.1's root order: the test's files are under the data home
 
 DEFAULT_INTERESTS_PATH = Path(__file__).parents[4] / "brain" / "engines" / "default_interests.json"
 NOW = datetime(2026, 7, 13, 10, 0, 0, tzinfo=UTC)
@@ -129,9 +132,8 @@ def test_interestset_load_corrupt_quarantines_restores_from_bak(tmp_path: Path):
     assert "bak1" in anomaly.action
     assert len(result.interests) == 1
     assert result.interests[0].topic == "Test topic"
-    # original quarantined
-    corrupt_files = list(tmp_path.glob("interests.json.corrupt-*"))
-    assert len(corrupt_files) == 1
+    # no persona folder is passed yet (#838 5.1): nothing is kept aside, and nothing beside the file
+    assert not list(tmp_path.glob("interests.json.corrupt-*")) and not (tmp_path / "damaged_files").exists()
 
 
 def test_interestset_load_corrupt_no_bak_resets_to_default(tmp_path: Path, caplog):

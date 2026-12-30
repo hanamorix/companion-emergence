@@ -56,7 +56,7 @@ def _whole_texts(value: Any) -> Any:
 def loads_whole(text: str) -> Any:
     """``text`` as JSON, its texts whole. ValueError for anything unusable, an answer nested too deep included."""
     try:
-        return _whole_texts(json.loads(text))
+        return _whole_texts(json.loads(text, strict=False))  # models put real line breaks inside texts
     except RecursionError:  # from either step, depending on the platform
         raise ValueError("the JSON object is nested too deep") from None
 
@@ -211,7 +211,7 @@ def find_json_object_block(text: str, prefer_key: str | None = None) -> str | No
     string-aware balanced block, so a caller can still report "the reply is not valid JSON" rather than "no JSON object"; None
     when no `{` starts a block that closes.
     """
-    decoder = json.JSONDecoder()
+    decoder = json.JSONDecoder(strict=False)
     first_object: str | None = None
     first_balanced: str | None = None
     ends: dict[int, int] | None = None  # `_balanced_ends`, built once, on the first `{` that fails to decode
