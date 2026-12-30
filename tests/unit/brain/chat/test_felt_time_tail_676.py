@@ -11,6 +11,7 @@ from pathlib import Path
 
 import pytest
 
+from brain.ingest.buffer import ingest_turn
 from tests.felt_time.test_anchors_676 import _full_block_state
 
 _OLD_BLOCK_ORDER = [
@@ -34,6 +35,7 @@ def persona_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     p.mkdir(parents=True)
     (p / "voice.md").write_text("sweater-wearing novelist", encoding="utf-8")
     persist(_full_block_state(), p)
+    ingest_turn(p, {"speaker": "user", "text": "hi", "ts": "2026-01-01T00:00:00+00:00"})  # the body block's days line
     return p
 
 

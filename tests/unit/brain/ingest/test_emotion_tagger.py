@@ -54,11 +54,15 @@ def test_the_tagger_sends_the_backfills_exact_system_prompt_and_prompt(monkeypat
     prompt = (
         "Return a JSON object mapping emotion names to intensities (0-10) for the following memory. "
         "Use ONLY names from this list: joy, trust. Omit emotions with intensity 0. "
-        "Return ONLY the JSON object, no other text.\n\nMemory: Bob told Canary about his week"
+        "Return ONLY the JSON object, no other text.\n\n"
+        "The memory belongs to Canary, who may be called the assistant in it. Give only the feelings Canary had, including "
+        "what Canary felt for or with someone else, such as sadness because they were sad, or happiness because they were "
+        "happy. A feeling that only someone else had does not count: if the memory tells of no feeling of Canary's, return {}."
+        "\n\nMemory: Bob told Canary about his week"
     )
     monkeypatch.setattr(emotion_tagger, "_load_vocab", lambda: frozenset({"joy", "trust"}))
     provider = _Provider('{"joy": 4}')
-    assert make_emotion_tagger(provider)(_memory()) == {"joy": 4.0}
+    assert make_emotion_tagger(provider, "Canary")(_memory()) == {"joy": 4.0}
     assert provider.calls == [(prompt, system)]
 
 
@@ -72,29 +76,29 @@ def test_the_tagger_sends_the_backfills_exact_system_prompt_and_prompt(monkeypat
     ids=["bare", "fenced", "prose-around"],
 )
 def test_a_fenced_or_wrapped_reply_is_parsed(reply):
-    assert make_emotion_tagger(_Provider(reply))(_memory()) == {"joy": 6.0, "awe": 2.5}
+    assert make_emotion_tagger(_Provider(reply), "Canary")(_memory()) == {"joy": 6.0, "awe": 2.5}
 
 
 def test_names_are_not_filtered_but_values_must_be_usable():
     """The registered-name filter is gone (#801 section 6): the store's write checks a name against her vocabulary."""
     reply = '{"joy": 12, "trust": "high", "not_a_feeling": 5, "awe": 0, "grief": -2}'
-    assert make_emotion_tagger(_Provider(reply))(_memory()) == {"joy": 10.0, "not_a_feeling": 5.0}
+    assert make_emotion_tagger(_Provider(reply), "Canary")(_memory()) == {"joy": 10.0, "not_a_feeling": 5.0}
 
 
 @pytest.mark.parametrize("reply", ["no object here", "{not json", "[1, 2]", ""], ids=["prose", "broken", "array", "empty"])
 def test_a_reply_without_a_usable_object_tags_nothing(reply):
-    assert make_emotion_tagger(_Provider(reply))(_memory()) == {}
+    assert make_emotion_tagger(_Provider(reply), "Canary")(_memory()) == {}
 
 
 def test_a_provider_error_tags_nothing_and_a_deferred_call_is_not_swallowed():
-    assert make_emotion_tagger(_Provider(RuntimeError("cli failed")))(_memory()) == {}
+    assert make_emotion_tagger(_Provider(RuntimeError("cli failed")), "Canary")(_memory()) == {}
     with pytest.raises(ThrottleDeferred):
-        make_emotion_tagger(_Provider(ThrottleDeferred("not now")))(_memory())
+        make_emotion_tagger(_Provider(ThrottleDeferred("not now")), "Canary")(_memory())
 
 
 def test_a_provider_that_fails_on_every_call_warns_once_not_on_every_write(caplog):
     log_throttle._last.clear()
-    tagger = make_emotion_tagger(_Provider(RuntimeError("cli failed")))
+    tagger = make_emotion_tagger(_Provider(RuntimeError("cli failed")), "Canary")
     with caplog.at_level(logging.DEBUG, logger="brain.ingest.emotion_tagger"):
         for _ in range(3):
             assert tagger(_memory()) == {}
@@ -110,7 +114,7 @@ def _reply_records(caplog, reply, memory=None):
     log_throttle._last.clear()
     memory = memory or _memory()
     with caplog.at_level(logging.DEBUG, logger="brain.ingest.emotion_tagger"):
-        assert make_emotion_tagger(_Provider(reply))(memory) == {}
+        assert make_emotion_tagger(_Provider(reply), "Canary")(memory) == {}
     return memory, [r for r in caplog.records if "empty reply" in r.getMessage() or "no JSON object" in r.getMessage()]
 
 
@@ -135,7 +139,7 @@ def test_the_two_kinds_have_their_own_throttle_keys(caplog):
     log_throttle._last.clear()
     with caplog.at_level(logging.DEBUG, logger="brain.ingest.emotion_tagger"):
         for reply in ("", "prose", "", "prose"):
-            assert make_emotion_tagger(_Provider(reply))(_memory()) == {}
+            assert make_emotion_tagger(_Provider(reply), "Canary")(_memory()) == {}
     levels = [(r.getMessage().split(" for memory")[0], r.levelno) for r in caplog.records]
     assert levels == [
         ("emotion_tagger: empty reply", logging.WARNING),
@@ -154,7 +158,7 @@ def test_the_two_kinds_have_their_own_throttle_keys(caplog):
 def test_a_reply_that_holds_an_object_logs_no_failure_line(caplog, reply):
     log_throttle._last.clear()
     with caplog.at_level(logging.DEBUG, logger="brain.ingest.emotion_tagger"):
-        make_emotion_tagger(_Provider(reply))(_memory())
+        make_emotion_tagger(_Provider(reply), "Canary")(_memory())
     assert [r for r in caplog.records if "empty reply" in r.getMessage() or "no JSON object" in r.getMessage()] == []
 
 
@@ -164,7 +168,7 @@ def test_a_balanced_invalid_object_and_a_provider_failure_log_only_the_tagger_er
         log_throttle._last.clear()
         caplog.clear()
         with caplog.at_level(logging.DEBUG, logger="brain.ingest.emotion_tagger"):
-            assert make_emotion_tagger(_Provider(reply))(_memory()) == {}
+            assert make_emotion_tagger(_Provider(reply), "Canary")(_memory()) == {}
         assert [r.getMessage().split(":")[1].strip() for r in caplog.records] == ["tagger error"]
 
 
@@ -268,7 +272,7 @@ def test_the_docstring_no_longer_says_the_larger_value_is_kept():
 def test_the_tagger_returns_variant_spellings_pooled_by_mean(monkeypatch):
     monkeypatch.setattr(emotion_tagger, "_load_vocab", _loaded)
     reply = '{"Joy": 3, "joy": 5, "Comfort-Seeking": 2}'
-    assert make_emotion_tagger(_Provider(reply))(_memory()) == {"joy": 4.0, "comfort_seeking": 2.0}
+    assert make_emotion_tagger(_Provider(reply), "Canary")(_memory()) == {"joy": 4.0, "comfort_seeking": 2.0}
 
 
 def test_a_tagger_whose_vocabulary_cannot_load_still_asks_for_any_name(monkeypatch):
@@ -278,7 +282,7 @@ def test_a_tagger_whose_vocabulary_cannot_load_still_asks_for_any_name(monkeypat
     monkeypatch.setattr("brain.emotion.vocabulary.list_all", broken)
     assert emotion_tagger._load_vocab() == frozenset()
     provider = _Provider('{"Anything Goes": 3}')
-    assert make_emotion_tagger(provider)(_memory()) == {"anything_goes": 3.0}
+    assert make_emotion_tagger(provider, "Canary")(_memory()) == {"anything_goes": 3.0}
     assert "(any emotion name)" in provider.calls[0][0]
 
 

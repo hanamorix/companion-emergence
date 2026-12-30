@@ -168,7 +168,7 @@ A caught error is logged as a warning, and `add_memory`'s answer is unchanged. A
 - **The emotion engine:** short averages and `feels_high` (`brain.emotion.engine`).
 - **The active conversation buffers:** her words (§3.2), and the session length through `compute_active_session_hours`, which
   measures the current unbroken run of turns, not the buffer's age.
-- **The user's last turn:** `brain.utils.memory.days_since_human`, which gives 999.0 when there has never been a user turn.
+- **The user's last turn:** `brain.utils.memory.days_since_human`, which gives 0.0 when there has never been a user turn.
 
 **Read by:**
 

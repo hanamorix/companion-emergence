@@ -322,7 +322,7 @@ def run_consolidation(
                     else _noop_reappraiser
                 )
             if emotion_tagger is None and provider is not None:
-                emotion_tagger = make_emotion_tagger(provider)
+                emotion_tagger = make_emotion_tagger(provider, persona_dir.name)
             result = _run_locked(store, persona_dir, classifier, hebbian, salience_floor, reappraiser, emotion_tagger)
         except BaseException:
             sessions.close()  # the step is over: no judge process outlives it, on any way out
