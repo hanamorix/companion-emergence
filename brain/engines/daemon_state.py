@@ -21,7 +21,7 @@ from typing import Literal
 from brain.health.anomaly import BrainAnomaly
 from brain.health.entries import Parts, Value
 from brain.health.json_io import JsonRead, Recovery, read_json_result, write_json
-from brain.utils.time import iso_utc, parse_iso_utc
+from brain.utils.time import iso_utc, parse_iso_utc, too_far_ahead
 
 logger = logging.getLogger(__name__)
 
@@ -372,8 +372,9 @@ def get_residue_context(state: DaemonState, *, now: datetime | None = None) -> s
             continue
         try:
             hours_ago = (now - entry.timestamp).total_seconds() / 3600.0
-            if hours_ago > _RESIDUE_WINDOW_HOURS:
+            if hours_ago > _RESIDUE_WINDOW_HOURS or too_far_ahead(entry.timestamp, now):  # a clock that ran ahead (#1025)
                 continue
+            hours_ago = max(0.0, hours_ago)
             label = key.replace("last_", "").replace("_", " ")
             summary = _truncate_at_sentence(entry.summary, _CONTEXT_SUMMARY_CHARS)
             lines.append(f'Previous {label} ({hours_ago:.0f}h ago): "{summary}"')

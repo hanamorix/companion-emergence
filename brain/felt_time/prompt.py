@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from datetime import UTC, datetime
 
-from brain.felt_time.anchors import _parse_ts
+from brain.felt_time.anchors import _parse_past_ts
 from brain.felt_time.state import FeltTimeState, HorizonBucket
 
 _ANCHOR_PRETTY_NAME = {
@@ -28,9 +28,10 @@ _ANCHOR_SHORT_NAME = {
 
 
 def _hours_ago(ts_iso: str, *, now: datetime | None = None) -> float:
+    """Never negative: a time saved while the computer's clock was ahead is in the future (#1025)."""
     now = now or datetime.now(UTC)
     delta = now - datetime.fromisoformat(ts_iso)
-    return delta.total_seconds() / 3600.0
+    return max(0.0, delta.total_seconds() / 3600.0)
 
 
 def _truncate_label(label: str, limit: int = 40) -> str:
@@ -95,15 +96,14 @@ def _open_arc_lines(arc_anchors: list, *, now: datetime) -> list[str]:
     if not arc_anchors:
         return []
 
-    # For each arc title, the most recent event determines its state.
-    latest_per_title: dict[str, object] = {}
-    for a in arc_anchors:
-        existing = latest_per_title.get(a.label)
-        if existing is None or a.ts > existing.ts:
-            latest_per_title[a.label] = a
+    # For each arc title, the event written last determines its state (the list is in write order,
+    # #676 D27): by time, a thread opened while the clock ran ahead would stay open after its close.
+    # One whose last event lies in the future is then left out: there is no true time to show (#1025).
+    latest_per_title = {a.label: a for a in arc_anchors}
+    dated = [a for a in latest_per_title.values() if _parse_past_ts(a.ts, now) is not None]
 
     open_arcs = sorted(
-        [a for a in latest_per_title.values() if a.event_type == "arc_opened"],
+        [a for a in dated if a.event_type == "arc_opened"],
         key=lambda a: a.ts,
         reverse=True,
     )[:2]
@@ -123,7 +123,7 @@ def _open_arc_lines(arc_anchors: list, *, now: datetime) -> list[str]:
     # Recently-closed (within 30 days).
     closed_recent = [
         a
-        for a in latest_per_title.values()
+        for a in dated
         if a.event_type == "arc_closed" and _hours_ago(a.ts, now=now) <= 30 * 24.0
     ]
     if closed_recent:
@@ -137,6 +137,7 @@ def render_prompt_context(state: FeltTimeState, *, now: datetime | None = None) 
     if not state.anchors and state.lived_age_hours == 0.0:
         return "felt time: no duration tracked yet."
 
+    now = now or datetime.now(UTC)
     lines = ["felt time"]
     lived_days = state.lived_age_hours / 24.0
     # Truncate (floor) rather than round so 412.7 displays as "412", not "413".
@@ -150,8 +151,8 @@ def render_prompt_context(state: FeltTimeState, *, now: datetime | None = None) 
     for a_type in ("dream", "growth", "soul"):
         a = state.anchors.get(a_type)
         # A stored anchor whose ts no longer parses is skipped, so the rest of the block still
-        # renders (#676 D22); the next tick replaces it.
-        if a is None or _parse_ts(a.ts) is None:
+        # renders (#676 D22), and so is one from the future (#1025); the next tick replaces it.
+        if a is None or _parse_past_ts(a.ts, now) is None:
             continue
         h = _hours_ago(a.ts, now=now)
         ago_str = f"{h:.0f} hours ago" if h < 72.0 else f"{h / 24.0:.0f} days ago"
@@ -161,8 +162,9 @@ def render_prompt_context(state: FeltTimeState, *, now: datetime | None = None) 
         lines.append(f'  {_ANCHOR_PRETTY_NAME[a_type]}: {ago_str} — "{_truncate_label(_one_line(a.label))}"')
 
     # Pressure line — only meaningful when at least one anchor exists. The newest anchor names
-    # the "since" reference, by parsed time (#676 D10); one whose ts does not parse is skipped.
-    timed = [(t, a) for a in state.anchors.values() if (t := _parse_ts(a.ts)) is not None]
+    # the "since" reference, by parsed time (#676 D10); one whose ts does not parse, or lies in
+    # the future (#1025), is skipped.
+    timed = [(t, a) for a in state.anchors.values() if (t := _parse_past_ts(a.ts, now)) is not None]
     if timed:
         newest = max(timed, key=lambda ta: ta[0])[1]
         pretty_anchor = _ANCHOR_SHORT_NAME.get(newest.type, newest.type)
@@ -182,14 +184,12 @@ def render_prompt_context(state: FeltTimeState, *, now: datetime | None = None) 
 
     # Horizon contrast — qualitative cross-scale temporal texture.
     if state.horizon_pressure:
-        _now = now or datetime.now(UTC)
-        contrast = _horizon_contrast_line(state.horizon_pressure, now=_now)
+        contrast = _horizon_contrast_line(state.horizon_pressure, now=now)
         if contrast:
             lines.append(f"  {contrast}")
 
     # Arc threads — open and recently-closed.
     if state.arc_anchors:
-        _now_for_arcs = now or datetime.now(UTC)
-        lines.extend(_open_arc_lines(state.arc_anchors, now=_now_for_arcs))
+        lines.extend(_open_arc_lines(state.arc_anchors, now=now))
 
     return "\n".join(lines)

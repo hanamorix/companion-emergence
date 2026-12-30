@@ -16,7 +16,7 @@ import logging
 import os
 import re
 import uuid
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import ExitStack, closing, contextmanager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -39,7 +39,7 @@ from brain.utils.atomic_write import fsync_dir, save_with_backup_text
 from brain.utils.file_lock import file_lock
 from brain.utils.file_ops import delete_file, list_dir, stat_path
 from brain.utils.log_throttle import warn_throttled
-from brain.utils.time import lenient_utc
+from brain.utils.time import lenient_utc, too_far_ahead
 
 logger = logging.getLogger(__name__)
 
@@ -502,8 +502,10 @@ def read_archive(persona_dir: Path, session_id: str) -> list[dict]:
 _EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
 
 
-def _latest_user_ts_in_file(path: Path, *, persona_dir: Path | None = None) -> datetime | None:
-    """The ``ts`` of the last ``speaker == "user"`` row of one conversation file (the last in file order), or None.
+def _latest_user_ts_in_file(
+    path: Path, counts: Callable[[datetime], bool], *, persona_dir: Path | None = None
+) -> datetime | None:
+    """The ``ts`` of the last ``speaker == "user"`` row of one conversation file (the last in file order) that ``counts``, or None.
 
     The file is read from its end backwards and the read stops at that row (``iter_jsonl_reversed``), so only a file with no
     user row, or whose last user row sits near its start, is read to its start. A user row whose ``ts`` does not parse is
@@ -521,11 +523,14 @@ def _latest_user_ts_in_file(path: Path, *, persona_dir: Path | None = None) -> d
                     exc_info=False,
                 )
                 continue
-            return ts
+            if counts(ts):
+                return ts
     return None
 
 
-def _latest_user_ts_in_active_files(persona_dir: Path, *, read_only: bool = False) -> datetime | None:
+def _latest_user_ts_in_active_files(
+    persona_dir: Path, counts: Callable[[datetime], bool], *, read_only: bool = False
+) -> datetime | None:
     try:
         session_ids = list_active_sessions(persona_dir)
     except OSError:
@@ -539,13 +544,15 @@ def _latest_user_ts_in_active_files(persona_dir: Path, *, read_only: bool = Fals
             path = _session_path(persona_dir, session_id)  # the folder exists (it was just listed): nothing is created
         except ValueError:
             continue  # a file name that is not a session id is not a session buffer
-        ts = _latest_user_ts_in_file(path, persona_dir=None if read_only else persona_dir)
+        ts = _latest_user_ts_in_file(path, counts, persona_dir=None if read_only else persona_dir)
         if ts is not None and (latest is None or ts > latest):
             latest = ts
     return latest
 
 
-def _latest_user_ts_in_session_archive(persona_dir: Path, session_id: str, *, read_only: bool = False) -> datetime | None:
+def _latest_user_ts_in_session_archive(
+    persona_dir: Path, session_id: str, counts: Callable[[datetime], bool], *, read_only: bool = False
+) -> datetime | None:
     """The latest user ``ts`` of one archived session: its files from the last backwards, stopping at the first that holds one."""
     try:
         files = archive_files(persona_dir, session_id)
@@ -556,7 +563,7 @@ def _latest_user_ts_in_session_archive(persona_dir: Path, session_id: str, *, re
         )
         return None
     for path in reversed(files):
-        ts = _latest_user_ts_in_file(path, persona_dir=None if read_only else persona_dir)
+        ts = _latest_user_ts_in_file(path, counts, persona_dir=None if read_only else persona_dir)
         if ts is not None:
             return ts
     return None
@@ -608,7 +615,9 @@ def archived_files_written_since(persona_dir: Path, since: datetime) -> list[Pat
     return out
 
 
-def _latest_user_ts_in_archive(persona_dir: Path, best: datetime | None, *, read_only: bool = False) -> datetime | None:
+def _latest_user_ts_in_archive(
+    persona_dir: Path, best: datetime | None, counts: Callable[[datetime], bool], *, read_only: bool = False
+) -> datetime | None:
     """The later of ``best`` (the newest user ``ts`` already found, None for none) and the newest archived user ``ts``."""
     # Not ``_archived_conversations_dir``: it creates the folder. A missing folder lists as [].
     folder = persona_dir / "archived_conversations"
@@ -646,13 +655,13 @@ def _latest_user_ts_in_archive(persona_dir: Path, best: datetime | None, *, read
     for mtime, session_id in visits:
         if best is not None and best >= mtime:
             break  # no later session can hold a turn newer than the best found, so no further file is opened
-        ts = _latest_user_ts_in_session_archive(persona_dir, session_id, read_only=read_only)
+        ts = _latest_user_ts_in_session_archive(persona_dir, session_id, counts, read_only=read_only)
         if ts is not None and (best is None or ts > best):
             best = ts
     return best
 
 
-def last_user_turn_ts(persona_dir: Path, *, read_only: bool = False) -> datetime | None:
+def last_user_turn_ts(persona_dir: Path, *, now: datetime | None = None, read_only: bool = False) -> datetime | None:
     """The ``ts`` (aware, UTC) of the user's last turn, from the conversation files, or None when no file holds one.
 
     Every conversation file is read from its end backwards to its last ``speaker == "user"`` row (``_latest_user_ts_in_file``).
@@ -663,9 +672,23 @@ def last_user_turn_ts(persona_dir: Path, *, read_only: bool = False) -> datetime
     session's last-file modification time, so the read is bounded with no window constant. The answer is the later of the
     active files' and the archive's newest user ``ts``. A naive ``ts`` means UTC. Reads only: no folder is created.
     ``read_only`` (a dry run) writes no alarm-log row for a file that cannot be read.
+
+    A turn saved while the computer's clock ran ahead of ``now`` (``too_far_ahead``; default: the current time) is not the last
+    one: it would be until its date has passed, and hide every turn written since in another conversation (#1025). It is the
+    answer only when there is no other turn: the user did write, None would say they never have.
     """
-    best = _latest_user_ts_in_active_files(persona_dir, read_only=read_only)
-    return _latest_user_ts_in_archive(persona_dir, best, read_only=read_only)
+    now = now or datetime.now(UTC)
+    ahead: list[datetime] = []
+
+    def counts(ts: datetime) -> bool:
+        if too_far_ahead(ts, now):
+            ahead.append(ts)
+            return False
+        return True
+
+    best = _latest_user_ts_in_active_files(persona_dir, counts, read_only=read_only)
+    best = _latest_user_ts_in_archive(persona_dir, best, counts, read_only=read_only)
+    return best or max(ahead, default=None)
 
 
 def last_conversation_turns(persona_dir: Path) -> list[dict]:
@@ -696,8 +719,10 @@ def last_conversation_turns(persona_dir: Path) -> list[dict]:
         None,
     )
     if newest is None:  # its archive was last written at or after that turn, so no older one is opened
-        written = {parsed[0] for p in archived_files_written_since(persona_dir, last) if (parsed := conversation_file_session(p.name))}
-        newest = next((sid for sid in written if _latest_user_ts_in_session_archive(persona_dir, sid) == last), "")
+        # (unless the turn was saved while the clock ran ahead: the archive can have been written under the right one, #1025)
+        since = last if last <= datetime.now(UTC) else _EPOCH
+        written = {parsed[0] for p in archived_files_written_since(persona_dir, since) if (parsed := conversation_file_session(p.name))}
+        newest = next((sid for sid in written if _latest_user_ts_in_session_archive(persona_dir, sid, lambda ts: ts == last)), "")
     rows = [row for _, path in sorted(archived.get(newest, [])) for row in read(path)] + active.get(newest, [])
     turns = {
         (str(row.get("ts")), row["speaker"], row["text"]): row

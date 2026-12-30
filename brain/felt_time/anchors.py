@@ -21,6 +21,7 @@ from pathlib import Path
 from brain.felt_time.state import Anchor
 from brain.health.json_io import Recovery, iter_jsonl
 from brain.health.log_rotation import archive_rows, year_archives
+from brain.utils.time import too_far_ahead
 
 
 def _parse_ts(text: object) -> datetime | None:
@@ -41,6 +42,12 @@ def _parse_ts(text: object) -> datetime | None:
         return dt.astimezone(UTC)
     except (ValueError, OverflowError):  # overflow: a time whose UTC form falls outside the calendar
         return None
+
+
+def _parse_past_ts(text: object, now: datetime) -> datetime | None:
+    """`_parse_ts`, and None too for a time saved while the clock ran ahead of `now` (#1025): it can't be the newest."""
+    parsed = _parse_ts(text)
+    return None if parsed is None or too_far_ahead(parsed, now) else parsed
 
 
 @dataclass(frozen=True)
