@@ -511,7 +511,7 @@ _P = '<parameter name="feed_digest">'
     ("B <surface>true, no", "n", True, ("B <surface>true, no", "n", False)),
     ("B <Surface>false", "n", True, ("B <Surface>false", "n", False)),
     (f"B.</monologue>{_P}w.", "", "false", ("B.", "w.", False)),
-    ("B.</monologue>", "", True, "feed_digest must be a non-whitespace string"),
+    ("B.</monologue>", "", True, "feed_digest is missing: send the short note as its own field"),
 ], ids="split plain wrong good cut after_true capitals false_text no_note".split())
 def test_leaked_fields_are_taken_apart(tmp_path: Path, thought: str, note: str, surface, want):
     from brain.memory.hebbian import HebbianMatrix
