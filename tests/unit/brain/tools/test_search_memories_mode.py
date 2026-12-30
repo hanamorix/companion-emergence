@@ -222,6 +222,7 @@ def test_mode_lexical_matches_existing_keyword_behavior(tmp_path: Path) -> None:
     res = dispatch("search_memories", {"query": "henryk preferences", "mode": "lexical"}, **ctx)
 
     assert res["mode"] == "lexical"
+    assert list(res)[:2] == ["mode", "count"], "the tool log keeps only the start of a result"
     ids = {m["id"] for m in res["memories"]}
     assert m1.id in ids and m2.id in ids, "disjoint multi-term query must union, not AND (unchanged C23 behavior)"
 

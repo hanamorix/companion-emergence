@@ -146,11 +146,12 @@ def make_note_and_wire(*, persona_dir: Path, config: Any, provider: Any,
     # A note-state initiate memory names the folder so she mentions it next chat,
     # and carries a small tenderness delta (its names checked against her vocabulary by the memory write). The
     # feed reads these note-state memories via brain.bridge.feed.build_note_entries.
-    _wire_note_back(persona_dir, note=note, folder=folder, user_name=user_name, now=now)
+    _wire_note_back(persona_dir, note=note, folder=folder, user_name=user_name,
+                    user_pronouns=getattr(config, "user_pronouns", None), now=now)
 
 
 def _wire_note_back(persona_dir: Path, *, note: Any, folder: Path, user_name: str,
-                    now: datetime) -> None:
+                    now: datetime, user_pronouns: dict | None = None) -> None:
     """Write the note-state initiate memory + emotion delta after a successful
     write. Fail-soft: the file is already on disk; a missing memory only degrades
     ambient mention, never the write itself."""
@@ -160,6 +161,7 @@ def _wire_note_back(persona_dir: Path, *, note: Any, folder: Path, user_name: st
     from brain.emotion.write_scale import writes_engine_scale
     from brain.initiate.memory import write_initiate_memory
     from brain.memory.store import MemoryStore
+    from brain.pronouns import resolve
 
     store = MemoryStore(persona_dir / "memories.db")
     try:
@@ -174,6 +176,7 @@ def _wire_note_back(persona_dir: Path, *, note: Any, folder: Path, user_name: st
             state="note",
             ts=now.isoformat(),
             user_name=user_name,
+            pronouns=resolve(user_pronouns),
             # On the engine's 0-10 scale (B1 PR 3), chosen by the scale rule (B1 PR 7); today's small value otherwise.
             reach_emotions={"tenderness": 1.2 if engine_scale else 0.12},
         )

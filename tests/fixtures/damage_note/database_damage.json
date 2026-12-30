@@ -1,0 +1,6 @@
+{
+  "databases": ["memories.db", "hebbian.db"],
+  "found_at": "2026-12-22T21:00:00+00:00",
+  "finder": "hourly copy",
+  "state": "waiting"
+}

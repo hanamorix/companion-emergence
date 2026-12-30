@@ -18,7 +18,9 @@ import inspect
 import json
 import sqlite3
 from pathlib import Path
+from unittest.mock import ANY
 
+import numpy as np
 import pytest
 
 from brain import dev_constants, tunables
@@ -41,6 +43,7 @@ from brain.memory.semantic_recall import (
 from brain.memory.store import (
     CALIBRATION_SCORE_SCALE,
     COSINE_SCORE_SCALE,
+    Memory,
     MemoryStore,
 )
 from brain.tools.dispatch import dispatch
@@ -58,6 +61,7 @@ from tests.unit.brain.memory.test_monologue_last import (
     _warm,
 )
 from tests.unit.brain.memory.test_per_paragraph_recall import (
+    _DIM,
     _P1,
     _P2,
     _P3,
@@ -67,8 +71,10 @@ from tests.unit.brain.memory.test_per_paragraph_recall import (
     _Clock,
     _install,
     _mem,
+    _put_vector,
     _Reranker,
     _two_query_store,
+    _vec,
 )
 
 _LOG = dev_constants.RECALL_DIAGNOSTICS_LOG_FILENAME
@@ -90,7 +96,7 @@ def _ctx(persona: Path, store: MemoryStore) -> dict:
 
 
 def _row(path, width, pass_mark, scale):
-    return {"path": path, "width": width, "pass_mark": pass_mark, "scale": scale}
+    return {"path": path, "width": width, "pass_mark": pass_mark, "scale": scale, "scores": ANY}
 
 
 # ---------------------------------------------------------------------------
@@ -117,7 +123,7 @@ def _ranking(path, scale, pass_mark, *, real_width=0, tail=None):
 
 def _as_dicts(rows):
     return [
-        {"path": r.path, "width": r.width, "pass_mark": r.pass_mark, "scale": r.scale}
+        {"path": r.path, "width": r.width, "pass_mark": r.pass_mark, "scale": r.scale, "scores": r.scores}
         for r in rows
     ]
 
@@ -188,7 +194,10 @@ def test_passive_reranked_paragraph_with_a_tail_writes_one_record_with_two_rows(
         _row("cosine", 0, pytest.approx(0.5), COSINE_SCORE_SCALE),
     ]
     assert result.total_width == record["total_width"] and result.budget == record["budget"]
+    assert all(row["scores"] for row in record["paragraphs"]), "the cosine tail row too"
     assert set(record) == {
+        "no_vector",
+        "damaged_vector",
         "ts",
         "source",
         "paragraph_count",
@@ -439,7 +448,42 @@ def test_tool_lexical_request_writes_one_record_with_no_paragraphs(
     assert record["source"] == "tool" and record["mode"] == "lexical"
     assert record["paragraph_count"] == 0 and record["total_width"] == 0
     assert record["paragraphs"] == [] and record["budget"] is None
+    assert "no_vector" not in record and "damaged_vector" not in record
     assert _cal_count(store) == before
+
+
+_VECTORS = {"good": _vec({0: 0.123456}), "nan": np.full(_DIM, np.nan), "zeros": np.zeros(_DIM), "cut": np.ones(_DIM - 1)}
+
+
+@pytest.mark.parametrize(
+    ("stored", "counts", "scores"),
+    [
+        (["good", "nan", "zeros"], {"no_vector": 0, "damaged_vector": 2}, [0.1235, 0.0, None]),
+        (["good"] * 10 + [None], {"no_vector": 1, "damaged_vector": 0}, [0.1235] * 9),
+        ([None], {"no_vector": 1}, []),
+        (["good", "short", "short good"], {"no_vector": 0, "damaged_vector": 0}, [0.1235, 0.1235]),
+        (["good", "good", "cut"], {"damaged_vector": 1}, []),
+    ],
+)
+def test_a_search_records_match_numbers_and_unusable_embeddings(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, stored: list, counts: dict, scores: list
+) -> None:
+    store = MemoryStore(tmp_path / "memories.db")
+    _install(monkeypatch, _AxisEmbedder({_QUERY: 0}))
+    _cosine_floor(store, -1.0)
+    _no_reranker(monkeypatch)
+    for name in [*stored, None]:  # the last one is excluded, so no count may see it
+        content = "tiny" if name and name.startswith("short") else "a memory long enough to embed"
+        memory = Memory.create_new(content=content, memory_type="event", domain="d")
+        store.create(memory)
+        if name and name != "short":
+            _put_vector(store, memory.id, _VECTORS[name.removeprefix("short ")])
+
+    dispatch("search_memories", {"query": _QUERY, "exclude_ids": [memory.id]}, **_ctx(tmp_path, store))
+
+    (record,) = _records(tmp_path)
+    assert {k: record[k] for k in ("no_vector", "damaged_vector") if k in record} == counts
+    assert [s for row in record["paragraphs"] for s in row["scores"]] == scores
 
 
 # ---------------------------------------------------------------------------
@@ -675,6 +719,7 @@ def test_search_paragraphs_alone_writes_nothing(
     assert not (tmp_path / _LOG).exists()
 
 
+@pytest.mark.reads_source(reason="walks the AST of all of brain/ for the emission helper's callers")
 def test_the_emission_helper_is_called_only_from_the_three_call_sites() -> None:
     """The three sites (plan 1.2-1.3) and nowhere else in `brain/`."""
     callers: set[str] = set()

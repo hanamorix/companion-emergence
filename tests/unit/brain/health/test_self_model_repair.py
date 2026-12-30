@@ -145,18 +145,15 @@ def test_a_failed_save_leaves_no_flag(tmp_path, monkeypatch) -> None:
     assert should_run_self_model_repair(tmp_path) is True
 
 
-@pytest.mark.no_base_failure(
-    reason="pins that the repair does not overwrite a recovered state file with no gap (#752); main does not either"
-)
-def test_a_recovered_file_with_no_gap_is_not_overwritten(tmp_path) -> None:
+def test_a_recovered_file_with_no_gap_gets_its_read_repair_and_no_save_of_the_repairs_own(tmp_path) -> None:
     import json
 
     from brain.self_model.state import _gap_to_dict, _state_path
 
     raw = {"current_gap": None, "gap_history": [_gap_to_dict(_honest_gap()), {"magnitude": "lots"}]}
     _state_path(tmp_path).write_text(json.dumps(raw), encoding="utf-8")
-    before = _state_path(tmp_path).read_bytes()
 
     run_self_model_repair(tmp_path)
 
-    assert _state_path(tmp_path).read_bytes() == before
+    now = json.loads(_state_path(tmp_path).read_bytes())
+    assert now == {"current_gap": None, "gap_history": [_gap_to_dict(_honest_gap())]}  # no cleared flag (#752)

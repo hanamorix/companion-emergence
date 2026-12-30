@@ -38,6 +38,7 @@ from pathlib import Path
 from typing import Any
 
 from brain import tunables
+from brain.health.json_io import DryRunReads, dry_kwargs
 from brain.utils.log_throttle import warn_throttled
 
 logger = logging.getLogger(__name__)
@@ -491,33 +492,39 @@ def set_job_models(updates: dict[str, str | None], *, only_if_default: bool = Fa
 # ---------------------------------------------------------------------------
 
 
-def _provider_kind(persona_dir: Path) -> str:
+def _provider_kind(persona_dir: Path, *, dry_reads: DryRunReads | None = None) -> str:
     """The persona's provider *kind* (claude-cli / ollama / fake), read STRICTLY from ``persona_config.json``.
 
     The kind is never guessed from an unreadable file (a local-model persona's prompts must not go to Claude on a
     transient error), so a read error propagates. No file means the default kind. The persona file no longer holds a
-    model: the model comes from the job's setting in tunables.toml.
+    model: the model comes from the job's setting in tunables.toml. ``dry_reads`` is a ``--dry-run`` command's
+    collector: the file is then read without repair (#838 S99).
     """
     from brain.persona_config import DEFAULT_PROVIDER, PersonaConfig
 
     cfg = Path(persona_dir) / "persona_config.json"
-    return PersonaConfig.load(cfg).provider if cfg.exists() else DEFAULT_PROVIDER
+    if not cfg.exists():
+        return DEFAULT_PROVIDER
+    return PersonaConfig.load(cfg, persona_dir=persona_dir, **dry_kwargs(dry_reads)).provider
 
 
-def build_tier_provider(persona_dir: Path, tier: str) -> Any:
+def build_tier_provider(persona_dir: Path, tier: str, *, dry_reads: DryRunReads | None = None) -> Any:
     """The provider a given job should use: the persona's provider *kind* (claude-cli / ollama / fake), running the
     model the job's setting in tunables.toml names (resolved at every call, not at construction).
 
     Generalizes ``build_compaction_provider``/``build_self_model_provider``: same shape, parametrized by job type.
     The function-scoped import of ``get_provider`` is the #154 test seam (a test that patches
-    ``brain.bridge.provider.get_provider`` is not bypassed by a module-level binding here).
+    ``brain.bridge.provider.get_provider`` is not bypassed by a module-level binding here). ``dry_reads``: a
+    ``--dry-run`` command's collector, passed on to the read of ``persona_config.json``.
     """
     from brain.bridge.provider import get_provider
 
-    provider = get_provider(_provider_kind(persona_dir), tier=tier)
+    provider = get_provider(_provider_kind(persona_dir, **dry_kwargs(dry_reads)), tier=tier)
     try:
         # #799: the background-call counter records this persona for the provider's calls (a passed persona_dir wins).
         provider._usage_persona_dir = persona_dir
+        if dry_reads is not None:  # a --dry-run command's collector: the counter is read without repair (#838 B11 Q4)
+            provider._usage_dry_reads = dry_reads
     except AttributeError:  # a slotted or frozen provider (a test double) is left as it is
         pass
     return provider

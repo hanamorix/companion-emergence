@@ -24,9 +24,10 @@ from pathlib import Path
 from typing import Literal
 
 from brain import prompt_strings
-from brain.health.json_io import append_text
+from brain.chat.voice import read_own_voice
 from brain.health.parse_failures import record_parse_failure
 from brain.initiate.d_call_schema import DCallRow, make_d_call_id
+from brain.initiate.draft import add_draft_block
 from brain.initiate.schemas import InitiateCandidate
 from brain.utils.llm_output import extract_json_object, whole_text
 
@@ -152,9 +153,11 @@ def build_system_message(
     if not voice_template_path.exists():
         return calibration_prefix + frame
     try:
-        voice = voice_template_path.read_text(encoding="utf-8").rstrip()
+        voice = read_own_voice(voice_template_path.parent).rstrip()
     except OSError as exc:
         logger.warning("voice template read failed (%s); omitting anchor", exc)
+        return calibration_prefix + frame
+    if not voice:  # damaged with no valid copy: no anchor rather than the starter template
         return calibration_prefix + frame
     return f"{calibration_prefix}{frame}\n\n=== Your voice ===\n{voice}\n"
 
@@ -449,9 +452,9 @@ def demote_to_draft_space(
 ) -> None:
     """Write a filtered candidate to draft_space.md with D-frontmatter.
 
-    Writes the fragment directly to draft_space.md without delegating to
-    the v0.0.9 draft writer (which doesn't accept arbitrary frontmatter).
-    Append-only — multiple demotions in one tick stack into the same file.
+    Adds its own block through ``add_draft_block``, not through
+    ``append_draft_fragment`` (which doesn't accept arbitrary frontmatter).
+    Blocks are only added — multiple demotions in one tick stack into the same file.
     Never raises; logs warning on OSError.
     """
     frontmatter = (
@@ -468,9 +471,7 @@ def demote_to_draft_space(
         f"(candidate {candidate.candidate_id} from {candidate.source}; "
         f"subject-extraction skipped because D filtered)\n"
     )
-    persona_dir.mkdir(parents=True, exist_ok=True)
-    draft_path = persona_dir / "draft_space.md"
     try:
-        append_text(draft_path, "\n" + frontmatter + body_excerpt + "\n")  # locked and fsynced (#781)
+        add_draft_block(persona_dir, "\n" + frontmatter + body_excerpt + "\n")
     except OSError as exc:
-        logger.warning("draft-space demote failed for %s: %s", draft_path, exc)
+        logger.warning("draft-space demote failed for %s: %s", persona_dir / "draft_space.md", exc)

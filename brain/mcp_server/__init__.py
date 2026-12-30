@@ -30,6 +30,7 @@ from mcp.server.stdio import stdio_server
 from brain.mcp_server.tools import register_tools
 from brain.memory.hebbian import HebbianMatrix
 from brain.memory.store import MemoryStore
+from brain.utils.sqlite_open import mark_tool_server
 
 __all__ = ["run_server", "register_tools"]
 
@@ -43,6 +44,7 @@ def run_server(persona_dir: Path, *, tool_prefix: str = "") -> None:
     """
     if not persona_dir.is_dir():
         raise FileNotFoundError(f"persona_dir does not exist: {persona_dir}")
+    mark_tool_server()  # every reply waits for this process's first opens (#838 B100)
     asyncio.run(_run(persona_dir, tool_prefix))
 
 
@@ -82,14 +84,14 @@ def _load_vocabulary(persona_dir: Path) -> None:
     """Register the persona's own emotion names in this process before any tool runs (#689).
 
     The brain tools (record_monologue, add_memory, the emotion reads) run in this per-turn process, and the registry is
-    per process; without this every name outside the baseline is unknown here. Read-only: nothing is written on a
-    turn's path, and a corrupt file is left as it is (logged, baseline names only) for the bridge's start-up load to
-    repair, since that load has the store and rebuilds from memories. Fail-soft: the tools must still serve.
+    per process; without this every name outside the baseline is unknown here. No store, so no rebuild from memories and no
+    clean-up of core entries; a corrupt file is repaired like any other read of it (`vocabulary_file.repair`, #838 B6), and one
+    that cannot be read is left as it is (logged, baseline names only). Fail-soft: the tools must still serve.
     """
     try:
         from brain.emotion.persona_loader import load_persona_vocabulary
         from brain.emotion.vocabulary_file import vocabulary_path
 
-        load_persona_vocabulary(vocabulary_path(persona_dir), read_only=True)
+        load_persona_vocabulary(vocabulary_path(persona_dir), read_only=True, persona_dir=persona_dir)
     except Exception:  # noqa: BLE001
         logger.warning("mcp server: could not load the persona vocabulary; tools see only the baseline names", exc_info=True)

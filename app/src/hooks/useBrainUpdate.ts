@@ -15,7 +15,7 @@ import {
   revertBrain,
   type BrainUpdateApplied,
 } from "../appConfig";
-import { recoverUnhealthyBrain } from "../brainRecovery";
+import { recoverUnhealthyBrain, repairPending } from "../brainRecovery";
 import { fetchHealth } from "../bridge";
 import type { BridgeOverlay, PersonaState } from "../bridge";
 import { errString } from "../lib/errString";
@@ -165,6 +165,12 @@ export function useBrainUpdate(
         setShared({ kind: "none", reason: "already_active" });
         return;
       }
+      // A restart that ended for a database repair says nothing about the brain (#838): nothing is taken back.
+      if (await repairPending(persona)) {
+        await refreshOverlay();
+        setShared({ kind: "error", detail: RESTART_FAILED });
+        return;
+      }
       // §6: the updated bridge is unhealthy → the shared undo chain (#335).
       const r = await recoverUnhealthyBrain(
         applied.had_active ? "rollback" : "revert",
@@ -181,7 +187,7 @@ export function useBrainUpdate(
     } finally {
       shared.busy = false;
     }
-  }, [restart, refreshOverlay]);
+  }, [persona, restart, refreshOverlay]);
 
   const useReleaseBrain = useCallback(async () => {
     if (shared.busy) return;

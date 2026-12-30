@@ -44,7 +44,8 @@ def _drain_pending_rotation_notices(
 
     Fault-isolated: a failure for one peer does not abort the others.
     A notice that has expired (>7d since rotation) is dropped -- the peer
-    must re-pair if they missed it.
+    must re-pair if they missed it. Until then a notice for a link that is not
+    paired waits in the queue (#838 B103).
     """
 
     notices = store.pop_pending_rotation_notices()
@@ -72,6 +73,9 @@ def _drain_pending_rotation_notices(
                 continue
         except (ValueError, TypeError):
             store.clear_rotation_notice(peer_id)
+            continue
+        peer = store.get_peer(peer_id)
+        if peer is None or peer["consent_state"] != "paired":
             continue
         try:
             relay_client.push(env)
