@@ -50,7 +50,7 @@ _SCHEDULE_MIN_TURNS = 50
 _SCHEDULE_ACTIVE_PERCENTILE = 0.20
 _COLD_START_LAG_MIN = 3
 _COLD_START_STREAK_AUDIT_FILENAME = "initiate_audit.jsonl"
-_SEND_DECISIONS = frozenset({"send_notify", "send_quiet"})
+_SEND_DECISIONS = ("send_notify", "send_quiet")  # not a set: looking up a damaged row's list or dict in one raises
 _STREAK_STATES = frozenset({"unanswered", "dismissed"})
 _RESET_STATES = frozenset({"replied_explicit", "acknowledged_unclear"})
 

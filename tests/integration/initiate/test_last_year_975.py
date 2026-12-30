@@ -143,6 +143,27 @@ def test_thousands_of_held_back_impulses_do_not_hide_what_was_ignored(tmp_path: 
     assert counts == [ignored] * 3
 
 
+def test_held_back_impulses_in_one_archive_do_not_hide_the_one_before(tmp_path: Path) -> None:
+    """The limit counts messages in the archives too (#1026)."""
+    years = {
+        2025: [_sent("reply", "replied_explicit", "2025-02-01T10:00:00+00:00")],
+        2026: _held_back(2026),
+    }
+    for year, rows in years.items():
+        rows += [_sent(f"{year}-d{d}", "dismissed", f"{year}-09-0{d}T10:00:00+00:00") for d in range(1, 4)]
+        archive = "".join(json.dumps(r) + "\n" for r in rows).encode()
+        (tmp_path / f"initiate_audit.{year}.jsonl.gz").write_bytes(gzip.compress(archive))
+    _log(tmp_path, _sent("new", "dismissed", "2027-01-05T10:00:00+00:00"))
+    assert _compute_ignore_streak_bounded(tmp_path) == 7
+
+
+def test_a_row_whose_decision_is_damaged_does_not_stop_the_count(tmp_path: Path) -> None:
+    damaged = {**_sent("bad", "dismissed", "2026-01-02T10:00:00+00:00"), "decision": ["send_notify"]}
+    ignored = [_sent(f"d{i}", "dismissed", f"2026-01-03T10:00:{i:02}+00:00") for i in range(3)]
+    _log(tmp_path, _sent("reply", "replied_explicit", "2026-01-01T10:00:00+00:00"), damaged, *ignored)
+    assert _compute_ignore_streak_bounded(tmp_path) == 3
+
+
 @pytest.mark.no_base_failure(reason="the old code reads no archive, so it cannot count a row twice; this guards the new reading")
 def test_a_rotation_that_was_cut_short_counts_nothing_twice(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """The archive is written before the live log is shortened, so for a while both hold the row."""
