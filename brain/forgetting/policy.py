@@ -4,8 +4,8 @@
 Pure functions. The orchestrator (ForgettingPass.run_pass) drives these.
 
 The thresholds (FADE_THRESHOLD, LOST_THRESHOLD, LOST_PASS_COUNT, RECENT_LIVED_HOURS,
-FADE_IMPORTANCE_GAIN) live in `brain.dev_constants`, with what each one means; this
-module reads them as `dev_constants.NAME` at call time.
+FADE_IMPORTANCE_GAIN, RECENT_KEEP_FROM_IMPORTANCE) live in `brain.dev_constants`, with
+what each one means; they are read as `dev_constants.NAME` at call time.
 """
 
 from __future__ import annotations
@@ -108,8 +108,9 @@ def is_exempt(
       1. Soul-crystallised
       2. Under soul-candidate review
       3. Recent buffer — created within RECENT_LIVED_HOURS hours, measured by
-         WALL-CLOCK age (despite the constant's historical name). During
-         cold-start (now_lived_age_hours <= 0) all memories are exempt.
+         WALL-CLOCK age (despite the constant's historical name); longer for an
+         active memory, by its importance. During cold-start
+         (now_lived_age_hours <= 0) all memories are exempt.
     """
     if memory.id in soul_crystallised_ids:
         return True
@@ -123,7 +124,9 @@ def is_exempt(
     # but at cold-start (no rate established) treat as fully recent.
     if now_lived_age_hours <= 0.0:
         return True
-    # Recent-buffer grace is wall-clock: a memory created within
-    # RECENT_LIVED_HOURS hours of now is exempt regardless of lived-rate.
-    wall_age_hours = wall_age_s / 3600.0
-    return wall_age_hours <= dev_constants.RECENT_LIVED_HOURS
+    # Recent-buffer grace is wall-clock, regardless of lived-rate. A fading memory
+    # keeps the plain time: an exempt memory is not looked at, so it could not be restored.
+    safe_hours = dev_constants.RECENT_LIVED_HOURS
+    if memory.state == "active":
+        safe_hours *= memory_utils.importance_keep_stretch(memory.importance)
+    return wall_age_s / 3600.0 <= safe_hours
