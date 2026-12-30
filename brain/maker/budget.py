@@ -21,7 +21,8 @@ def consume_budget(persona_dir: Path, *, now: datetime, cap: int) -> bool:
     """Return True and decrement if under cap today; False if exhausted.
     Corrupt/missing file resets (fail-safe-permissive)."""
     path = _budget_path(persona_dir)
-    raw = read_json(path, default=dict, expect=dict)
+    # Accepted (#838 B72, P4): a read that fails starts the day's count anew; not saving would stop the limit with the fault.
+    raw = read_json(path, default=dict, expect=dict, persona_dir=persona_dir)
     today = _today_str(now)
     if raw.get("date") != today:
         raw = {"date": today, "count": 0}

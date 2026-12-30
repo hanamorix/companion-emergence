@@ -62,7 +62,9 @@ def run_sweep_tick(
     """
     result = {"spawned": 0, "retired": 0, "error": None}
     try:
-        interests = InterestSet.load(interests_path, default_path=default_interests_path)
+        interests = InterestSet.load(
+            interests_path, default_path=default_interests_path, persona_dir=interests_path.parent
+        )
         listing = "\n".join(
             f"- id={i.id} topic={i.topic!r} status={i.status} pull={i.pull_score:.1f}"
             for i in interests.interests
@@ -71,7 +73,7 @@ def run_sweep_tick(
         prompt = seg[0] + listing + seg[1] + _lived_sample(store) + seg[2]
         raw = provider.generate(prompt, system=_SYSTEM)
         try:
-            data = json.loads(extract_json_object(raw))
+            data = json.loads(extract_json_object(raw), strict=False)
             if not isinstance(data, dict):
                 raise ValueError(f"expected a JSON object, got {type(data).__name__}")
         except ValueError as exc:
@@ -81,7 +83,9 @@ def run_sweep_tick(
         # The model call is over: apply its changes to a fresh read, under the lock, so an interest another writer
         # (pass 2's spawn, the heartbeat's bump) saved during the call is not overwritten by this save.
         with interests_lock(interests_path):
-            interests = InterestSet.load(interests_path, default_path=default_interests_path)
+            interests = InterestSet.load(
+                interests_path, default_path=default_interests_path, persona_dir=interests_path.parent
+            )
             for item in list(data.get("new", []))[:_CAP]:
                 topic = str(item.get("topic", "")).strip()
                 if not topic:
@@ -108,7 +112,7 @@ def run_sweep_tick(
                 interests = dataclasses.replace(interests, interests=tuple(updated))
 
             if result["spawned"] or result["retired"]:
-                interests.save(interests_path)
+                interests.save(interests_path, persona_dir=interests_path.parent)
     except Exception as exc:  # noqa: BLE001
         from brain.bridge.cli_throttle import ThrottleDeferred
 

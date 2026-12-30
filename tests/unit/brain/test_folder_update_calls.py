@@ -11,6 +11,7 @@ import pytest
 from brain import cli as brain_cli
 from brain import folder_updates
 from brain.bridge import daemon, state_file
+from brain.health import damage_note
 from brain.paths import get_persona_dir
 
 
@@ -68,6 +69,16 @@ def test_a_command_updates_the_folder_before_it_reads_it(persona, monkeypatch, c
     assert "Try again when it has finished." in capsys.readouterr().err
     monkeypatch.setattr(state_file, "is_running", lambda persona_dir: True)
     assert run() == (0, [("read", True)])
+
+
+def test_no_update_runs_on_a_folder_with_a_damage_note(persona, monkeypatch) -> None:
+    seen: list[tuple[str, bool]] = []
+    _recorder(monkeypatch, persona, seen, folder_updates, "run_due_updates", "updates")
+    damage_note.write_note(persona, ["memories.db"], "test")
+
+    assert daemon.run_update_step(persona) is None  # the command goes on, to the refused open
+    daemon._run_folder_updates(persona)  # as a start calls it
+    assert seen == []
 
 
 def test_both_starts_update_under_the_lock(persona, monkeypatch) -> None:

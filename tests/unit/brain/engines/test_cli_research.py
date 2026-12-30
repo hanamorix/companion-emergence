@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
 
 from brain.cli import main
 from brain.emotion.engine import ensure_engine_ready
+from brain.ingest.buffer import ingest_turn
 
 
 def _setup_persona(personas_root: Path, name: str = "testpersona") -> Path:
@@ -71,6 +73,11 @@ def _write_one_eligible_interest(persona_dir: Path) -> None:
     )
 
 
+def _user_wrote_ten_days_ago(persona_dir: Path) -> None:
+    ts = (datetime.now(UTC) - timedelta(days=10)).isoformat()
+    ingest_turn(persona_dir, {"speaker": "user", "text": "hi", "ts": ts})
+
+
 def _research_dry_run_output(capsys) -> str:
     rc = main(
         [
@@ -89,13 +96,14 @@ def _research_dry_run_output(capsys) -> str:
 
 
 def test_cli_research_gate_reads_the_persona_heartbeat_config(monkeypatch, tmp_path: Path, capsys):
-    """No conversation file holds a human turn (days_since_human gives 999.0); a configured 1000-day minimum keeps the gate closed."""
+    """The user last wrote 10 days ago; a configured 1000-day minimum keeps the gate closed."""
     from brain.engines.heartbeat import HeartbeatConfig
 
     monkeypatch.setenv("NELLBRAIN_HOME", str(tmp_path))
     persona_dir = _setup_persona(tmp_path / "personas")
     _write_one_eligible_interest(persona_dir)
     HeartbeatConfig(research_days_since_human_min=1000.0).save(persona_dir / "heartbeat_config.json")
+    _user_wrote_ten_days_ago(persona_dir)
     ensure_engine_ready(persona_dir)
     assert "not_due" in _research_dry_run_output(capsys)
 
@@ -109,6 +117,7 @@ def test_cli_research_gate_without_a_config_uses_the_default_minimum(
     monkeypatch.setenv("NELLBRAIN_HOME", str(tmp_path))
     persona_dir = _setup_persona(tmp_path / "personas")
     _write_one_eligible_interest(persona_dir)
+    _user_wrote_ten_days_ago(persona_dir)
     ensure_engine_ready(persona_dir)
     assert "would fire: marine bioluminescence" in _research_dry_run_output(capsys)
 

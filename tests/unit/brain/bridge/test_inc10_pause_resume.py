@@ -225,8 +225,8 @@ def test_c8_forgetting_pauses_between_memories_new_cursor_resumes(tmp_path: Path
     # Resume: idle now -> the rest run, item 0 never re-scored.
     run_pass(persona_dir, event_bus=bus)
     assert scored == [ids[0], ids[1], ids[2]]
-    # A clean finish clears the cursor.
-    assert job_progress.load_progress(persona_dir, "forgetting") == {}
+    # A clean finish replaces the cursor with the completion record (#838 B9 Q1): no `last_id` is left.
+    assert job_progress.load_progress(persona_dir, "forgetting") == {"completed": True}
 
 
 def test_c8_forgetting_resume_cursor_survives_the_anchor_item_being_lost(

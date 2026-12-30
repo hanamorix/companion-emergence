@@ -1,11 +1,16 @@
 import hashlib
+import sqlite3
+from contextlib import closing
 from datetime import UTC, datetime
+from pathlib import Path
 
 import pytest
 
+from brain.health.anomaly import BrainIntegrityError
 from brain.memory.hebbian import HebbianMatrix
 from brain.memory.store import Memory, MemoryStore
 from brain.recovery.engine import preflight_recovery, run_recovery
+from brain.utils import sqlite_open
 
 
 def _persona_with_dangling(tmp_path):
@@ -67,9 +72,7 @@ def test_recover_backup_includes_emotion_vocabulary(tmp_path):
     """The recover backup must preserve emotion_vocabulary.json, not just
     memories.db + hebbian.db. Omitting it is how `nell recover` silently dropped
     a persona's grown vocabulary (root cause of the warmth/crystallization bug)."""
-    from pathlib import Path
-
-    p = _persona_with_dangling(tmp_path)
+    p =_persona_with_dangling(tmp_path)
     src = _source_with_v(tmp_path)
     (p / "emotion_vocabulary.json").write_text(
         '{"version": 1, "emotions": [{"name": "warmth", "description": "x", '
@@ -92,6 +95,52 @@ def test_dry_run_changes_nothing(tmp_path):
     assert before == after
     assert report.memories_restored_full == 1
     assert report.dry_run is True
+
+
+def test_the_safety_copy_holds_what_is_still_in_the_write_ahead_log(tmp_path):
+    """#838 spec 8.10: the shared copy, not a byte copy of the main file."""
+    p = _persona_with_dangling(tmp_path)
+    with closing(sqlite3.connect(p / "hebbian.db")) as holder:
+        holder.execute("PRAGMA wal_autocheckpoint = 0")
+        holder.execute("UPDATE hebbian_edges SET weight = 0.9")
+        holder.commit()
+
+        report = run_recovery(p, source_dir=_source_with_v(tmp_path), dry_run=False)
+
+    with closing(sqlite3.connect(Path(report.backup_path) / "hebbian.db")) as copy:
+        assert copy.execute("SELECT weight FROM hebbian_edges").fetchall() == [(0.9,)]
+
+
+@pytest.mark.parametrize("damage", ["not-a-database", "fails-its-check", "emptied"])
+def test_a_links_file_that_cannot_be_used_stops_the_recovery_with_nothing_restored(tmp_path, monkeypatch, damage):
+    p = _persona_with_dangling(tmp_path)
+    src = _source_with_v(tmp_path)
+    links = p / "hebbian.db"
+    error = sqlite3.DatabaseError
+    if damage == "not-a-database":
+        links.write_bytes(b"not a database " * 400)
+    elif damage == "emptied":
+        links.with_name("hebbian.db.bak1").write_bytes(links.read_bytes())
+        links.write_bytes(b"")
+        error = BrainIntegrityError
+    else:
+        real = sqlite_open.check_integrity
+
+        def check(conn, db_path, **kwargs):
+            if Path(db_path).name == "hebbian.db":
+                raise BrainIntegrityError(str(db_path), "Tree 2 page 2: database disk image is malformed")
+            real(conn, db_path, **kwargs)
+
+        monkeypatch.setattr(sqlite_open, "check_integrity", check)
+        error = BrainIntegrityError
+
+    with pytest.raises(error, match="hebbian.db"):
+        run_recovery(p, source_dir=src, dry_run=False)
+
+    with closing(sqlite3.connect(p / "memories.db")) as conn:
+        assert conn.execute("SELECT id FROM memories").fetchall() == [("S",)]
+    (backup,) = p.glob("recover-backup-*")
+    assert (backup / "memories.db").is_file()
 
 
 def test_preflight_is_pure_read(tmp_path):

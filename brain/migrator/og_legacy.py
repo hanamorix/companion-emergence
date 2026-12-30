@@ -22,6 +22,7 @@ import hashlib
 from dataclasses import dataclass
 from pathlib import Path
 
+from brain.migrator.left_out import LeftOut, left_out
 from brain.utils.atomic_write import save_bytes_atomic
 
 
@@ -69,12 +70,14 @@ def migrate_legacy_files(
     *,
     og_data_dir: Path,
     persona_dir: Path,
+    unread: list[LeftOut] | None = None,
 ) -> tuple[list[str], list[str], list[LegacyIntegrityIssue]]:
     """Copy each LEGACY_FILES entry from og_data_dir to persona_dir/legacy/.
 
     Args:
         og_data_dir: The OG NellBrain `data/` directory (where memories_v2.json lives).
         persona_dir: The new framework persona dir (where memories.db will live).
+        unread: gets every file that could not be copied; the others are still copied.
 
     Returns:
         (preserved, missing, integrity_issues) — three lists.
@@ -87,9 +90,10 @@ def migrate_legacy_files(
             source. Surfaced in the migration report so the operator knows.
 
     Raises:
-        OSError if persona_dir is unwritable (e.g. permissions). Otherwise no
-        exceptions; missing OG files are silently counted in `missing`.
+        OSError if the legacy folder cannot be made. Otherwise no exceptions;
+        missing OG files are silently counted in `missing`.
     """
+    unread = [] if unread is None else unread
     legacy_dir = persona_dir / "legacy"
     legacy_dir.mkdir(parents=True, exist_ok=True)
 
@@ -104,12 +108,16 @@ def migrate_legacy_files(
         dest = legacy_dir / name
         # Atomic copy through the shared bytes writer (a unique temp, fsync, one retried replace) so a torn
         # read/write doesn't leave a half-copied legacy artifact (years-deep biographical data).
-        src_bytes = src.read_bytes()
-        save_bytes_atomic(dest, src_bytes)
-        # Integrity diagnostic: hash both. Same-byte-content is the normal
-        # case; a mismatch implicates the copy itself (FS short-read,
-        # disk-full mid-write, etc.) — not the source's design intent.
-        dest_bytes = dest.read_bytes()
+        try:
+            src_bytes = src.read_bytes()
+            save_bytes_atomic(dest, src_bytes)
+            # Integrity diagnostic: hash both. Same-byte-content is the normal
+            # case; a mismatch implicates the copy itself (FS short-read,
+            # disk-full mid-write, etc.) — not the source's design intent.
+            dest_bytes = dest.read_bytes()
+        except OSError as exc:
+            unread.append(left_out(src, exc))
+            continue
         if len(dest_bytes) != len(src_bytes) or dest_bytes != src_bytes:
             integrity_issues.append(
                 LegacyIntegrityIssue(

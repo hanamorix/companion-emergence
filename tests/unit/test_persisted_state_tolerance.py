@@ -6,7 +6,7 @@ reads back through the real reader. See brain/state_compat.py for the rule."""
 from __future__ import annotations
 
 import json
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -98,8 +98,9 @@ def test_felt_time_anchors_and_pressure(tmp_path):
     arc = Anchor(type="arc", ts="2026-09-25T00:00:00+00:00", label="an arc",
                  source_ref="growth.log.jsonl:2", event_type="arc_opened")
     counters = PressureCounters(heartbeats=2, chat_turns=3, reflex_firings=1, wall_clock_s=9.0)
-    data["anchors"] = {"dream": {**asdict(anchor), **FUTURE}}
-    data["arc_anchors"] = [{**asdict(arc), **FUTURE}]
+    saved = {name: value for name, value in asdict(anchor).items() if name != "extra"}  # as the app writes one
+    data["anchors"] = {"dream": {**saved, **FUTURE}}
+    data["arc_anchors"] = [{**{n: v for n, v in asdict(arc).items() if n != "extra"}, **FUTURE}]
     data["pressure"] = {**asdict(counters), **FUTURE}
     data["horizon_pressure"] = {"day": {"counters": {**asdict(counters), **FUTURE},
                                         "prev_counters": {**asdict(counters), **FUTURE},
@@ -107,8 +108,8 @@ def test_felt_time_anchors_and_pressure(tmp_path):
     path.write_text(json.dumps(data), encoding="utf-8")
 
     state, _ = load_or_recover(tmp_path)
-    assert state.anchors["dream"] == anchor
-    assert state.arc_anchors == [arc]
+    assert state.anchors["dream"] == replace(anchor, extra=FUTURE)  # an anchor keeps what it does not know (#838)
+    assert state.arc_anchors == [replace(arc, extra=FUTURE)]
     assert state.pressure == counters
     assert state.horizon_pressure["day"].counters == counters
     assert state.horizon_pressure["day"].prev_counters == counters

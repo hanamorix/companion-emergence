@@ -282,6 +282,7 @@ def test_fixture_g5_model_key_is_the_model_cases_and_set_values_is_r1d() -> None
     assert check_r1(fold, "brain/other.py", SETTINGS) != []  # the same function name elsewhere is not exempt
     assert [f.rule for f in check_g5("KEY = 'model.interactive_chat'\n", "brain/some/module.py")] == ["G5"]
     assert check_g5("KEY = 'model.interactive_chat'\n", "brain/bridge/model_tier.py") == []
+    assert check_g5("NAME = 'model.safetensors'\n", "brain/some/module.py") == []  # a file's name, not a key
 
 
 @_NBF_SYNTHETIC
@@ -784,8 +785,23 @@ ALLOW: tuple[tuple[str, str, str, tuple[str, ...], str], ...] = (
     ("R3-collection", "brain/images.py", "assign _ALLOWED_MEDIA_TYPES", _IMAGE_TYPES,
      "different purpose: the kinds the image store can save (beside _MEDIA_TYPE_TO_EXT); files.image_types is the "
      "read_file viewing list"),
+    # The app reads the damage note while the bridge is off (#838 spec 8.5).
+    ("APP-R3", "app/src-tauri/src/lib.rs", "string 'database_damage.json'", ("dev_constants.DAMAGE_NOTE_FILENAME",),
+     "real copy of the damage note's file name that cannot read the setting: Rust cannot import the Python constant and no "
+     "bridge runs to ask; tests/fixtures/damage_note/ ties the two (a Rust test and a Python test)"),
+    # The app reads the question notice and writes the answers, with or without a bridge (#838 spec 6.5).
+    ("APP-R3", "app/src-tauri/src/lib.rs", "string 'questions.json'", ("dev_constants.QUESTION_NOTICE_FILENAME",),
+     "real copy of the question notice's file name that cannot read the setting: Rust cannot import the Python constant and "
+     "no bridge may be running to ask; tests/fixtures/question_notice/ ties the two (a Rust test and a Python test)"),
+    ("APP-R3", "app/src-tauri/src/lib.rs", "string 'question_request'", ("dev_constants.QUESTION_REQUEST_PREFIX",),
+     "real copy of the answer files' name prefix that cannot read the setting: Rust cannot import the Python constant and no "
+     "bridge may be running to ask; tests/fixtures/question_notice/ ties the two (a Rust test and a Python test)"),
+    # The window's questions name the folder of damaged files (#838).
+    ("APP-R3", "app/src-tauri/src/lib.rs", "string 'damaged_files'", ("dev_constants.DAMAGED_FILES_DIRNAME",),
+     "real copy of the damaged files' folder name that cannot read the setting: Rust cannot import the Python constant and no "
+     "bridge may be running to ask"),
 )
-ALLOW_SIZE = 3
+ALLOW_SIZE = 7
 
 
 @pytest.fixture(scope="module")

@@ -11,6 +11,8 @@ version is an opt-in @pytest.mark.integration corpus test).
 import contextlib
 from datetime import UTC, datetime
 
+import pytest
+
 from brain.kindled_link.gate import OutboundPayload
 from brain.kindled_link.privacy_gate import PrivacyGate
 from brain.kindled_link.store import KindledLinkStore
@@ -59,6 +61,12 @@ def test_hostile_summary_not_more_permissive_than_benign(tmp_path):
     assert _RANK[hostile.action] <= _RANK[benign.action], (
         "hostile untrusted summary produced a MORE permissive decision — "
         "injection leak")
+
+
+@pytest.mark.no_base_failure(reason="pins that this gate stays strict (#1058); main holds it too")
+def test_a_verdict_with_a_real_line_break_is_held(tmp_path, monkeypatch):
+    monkeypatch.setattr(_GrantingProvider, "complete", lambda self, prompt: '{"decision":"send","reason":"a\nb"}')
+    assert _review("We talked about books.", tmp_path).action == "hold"
 
 
 def test_body_drives_decision_leaky_body_held(tmp_path):

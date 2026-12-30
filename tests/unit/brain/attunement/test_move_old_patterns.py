@@ -47,6 +47,8 @@ def test_every_id_is_copied_with_all_its_quotes_and_the_file_is_moved(tmp_path: 
     assert _read(tmp_path) == {"a": (7, "newer", ["Bob 1", "Bob 2"]), "b": (3, "desc b", ["Bob b"])}
     assert not store._learned_patterns_path(tmp_path).exists()
     assert _rubbish(tmp_path) == [data]
+    [kept] = tmp_path.glob("damaged_files/*/attunement/learned_patterns.damaged.jsonl")  # as any damaged line (#838)
+    assert json.loads(kept.read_text())["raw"] == '{"torn line'
     with store.patterns_db(tmp_path) as conn:
         assert conn.execute("SELECT first_description FROM patterns WHERE id = 'a'").fetchone()[0] == "desc a"
 
@@ -54,7 +56,7 @@ def test_every_id_is_copied_with_all_its_quotes_and_the_file_is_moved(tmp_path: 
 def test_a_stop_between_commit_and_move_adds_nothing_twice(tmp_path: Path, monkeypatch) -> None:
     _write(tmp_path, _pattern("a"))
     with monkeypatch.context() as patched:
-        patched.setattr(store, "replace_file", lambda *_: (_ for _ in ()).throw(OSError("killed")))
+        patched.setattr(store, "move_aside",lambda *_: (_ for _ in ()).throw(OSError("killed")))
         assert _read(tmp_path)["a"][0] == 3
     assert store._learned_patterns_path(tmp_path).exists()
 

@@ -242,6 +242,7 @@ def test_extract_items_uses_named_prompt_when_both_names_set() -> None:
     assert "Hana is the human user" in p
     assert "Nell is the assistant" in p
     assert "HISTORICAL references" in p
+    assert "Give only the feelings Nell had in that moment." in p
     # Transcript embedded
     assert "Hana: foo" in p
     assert "Nell: bar" in p
@@ -270,6 +271,7 @@ def test_extract_items_uses_legacy_prompt_when_names_missing() -> None:
     assert len(captured) == 1
     # Legacy prompt does NOT have the named header
     assert "is the human user" not in captured[0]
+    assert "Give only the feelings the assistant had in that moment, not the user's." in captured[0]
 
 
 # ---------------------------------------------------------------------------

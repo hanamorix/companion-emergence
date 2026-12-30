@@ -21,15 +21,25 @@ from brain.attunement.schemas import (
     pattern_id,
 )
 from brain.health.anomaly import BrainIntegrityError
-from brain.health.attempt_heal import _filename_safe_timestamp
-from brain.health.json_io import Recovery, append_jsonl, iter_jsonl_raw, read_json, write_json
+from brain.health.integrity_retry import DATABASE_FAULTS
+from brain.health.json_io import (
+    Recovery,
+    append_jsonl,
+    iter_jsonl_raw,
+    keep_lines_aside,
+    read_json,
+    write_json,
+)
+from brain.health.report import reporting_io_fault
 from brain.state_compat import from_known_fields
+from brain.utils.damaged_files import move_aside
 from brain.utils.file_lock import file_lock
-from brain.utils.file_ops import make_dirs, read_bytes_stat, replace_file, stat_path
+from brain.utils.file_ops import make_dirs, read_bytes_stat, stat_path
 from brain.utils.finite import clamp_nonfinite
 from brain.utils.llm_output import whole_texts
 from brain.utils.log_throttle import warn_throttled
 from brain.utils.sqlite_open import open_store_connection
+from brain.utils.time import _filename_safe_timestamp
 
 log = logging.getLogger(__name__)
 
@@ -55,9 +65,9 @@ def read_current_read(persona_dir: Path) -> CurrentRead | None:
     """Return the latest current-read snapshot, or None if missing/corrupt."""
     # CONTENT: an unreadable file raises (as it always did); a missing or corrupt one is "no snapshot".
     payload = read_json(
-        _current_read_path(persona_dir), default=lambda: None, recover=Recovery.CONTENT, expect=dict
+        _current_read_path(persona_dir), default=dict, recover=Recovery.CONTENT, expect=dict, persona_dir=persona_dir
     )
-    if payload is None:
+    if not payload:
         return None
     try:
         return from_known_fields(CurrentRead, payload)
@@ -170,7 +180,8 @@ def _setup_patterns_db(conn: sqlite3.Connection) -> None:
 
 @contextmanager
 def patterns_db(persona_dir: Path, *, write: bool = False) -> Iterator[sqlite3.Connection]:
-    """A fresh connection to the patterns database for one call, integrity-checked, committed on a normal exit.
+    """A fresh connection to the patterns database for one call, committed on a normal exit. The process's first open checks
+    its integrity (#838).
 
     ``write`` takes the write lock before the first read (``BEGIN IMMEDIATE``), so a read-then-write is one transaction.
     An old pattern file that is still there is moved in first. Never held across a model call. A database that cannot
@@ -178,13 +189,13 @@ def patterns_db(persona_dir: Path, *, write: bool = False) -> Iterator[sqlite3.C
     path = patterns_db_path(persona_dir)
     try:
         make_dirs(path.parent)
-        conn = open_store_connection(path, caller="attunement", integrity_check=True, setup=_setup_patterns_db)
+        conn = open_store_connection(path, caller="attunement", integrity_check=False, setup=_setup_patterns_db)
         with closing(conn), conn:
             _move_old_file(persona_dir, conn)
             if write:
                 conn.execute("BEGIN IMMEDIATE")
             yield conn
-    except (sqlite3.Error, BrainIntegrityError) as exc:
+    except (*DATABASE_FAULTS, BrainIntegrityError) as exc:
         raise OSError(f"patterns database: {exc}") from exc
 
 
@@ -441,15 +452,22 @@ def merge_patterns(persona_dir: Path, first_id: str, second_id: str) -> bool:
     return True
 
 
-def _old_records(path: Path) -> list[tuple[LearnedPattern, str]]:
+def _old_records(path: Path, persona_dir: Path) -> tuple[list[tuple[LearnedPattern, str]], list[tuple[int, str]]]:
     """The old file's patterns, in the order their ids first appear: every field from the id's last valid record, with
     every quote of all its valid records (older ones hold quotes the old cap pushed out), and the first's description.
     A record that cannot be built is left out, as the old reader left it out; a line that cannot be loaded is skipped
-    alone. Half an emoji, which the database refuses, becomes "?"."""
+    alone, and these damaged lines are returned too, for ``keep_lines_aside``. Half an emoji, which the database
+    refuses, becomes "?"."""
     latest: dict[str, LearnedPattern] = {}
     first: dict[str, str] = {}
     quotes: dict[str, list[str]] = {}
-    for _, row in iter_jsonl_raw(path, recover=Recovery.RAISE):  # RAISE: a read fault must not move a part of the file
+    damaged: list[tuple[int, str]] = []
+    # RAISE: a read fault must not move a part of the file
+    lines = iter_jsonl_raw(path, recover=Recovery.RAISE, bad_lines=True, persona_dir=persona_dir)
+    for position, (text, row) in enumerate(lines, start=1):
+        if row is None:
+            damaged.append((position, text))
+            continue
         try:
             pattern = from_known_fields(LearnedPattern, whole_texts(row))
             quotes[pattern.id] = _add_quotes(quotes.get(pattern.id, []), pattern.examples)
@@ -459,7 +477,7 @@ def _old_records(path: Path) -> list[tuple[LearnedPattern, str]]:
         if isinstance(pattern.description, str):  # a null one cannot be stored as the first description
             first.setdefault(pattern.id, pattern.description)
         latest[pattern.id] = pattern
-    return [(replace(p, examples=quotes[pid]), first.get(pid, p.description)) for pid, p in latest.items()]
+    return [(replace(p, examples=quotes[pid]), first.get(pid, p.description)) for pid, p in latest.items()], damaged
 
 
 # What one record of the old file can fail with. A failing database or disk (OperationalError) is not among them.
@@ -520,6 +538,11 @@ def _move_old_file(persona_dir: Path, conn: sqlite3.Connection) -> None:
     """Copy ``learned_patterns.jsonl`` into the database, check it, commit, and only then move the file to the rubbish
     folder ``damaged_files/`` (#854). Never raises: what fails is logged and tried again at the next open.
 
+    A damaged file goes the way of every other (#838): a read fault is reported and noted, and the look at unreadable files
+    restores the file or moves it aside; damaged lines are kept aside with their report before the file moves. That is
+    after the commit, so that a move that keeps failing does not keep them again at every open; a stop between the two
+    loses that report, not the lines, which are in the moved file.
+
     The file's hash is recorded in the same transaction, so a stop between commit and move adds nothing twice. An older
     app run after the move writes a new file, which is added the same way. Accepted: if that older app had also lost its
     backfill state it recounts history and counts are added twice; so is a file changed between a failed or killed move
@@ -531,22 +554,22 @@ def _move_old_file(persona_dir: Path, conn: sqlite3.Connection) -> None:
         with learned_patterns_lock(persona_dir):
             if stat_path(path) is None:  # another open moved it while this one waited
                 return
-            data, _ = read_bytes_stat(path)
+            with reporting_io_fault(persona_dir, path):
+                data, _ = read_bytes_stat(path)
+            damaged: list[tuple[int, str]] = []
             with conn:
                 conn.execute("BEGIN IMMEDIATE")
                 digest = hashlib.sha256(data).hexdigest()
                 if conn.execute("INSERT OR IGNORE INTO imported_files VALUES (?)", (digest,)).rowcount:
-                    _copy_in(conn, _old_records(path))  # the lock keeps the file as `data` was read
-            stamp = _filename_safe_timestamp(datetime.now(UTC))
-            target = persona_dir / dev_constants.DAMAGED_FILES_DIRNAME / stamp / _ATTUNEMENT_DIR / path.name
-            taken = 0
-            while stat_path(target) is not None:  # replace_file overwrites
-                taken += 1
-                target = target.with_name(f"{path.name}-{taken}")
-            make_dirs(target.parent)
-            replace_file(path, target)  # atomic-write: ok -- moves the copied-in pattern file to damaged_files/, a rename of a finished file, not a write
-    except Exception:  # noqa: BLE001 - nothing here may reach the chat
-        warn_throttled(log, "attunement:old_file", "attunement: the old pattern file is not moved; it is tried again")
+                    records, damaged = _old_records(path, persona_dir)  # the lock keeps the file as `data` was read
+                    _copy_in(conn, records)
+            keep_lines_aside(path, persona_dir, damaged)
+            # without `keep_aside_decision`: a file behind a linked folder is refused here, and stays
+            move_aside(path, persona_dir, _filename_safe_timestamp(datetime.now(UTC)))
+    except Exception:  # noqa: BLE001 # json-io: ok -- #854 "The move": nothing here may reach the chat; the reads report a fault
+        warn_throttled(
+            log, "attunement:old_file", "attunement: the old pattern file is not moved; it is tried again", exc_message=False
+        )
 
 
 def validate_grounded(

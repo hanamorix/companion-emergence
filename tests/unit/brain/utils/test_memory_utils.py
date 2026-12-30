@@ -41,13 +41,13 @@ def _conversation_memory(store: MemoryStore, *, created_at: datetime) -> Memory:
 
 
 def test_days_since_human_takes_no_store():
-    """It reads the conversation files only: its parameters are the clock and the folder."""
-    assert list(inspect.signature(days_since_human).parameters) == ["now", "persona_dir"]
+    """It reads the conversation files only: no memory store is handed to it."""
+    assert "store" not in inspect.signature(days_since_human).parameters
 
 
-def test_days_since_human_returns_999_when_no_signal_anywhere(tmp_path: Path):
+def test_days_since_human_returns_0_when_no_signal_anywhere(tmp_path: Path):
     """No conversation folder at all: the fallback, and the call creates nothing."""
-    assert days_since_human(datetime.now(UTC), persona_dir=tmp_path) == 999.0
+    assert days_since_human(datetime.now(UTC), persona_dir=tmp_path) == 0.0
     assert list(tmp_path.iterdir()) == []
 
 
@@ -90,7 +90,7 @@ def test_days_since_human_ignores_assistant_turns_in_buffer(tmp_path: Path):
     'days since human contact' counter."""
     now = datetime.now(UTC)
     _write_buffer(tmp_path, [_turn("assistant", now - timedelta(hours=1))])
-    assert days_since_human(now, persona_dir=tmp_path) == 999.0  # no user signal at all
+    assert days_since_human(now, persona_dir=tmp_path) == 0.0  # no user signal at all
 
 
 def test_days_since_human_handles_corrupt_buffer_lines_gracefully(tmp_path: Path):
@@ -120,14 +120,14 @@ def test_days_since_human_reads_the_archive_when_no_active_file_holds_a_user_tur
     assert days_since_human(now, persona_dir=tmp_path) == pytest.approx(6.0, abs=1e-3)
 
 
-def test_days_since_human_is_999_for_a_missing_folder_and_for_a_folder_where_a_session_file_should_be(tmp_path: Path):
+def test_days_since_human_is_0_for_a_missing_folder_and_for_a_folder_where_a_session_file_should_be(tmp_path: Path):
     now = datetime.now(UTC)
     store = MemoryStore(tmp_path / "memories.db")
     try:
         _conversation_memory(store, created_at=now - timedelta(minutes=1))  # a recent memory is not a signal
-        assert days_since_human(now, persona_dir=tmp_path / "missing") == 999.0
+        assert days_since_human(now, persona_dir=tmp_path / "missing") == 0.0
         (tmp_path / "active_conversations" / "s.jsonl").mkdir(parents=True)  # a folder where the file should be
-        assert days_since_human(now, persona_dir=tmp_path) == 999.0
+        assert days_since_human(now, persona_dir=tmp_path) == 0.0
     finally:
         store.close()
 

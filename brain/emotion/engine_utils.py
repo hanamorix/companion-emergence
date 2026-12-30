@@ -115,6 +115,7 @@ class EmotionState:
     long: Average = field(default_factory=Average)
     last_entry_day: str | None = None
     snapshot: list[SnapshotDay] = field(default_factory=list)
+    extra: dict = field(default_factory=dict)  # saved names this app does not know, written back as read (#838 3.13)
 
 
 @dataclass
@@ -145,6 +146,7 @@ class EngineState:
     queue_line: int = 0
     switch_over_at: datetime | None = None
     rows_through: int | None = None
+    extra: dict = field(default_factory=dict)  # saved names this app does not know, written back as read (#838 3.13)
 
 
 @dataclass(frozen=True)
@@ -202,6 +204,7 @@ def copy_state(state: EngineState) -> EngineState:
                 Average(emotion.long.avg, emotion.long.weight),
                 emotion.last_entry_day,
                 list(emotion.snapshot),
+                emotion.extra,  # never changed in place
             )
             for name, emotion in state.emotions.items()
         },
@@ -304,6 +307,16 @@ def fold_average(average: Average, value: float, w: float) -> None:
     average.weight = weight
 
 
+def age_weights(state: EngineState, until: datetime) -> None:
+    """Age every weight from `last_update` up to `until` (not earlier), which becomes the reference time."""
+    if state.last_update is not None:
+        elapsed = (until - state.last_update).total_seconds() / 3600.0
+        for emotion in state.emotions.values():
+            emotion.short.weight *= decay(elapsed, dev_constants.EMOTION_SHORT_HALF_LIFE_H)
+            emotion.long.weight *= decay(elapsed, dev_constants.EMOTION_LONG_HALF_LIFE_D * 24.0)
+    state.last_update = until
+
+
 def _fold(
     state: EngineState,
     emotion: str,
@@ -324,12 +337,7 @@ def _fold(
     long_hours = dev_constants.EMOTION_LONG_HALF_LIFE_D * 24.0
     if state.last_update is None or at >= state.last_update:
         # In order: the entry ages every weight up to its own time and becomes the reference time.
-        if state.last_update is not None:
-            elapsed = (at - state.last_update).total_seconds() / 3600.0
-            for other in state.emotions.values():
-                other.short.weight *= decay(elapsed, short_hours)
-                other.long.weight *= decay(elapsed, long_hours)
-        state.last_update = at
+        age_weights(state, at)
         w_short = w_long = w
     else:
         # Before the reference time: the entry is pre-aged by its own age and ages nothing else. Both orders store the
@@ -1001,7 +1009,7 @@ def close_days(state: EngineState, t: datetime) -> None:
     state.active_day = today
 
 
-def _rewind_target(state: EngineState, clock: datetime) -> str | None:
+def _rewind_target(state: EngineState, clock: datetime, clock_is_right: bool = False) -> str | None:
     """The open day a rewind to `clock` would set, or None when the rewind is not due or would change nothing (#660)."""
     if state.active_day is None:
         return None
@@ -1010,7 +1018,7 @@ def _rewind_target(state: EngineState, clock: datetime) -> str | None:
         return None
     days = [d.day for e in state.emotions.values() for d in e.snapshot]
     kept = [day for day in days if day <= real]
-    if days and not kept:
+    if days and not kept and not clock_is_right:
         return None  # the clock is earlier than every day she has: more likely a clock wrongly set back than a corrected one
     target = max(real, _add_days(max(kept), 1)) if kept else real
     if target == state.active_day and len(kept) == len(days):
@@ -1023,7 +1031,7 @@ def rewind_due(state: EngineState, clock: datetime) -> bool:
     return _rewind_target(state, clock) is not None
 
 
-def rewind_future_day(state: EngineState, clock: datetime) -> bool:
+def rewind_future_day(state: EngineState, clock: datetime, *, clock_is_right: bool = False) -> bool:
     """Bring the open day back after a clock set forward and then corrected (#660). Pure: mutates `state`, writes nothing.
 
     `clock` must be read while the caller holds the engine lock: only a clock read before a wait for the lock can see a time
@@ -1039,9 +1047,11 @@ def rewind_future_day(state: EngineState, clock: datetime) -> bool:
     Not due when the state has snapshot days and `R` is earlier than all of them: a clock wrongly set back (a dead battery that
     boots to 2020) looks like a corrected one and would drop her whole 30-day history. Accepted edges: a jump of more than 30
     days that ran past a midnight can leave only wrong days, so day closes stay frozen until real time reaches the oldest of
-    them; and a clock wrongly set back to a day she still has snapshots from loses the snapshot days after it.
+    them; and a clock wrongly set back to a day she still has snapshots from loses the snapshot days after it. A caller with
+    other evidence that the clock is right passes `clock_is_right` (a recovery rebuild that takes a feeling from a copy while
+    the state it builds on was not saved ahead of the clock), and then a state whose days are all later than `R` is rewound too.
     """
-    target = _rewind_target(state, clock)
+    target = _rewind_target(state, clock, clock_is_right)
     if target is None:
         return False
     real = day_of(clock)

@@ -20,6 +20,7 @@ from brain.bridge.provider import FakeProvider
 from brain.engines._interests import InterestSet, spawn_interest
 from brain.engines.consolidation import Decision
 from brain.engines.heartbeat import HeartbeatConfig, HeartbeatEngine, HeartbeatState
+from brain.ingest.buffer import ingest_turn
 from brain.memory.hebbian import HebbianMatrix
 from brain.memory.pending import route_write
 from brain.memory.store import Memory, MemoryStore
@@ -189,6 +190,7 @@ def test_research_tangent_becomes_researchable_through_the_heartbeat(
         old = Memory.create_new(content="we talked long ago", memory_type="conversation", domain="us", emotions={})
         old.created_at = datetime.now(UTC) - timedelta(days=3)
         store.create(old)
+        ingest_turn(tmp_path, {"speaker": "user", "text": "hi", "ts": old.created_at.isoformat()})
         _set_last_tick(tmp_path, datetime.now(UTC) - timedelta(hours=1))
         engine = _engine(tmp_path, store, hm, provider)
 

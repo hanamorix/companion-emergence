@@ -166,14 +166,14 @@ def test_read_markdown_rejects_path_traversal_in_id(tmp_path: Path) -> None:
 
 
 def test_write_markdown_atomic_via_save_with_backup(tmp_path: Path) -> None:
-    """Writing twice creates a .bak (existing health/save_with_backup pattern)."""
+    """Writing twice creates a .bak (the shared save's backup chain)."""
     persona_dir = _make_persona(tmp_path)
     w = _sample_work()
     storage.write_markdown(persona_dir, w, content="first version")
     storage.write_markdown(persona_dir, w, content="second version")
 
     # The current write succeeded (whole point); .bak presence is the
-    # save_with_backup pattern's responsibility.
+    # shared save's responsibility.
     main_file = persona_dir / "data" / "works" / "abc123def456.md"
     assert "second version" in main_file.read_text(encoding="utf-8")
 

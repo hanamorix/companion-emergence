@@ -237,7 +237,7 @@ class ToolCall:
             arguments = raw_args
         elif isinstance(raw_args, str):
             try:
-                arguments = json.loads(raw_args)
+                arguments = json.loads(raw_args, strict=False)
             except (ValueError, RecursionError) as exc:  # JSONDecodeError is a ValueError; so is a 5000-digit run
                 raise ValueError(
                     f"ToolCall.from_provider_dict: cannot parse arguments JSON: {_short_repr(raw_args)}"

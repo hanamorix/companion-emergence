@@ -10,13 +10,16 @@ from __future__ import annotations
 import sys
 from collections.abc import Iterable
 
-# A trailing "/" is a folder. The two outside app/src-tauri are read by Rust tests (include_str! of
-# app/src/brainRecovery.ts in brain_update.rs; the bridge_stop_tests fixtures in lib.rs) —
-# tests/unit/scripts/test_ci_touches_rust.py fails if another include_str!/include_bytes! reaches outside unlisted.
+# A trailing "/" is a folder. Those outside app/src-tauri are read by Rust tests (include_str! of
+# app/src/brainRecovery.ts in brain_update.rs; the fixtures of bridge_stop_tests, damage_note_tests and
+# question_notice_tests in lib.rs) —
+# tests/unit/scripts/test_ci_touches_rust.py fails if another read from outside is unlisted.
 RUST_INPUTS = (
     "app/src-tauri/",
     "app/src/brainRecovery.ts",
     "tests/fixtures/bridge_watcher_files/",
+    "tests/fixtures/damage_note/",
+    "tests/fixtures/question_notice/",
     ".github/workflows/test.yml",
 )
 

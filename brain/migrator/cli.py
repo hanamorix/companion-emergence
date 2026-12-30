@@ -5,19 +5,35 @@ from __future__ import annotations
 import argparse
 import json
 import os
-import shutil
+import sqlite3
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
 
-from brain import process_identity
+from brain import dev_constants, process_identity
 from brain.emotion import vocabulary as _vocabulary
 from brain.emotion import vocabulary_file
 from brain.health.json_io import write_json
 from brain.memory.hebbian import HebbianMatrix
 from brain.memory.store import MemoryStore
-from brain.migrator.install_swap import PersonaInUseError, install_over, refuse_if_in_use
+from brain.migrator.install_swap import (
+    OutputRefused,
+    PersonaInUseError,
+    install_build,
+    install_over,
+    output_build,
+    refuse_input_overlap,
+    refuse_install_over,
+    refuse_output,
+)
+from brain.migrator.left_out import (
+    ImportStopped,
+    LeftOut,
+    dropped_entries,
+    left_out,
+    stops_import,
+)
 from brain.migrator.og import FileManifest, OGReader
 from brain.migrator.og_interests import extract_interests_from_og, extract_soul_names_best_effort
 from brain.migrator.og_journal_dna import migrate_creative_dna, migrate_journal_memories
@@ -31,8 +47,6 @@ from brain.migrator.report import MigrationReport, format_report, write_source_m
 from brain.migrator.transform import SkippedMemory, transform_memory
 from brain.paths import get_persona_dir
 from brain.utils.atomic_write import save_with_backup_text
-
-_MIGRATOR_MARKER_FILES = frozenset({"migration-report.md", "source-manifest.json", "memories.db"})
 
 
 def _migrate_lock_path(target: Path) -> Path:
@@ -123,10 +137,14 @@ def run_migrate(args: MigrateArgs) -> MigrationReport:
     # itself; for --install-as it's the final persona dir (NOT the .new
     # working dir, since that gets rmtree'd inside the lock-held region).
     if args.output_dir is not None:
+        # Resolved once (`--output .` too), and every refusal comes before the migrate lock, a file beside the folder.
+        args = replace(args, output_dir=args.output_dir.resolve())
+        refuse_output(args.output_dir, args.input_dir, args.force)
         lock_target = args.output_dir
     else:
         assert args.install_as is not None
         lock_target = get_persona_dir(args.install_as)
+        refuse_input_overlap(args.input_dir, lock_target)
     lock_path = _migrate_lock_path(lock_target)
     lock_fd = _acquire_migrate_lock(lock_path)
     # The migrator is the vocabulary owner for its run (#801 section 9, SV8): no bridge serves the new work folder, so the store's
@@ -135,47 +153,35 @@ def run_migrate(args: MigrateArgs) -> MigrationReport:
     was_owner = _vocabulary.is_bridge_owner()
     _vocabulary.set_bridge_owner(True)
     try:
-        return _run_migrate_locked(args, reader)
+        if args.output_dir is None:
+            refuse_install_over(lock_target, args.force)  # before any work
+        with output_build(args.output_dir) if args.output_dir is not None else install_build(lock_target) as build:
+            report = _run_migrate_locked(args, reader, build)
+        print(format_report(report))  # after the swap: a refused run prints only its refusal (#754 review)
+        return report
     finally:
         _vocabulary.set_bridge_owner(was_owner)
         _release_migrate_lock(lock_path, lock_fd)
 
 
-def _run_migrate_locked(args: MigrateArgs, reader: OGReader) -> MigrationReport:
-    """Migration body — runs under the migrate lock."""
-    # Determine the write directory.
-    if args.output_dir is not None:
-        work_dir = args.output_dir
-        _ensure_clobber_safe(work_dir, args.force, kind="output directory")
-        work_dir.mkdir(parents=True, exist_ok=True)
-        finalise_target: Path | None = None
-    else:
-        assert args.install_as is not None
-        final_dir = get_persona_dir(args.install_as)
-        if final_dir.exists() and not args.force:
-            raise FileExistsError(
-                f"Persona directory already exists: {final_dir}. "
-                "Pass --force to back up and overwrite."
-            )
-        refuse_if_in_use(final_dir)  # #754: before any work; install_over checks again at the swap
-        # Write to <name>.new alongside the final dir for atomic rename.
-        work_dir = final_dir.with_name(f"{args.install_as}.new")
-        if work_dir.exists():
-            shutil.rmtree(work_dir)
-        work_dir.mkdir(parents=True)
-        finalise_target = final_dir
+def _run_migrate_locked(args: MigrateArgs, reader: OGReader, work_dir: Path) -> MigrationReport:
+    """Migration body — runs under the migrate lock and writes into ``work_dir``, a new, empty build folder."""
+    finalise_target = None if args.install_as is None else get_persona_dir(args.install_as)
 
     started = time.monotonic()
+    not_read: list[LeftOut] = []
 
-    og_memories = reader.read_memories()
+    memories_path = args.input_dir / "memories_v2.json"
+    with stops_import(memories_path):
+        og_memories = reader.read_memories()
 
     # ---- vocabulary (written BEFORE the memories) ----
     # One of the two noted exceptions to "only the bridge writes her vocabulary" (#801 section 9; the other is the rebuild step in
     # brain/cli.py). The migrator acts as the owner of this work folder: a fresh `<name>.new` (the install path refused a persona in
-    # use before any work) or a cleared `--output` folder, which no bridge serves. It writes the new persona's first vocabulary file
+    # use before any work) or the new folder of an `--output` run, which no bridge serves. It writes the new persona's first vocabulary file
     # through the shared function, so the memories created below are checked against that file and a new name is added, not
-    # discarded. The folder is always empty here (`_ensure_clobber_safe` clears an `--output` folder under `--force`, and `<name>.new`
-    # is removed and re-created), so the file never exists yet. `add` writes no file when no name is accepted (a source with only
+    # discarded. The folder is always empty here (`output_build` or `install_build` made it
+    # new), so the file never exists yet. `add` writes no file when no name is accepted (a source with only
     # core feelings), and refuses core feelings, which the framework holds.
     # `vocabulary_emotions_migrated` counts the entries written (0 when the file could not be written; the entries that were written
     # when only some names failed).
@@ -190,13 +196,15 @@ def _run_migrate_locked(args: MigrateArgs, reader: OGReader) -> MigrationReport:
         results = vocabulary_file.add(
             vocab_target,
             [(entry["name"], {k: v for k, v in entry.items() if k != "name"}) for entry in vocab_entries],
+            persona_dir=work_dir,
         )
         failed = [r.raw for r in results if r.outcome == "cannot_write"]
         if failed:
-            vocabulary_skipped_reason = f"migrate_error: the vocabulary file could not be written ({len(failed)} names)"
+            noun = "name" if len(failed) == 1 else "names"
+            vocabulary_skipped_reason = f"could not be converted: the vocabulary file could not be written ({len(failed)} {noun})"
         vocabulary_emotions_migrated = sum(1 for r in results if r.changed)  # what was written, whatever else failed
     except (OSError, json.JSONDecodeError, ValueError) as exc:
-        vocabulary_skipped_reason = f"migrate_error: {exc}"
+        vocabulary_skipped_reason = f"could not be converted: {exc}"
 
     # ---- memories ----
     # try/finally around store.close() so a mid-loop exception on disk-backed
@@ -210,7 +218,9 @@ def _run_migrate_locked(args: MigrateArgs, reader: OGReader) -> MigrationReport:
             # Checked here, once, by the store's owner-side check (this process is the owner for the run, `run_migrate`): the check runs
             # inside `transform_memory`, before the legacy importance is derived (from the kept feelings) and before the duplicate-id
             # skip below, which therefore still costs its one check.
-            mem, sk = transform_memory(og_mem, checked=store.checked)
+            # A record that is not an object, or holds a value that cannot be converted, is not the store's fault.
+            with stops_import(memories_path, (AttributeError, TypeError, ValueError, OverflowError)):
+                mem, sk = transform_memory(og_mem, checked=store.checked)
             if sk is not None:
                 skipped.append(sk)
                 continue
@@ -228,10 +238,13 @@ def _run_migrate_locked(args: MigrateArgs, reader: OGReader) -> MigrationReport:
             seen_ids.add(mem.id)
             # The names were checked in `transform_memory` above (the importance is derived from what the check keeps), so the store
             # does not run the check a second time: one check per memory, on every path.
-            store.create(mem, fold=False, check_names=False)
+            with stops_import(memories_path, UnicodeError):  # a lone surrogate in the text cannot be stored
+                store.create(mem, fold=False, check_names=False)
             migrated_count += 1
     finally:
         store.close()
+    # A memory id that is there twice is left out on purpose.
+    not_read += dropped_entries(memories_path, [s.reason for s in skipped if s.reason != "duplicate_id"])
 
     # ---- hebbian ----
     hebbian = HebbianMatrix(db_path=work_dir / "hebbian.db")
@@ -261,15 +274,20 @@ def _run_migrate_locked(args: MigrateArgs, reader: OGReader) -> MigrationReport:
         if reflex_arcs_target.exists() and not args.force:
             reflex_arcs_skipped_reason = "existing_file_not_overwritten"
         else:
-            try:
-                og_arcs = migrate_reflex_arcs(
-                    persona_dir=work_dir,
-                    og_reflex_engine_path=og_reflex_path,
-                    force=args.force,
-                )
-                reflex_arcs_migrated = len(og_arcs)
-            except (OSError, json.JSONDecodeError, ValueError) as exc:
-                reflex_arcs_skipped_reason = f"extract_error: {exc}"
+            dropped: list[str] = []
+            with stops_import(og_reflex_path):  # a file that does not parse (SyntaxError) stops the import (3.12)
+                try:
+                    og_arcs = migrate_reflex_arcs(
+                        persona_dir=work_dir,
+                        og_reflex_engine_path=og_reflex_path,
+                        force=args.force,
+                        dropped=dropped,
+                    )
+                    reflex_arcs_migrated = len(og_arcs)
+                except (OSError, ValueError) as exc:
+                    reflex_arcs_skipped_reason = f"could not be read from the old app: {exc}"
+                    not_read.append(left_out(og_reflex_path, exc))
+            not_read += dropped_entries(og_reflex_path, dropped)
     else:
         reflex_arcs_skipped_reason = "og_reflex_engine_py_not_found"
 
@@ -288,13 +306,23 @@ def _run_migrate_locked(args: MigrateArgs, reader: OGReader) -> MigrationReport:
         if interests_target.exists() and not args.force:
             interests_skipped_reason = "existing_file_not_overwritten"
         else:
+            dropped = []
             try:
                 soul_names = extract_soul_names_best_effort(args.input_dir)
-                og_interests = extract_interests_from_og(og_interests_path, soul_names=soul_names)
-                write_json(interests_target, {"version": 1, "interests": og_interests}, fsync=False)
+                og_interests = extract_interests_from_og(og_interests_path, soul_names=soul_names, dropped=dropped)
+                # One chain per file: the interests file's other writers keep one (#838 spec 7.2).
+                write_json(
+                    interests_target,
+                    {"version": 1, "interests": og_interests},
+                    fsync=False,
+                    backups=dev_constants.BACKUP_COPIES,
+                    persona_dir=work_dir,
+                )
                 interests_migrated = len(og_interests)
-            except (OSError, json.JSONDecodeError, ValueError) as exc:
-                interests_skipped_reason = f"migrate_error: {exc}"
+            except Exception as exc:  # noqa: BLE001 — skipped and named, whatever the file holds (3.12)
+                interests_skipped_reason = f"could not be converted: {exc}"
+                not_read.append(left_out(og_interests_path, exc))
+            not_read += dropped_entries(og_interests_path, dropped)
     else:
         interests_skipped_reason = "og_nell_interests_json_not_found"
 
@@ -311,28 +339,42 @@ def _run_migrate_locked(args: MigrateArgs, reader: OGReader) -> MigrationReport:
     if soul_db_path.exists() and not args.force:
         crystallizations_skipped_reason = "existing_file_not_overwritten"
     else:
-        soul_crystals, soul_skipped = extract_crystallizations_from_og(args.input_dir)
+        soul_path = args.input_dir / "nell_soul.json"
+        with stops_import(soul_path):
+            soul_crystals, soul_skipped = extract_crystallizations_from_og(args.input_dir)
+        # A revoked entry is left out on purpose.
+        dropped = [s["reason"] for s in soul_skipped if s["reason"] != "revoked"]
         soul_store = SoulStore(db_path=soul_db_path)
         try:
             for crystal in soul_crystals:
-                soul_store.create(crystal)
-            crystallizations_migrated = len(soul_crystals)
+                try:
+                    with stops_import(soul_path, UnicodeError):  # a lone surrogate in the text cannot be stored
+                        soul_store.create(crystal)
+                except sqlite3.IntegrityError:
+                    dropped.append("the same entry twice")
+                    continue
+                crystallizations_migrated += 1
         finally:
             soul_store.close()
-        # soul_skipped entries are logged by og_soul's module-level logger if desired
+        not_read += dropped_entries(soul_path, dropped)
 
     # ---- creative_dna ----
     creative_dna_migrated = False
     creative_dna_skipped_reason: str | None = None
+    creative_dna_path = args.input_dir.parent / "data" / "nell_creative_dna.json"
+    dropped = []
     try:
         creative_dna_migrated = migrate_creative_dna(
             persona_dir=work_dir,
             og_root=args.input_dir.parent,
+            dropped=dropped,
         )
         if not creative_dna_migrated:
             creative_dna_skipped_reason = "og file not present"
-    except (OSError, json.JSONDecodeError, ValueError) as exc:
-        creative_dna_skipped_reason = f"migrate_error: {exc}"
+    except Exception as exc:  # noqa: BLE001 — skipped and named, whatever the file holds (3.12)
+        creative_dna_skipped_reason = f"could not be converted: {exc}"
+        not_read.append(left_out(creative_dna_path, exc))
+    not_read += dropped_entries(creative_dna_path, dropped)
 
     # ---- journal memories (reflex_journal -> journal_entry retag) ----
     journal_memories_retagged = 0
@@ -344,7 +386,7 @@ def _run_migrate_locked(args: MigrateArgs, reader: OGReader) -> MigrationReport:
             store=journal_store,
         )
     except (OSError, json.JSONDecodeError, ValueError) as exc:
-        journal_memories_skipped_reason = f"migrate_error: {exc}"
+        journal_memories_skipped_reason = f"could not be converted: {exc}"
     finally:
         journal_store.close()
 
@@ -357,6 +399,7 @@ def _run_migrate_locked(args: MigrateArgs, reader: OGReader) -> MigrationReport:
         preserved, missing, integrity_issues = migrate_legacy_files(
             og_data_dir=args.input_dir,
             persona_dir=work_dir,
+            unread=not_read,
         )
         legacy_files_preserved = len(preserved)
         legacy_files_missing = len(missing)
@@ -369,32 +412,43 @@ def _run_migrate_locked(args: MigrateArgs, reader: OGReader) -> MigrationReport:
             for i in integrity_issues
         ]
     except (OSError, json.JSONDecodeError, ValueError) as exc:
-        legacy_skipped_reason = f"copy_error: {exc}"
+        legacy_skipped_reason = f"could not be copied: {exc}"
+        not_read.append(left_out(args.input_dir, exc))
 
     # ---- soul_candidates schema migration ----
     soul_candidates_migrated = 0
     soul_candidates_skipped_missing_memory_id = 0
     soul_candidates_skipped_reason: str | None = None
+    soul_candidates_path = args.input_dir / "soul_candidates.jsonl"
+    dropped = []
     try:
         sc_migrated, sc_skipped = migrate_soul_candidates(
             og_data_dir=args.input_dir,
             persona_dir=work_dir,
+            dropped=dropped,
         )
         soul_candidates_migrated = sc_migrated
         soul_candidates_skipped_missing_memory_id = sc_skipped
-    except (OSError, json.JSONDecodeError, ValueError) as exc:
-        soul_candidates_skipped_reason = f"migrate_error: {exc}"
+    except Exception as exc:  # noqa: BLE001 — skipped and named, whatever the file holds (3.12)
+        soul_candidates_skipped_reason = f"could not be converted: {exc}"
+        not_read.append(left_out(soul_candidates_path, exc))
+    not_read += dropped_entries(soul_candidates_path, dropped)
 
     # ---- reflex_log schema migration ----
     reflex_log_fires_migrated = 0
     reflex_log_skipped_reason: str | None = None
+    reflex_log_path = args.input_dir / "nell_reflex_log.json"
+    dropped = []
     try:
         reflex_log_fires_migrated = migrate_reflex_log(
             og_data_dir=args.input_dir,
             persona_dir=work_dir,
+            dropped=dropped,
         )
-    except (OSError, json.JSONDecodeError, ValueError) as exc:
-        reflex_log_skipped_reason = f"migrate_error: {exc}"
+    except Exception as exc:  # noqa: BLE001 — skipped and named, whatever the file holds (3.12)
+        reflex_log_skipped_reason = f"could not be converted: {exc}"
+        not_read.append(left_out(reflex_log_path, exc))
+    not_read += dropped_entries(reflex_log_path, dropped)
 
     elapsed = time.monotonic() - started
 
@@ -403,7 +457,7 @@ def _run_migrate_locked(args: MigrateArgs, reader: OGReader) -> MigrationReport:
     _verify_sources_unchanged(args.input_dir, manifest)
 
     # ---- report + manifest artefacts ----
-    inspect_cmds = _inspect_cmds(work_dir) if args.output_dir is not None else []
+    inspect_cmds = _inspect_cmds(args.output_dir) if args.output_dir is not None else []
     install_cmd = _install_cmd(args.input_dir) if args.output_dir is not None else ""
     report = MigrationReport(
         memories_migrated=migrated_count,
@@ -437,53 +491,21 @@ def _run_migrate_locked(args: MigrateArgs, reader: OGReader) -> MigrationReport:
         reflex_log_skipped_reason=reflex_log_skipped_reason,
         bytes_copied=0,
         source_kind="nellbrain",
+        left_out=not_read,
+        output_run=args.output_dir is not None,
     )
-    write_source_manifest(work_dir / "source-manifest.json", manifest)
+    write_source_manifest(work_dir / "source-manifest.json", manifest, persona_dir=work_dir)
     report_text = format_report(report)
     # Atomic write: a SIGINT between print() and a torn write_text would leave
     # a half-written migration-report.md and the operator wouldn't know the
     # SQLite DBs already committed successfully.
-    save_with_backup_text(work_dir / "migration-report.md", report_text)
+    save_with_backup_text(work_dir / "migration-report.md", report_text, persona_dir=work_dir)
 
     # ---- finalise install-as: back up the live folder and rename the build in, under the start lock ----
     if finalise_target is not None:
         install_over(finalise_target, work_dir)  # #754: takes the start lock; raises PersonaInUseError while it is held
 
-    print(report_text)  # after the swap: a refused install prints only its refusal (#754 review)
     return report
-
-
-def _ensure_clobber_safe(path: Path, force: bool, kind: str) -> None:
-    """Refuse to clobber a non-empty dir without --force, and even with --force
-    refuse to clobber a directory that doesn't look like a prior migration
-    target (no migration-report.md / source-manifest.json / memories.db).
-
-    `kind` is a short noun phrase used in the error message (e.g.
-    "output directory"). Lowercase by contract — the function uppercases
-    the first character only, so mid-word capitalization is preserved.
-    """
-    label = kind[:1].upper() + kind[1:] if kind else kind
-    if not path.exists():
-        return
-    if not any(path.iterdir()):
-        return  # empty dir is safe to use
-    if not force:
-        raise FileExistsError(f"{label} is non-empty: {path}. Pass --force to overwrite.")
-    # --force: only clobber if the directory looks like a prior migration target
-    has_marker = any((path / m).exists() for m in _MIGRATOR_MARKER_FILES)
-    if not has_marker:
-        raise FileExistsError(
-            f"{label} {path} is not empty and does not contain any of "
-            f"{sorted(_MIGRATOR_MARKER_FILES)} — refusing to clobber an "
-            f"unrelated directory even with --force. Choose a different "
-            f"output path or remove the directory first."
-        )
-    # --force + has marker: safe to clobber
-    for child in path.iterdir():
-        if child.is_dir():
-            shutil.rmtree(child)
-        else:
-            child.unlink()
 
 
 def _verify_sources_unchanged(og_dir: Path, manifest: list[FileManifest]) -> None:
@@ -524,8 +546,9 @@ def _inspect_cmds(work_dir: Path) -> list[str]:
     ]
 
 
-def _install_cmd(input_dir: Path) -> str:
-    return f"uv run nell migrate --input {input_dir} --install-as <persona-name>"
+def _install_cmd(input_dir: Path, source: str | None = None) -> str:
+    named = "" if source is None else f"--source {source} "  # none: the default source, the old app
+    return f"uv run nell migrate {named}--input {input_dir} --install-as <persona-name>"
 
 
 def build_parser(subparsers: argparse._SubParsersAction | None = None) -> argparse.ArgumentParser:
@@ -611,19 +634,20 @@ def _dispatch(args: argparse.Namespace) -> int:
     """Argparse-compatible handler: convert Namespace → run the right
     migrator for the chosen ``--source`` (nellbrain or emergence-kit).
 
-    A forced install over a persona in use (#754) is refused with its plain message and exit 1, not a traceback.
+    A forced install over a persona in use (#754), a source that stops the import and a run refused for where it would write
+    (#838 3.12) end with their plain message and exit 1, not a traceback.
     """
     import sys as _sys
 
     try:
         return _dispatch_source(args)
-    except PersonaInUseError as exc:
+    except (PersonaInUseError, ImportStopped, OutputRefused) as exc:
         print(exc, file=_sys.stderr)
         return 1
 
 
 def _dispatch_source(args: argparse.Namespace) -> int:
-    """Run the migrator for ``args.source``; `_dispatch` turns a refused install into exit 1."""
+    """Run the migrator for ``args.source``; `_dispatch` turns a refused install or a stopped import into exit 1."""
     import sys as _sys
 
     emit_json = getattr(args, "json", False) or not _sys.stdout.isatty()
