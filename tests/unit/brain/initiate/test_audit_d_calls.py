@@ -55,7 +55,7 @@ def test_make_d_call_id_sortable():
     now = datetime(2026, 5, 12, 10, 0, 0, tzinfo=UTC)
     ident = make_d_call_id(now)
     assert ident.startswith("dc_2026-05-12T10-00-00_")
-    assert len(ident) == len("dc_2026-05-12T10-00-00_") + 4  # 2 hex bytes = 4 chars
+    assert len(ident) == len("dc_2026-05-12T10-00-00_") + 8  # one tick can write two rows in the same second (#1057)
 
 
 def test_append_d_call_row_and_read(tmp_path):
