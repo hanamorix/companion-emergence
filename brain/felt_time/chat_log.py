@@ -9,8 +9,7 @@ import logging
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
-from brain.health.json_io import append_jsonl
-from brain.health.jsonl_reader import iter_jsonl_skipping_corrupt
+from brain.health.json_io import Recovery, append_jsonl, iter_jsonl
 from brain.health.log_rotation import trim_jsonl_by_age
 
 log = logging.getLogger(__name__)
@@ -108,7 +107,7 @@ def count_chat_turns_since(persona_dir: Path, since_iso: str) -> int:
 
 def _read_entries(log_path: Path) -> list[dict]:
     entries: list[dict] = []
-    for raw in iter_jsonl_skipping_corrupt(log_path):
+    for raw in iter_jsonl(log_path, recover=Recovery.RAISE, persona_dir=log_path.parent):
         try:
             entries.append({"ts": datetime.fromisoformat(raw["ts"]), "turns": float(raw.get("turns", 0))})
         except (KeyError, ValueError, TypeError):

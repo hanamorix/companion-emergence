@@ -181,9 +181,9 @@ def _blocked_while_locked(path: Path, call, monkeypatch: pytest.MonkeyPatch) -> 
     loaded = threading.Event()
     real_load = InterestSet.load
 
-    def spy(cls, p, *, default_path):  # noqa: ANN001
+    def spy(cls, p, **kw):  # noqa: ANN001
         loaded.set()
-        return real_load(p, default_path=default_path)
+        return real_load(p, **kw)
 
     monkeypatch.setattr(InterestSet, "load", classmethod(spy))
     done = threading.Event()

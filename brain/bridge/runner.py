@@ -381,6 +381,15 @@ def main(argv: list[str] | None = None) -> int:
     if fd is None:
         return 2  # another starter holds the lock — lose cleanly, no second bridge
     try:
+        from brain.bridge.daemon import _READINESS_BUDGET_S, _stopped_for_repair
+        from brain.health.unreadable import start_look
+
+        # Before the bridge reads anything (#838 6.5); skipped when the start command that spawned this has looked.
+        if _stopped_for_repair(args.persona_dir):  # the note comes before the answers and the look (8.5)
+            return 0
+        start_look(args.persona_dir, marked_within_s=_READINESS_BUDGET_S)
+        if _stopped_for_repair(args.persona_dir):  # a yes the look carried out, or a note written since the start command
+            return 0
         return run_bridge_foreground(
             args.persona_dir,
             client_origin=args.client_origin,

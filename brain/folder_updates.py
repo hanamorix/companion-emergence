@@ -36,7 +36,7 @@ def step_needed(persona_dir: Path) -> bool:
     """An update due, or another number to record? Raises when the folder's entry cannot be read."""
     if APP_NUMBER is None:
         return False
-    folder_number = PersonaConfig.load(persona_dir / "persona_config.json").last_main_number
+    folder_number = PersonaConfig.load(persona_dir / "persona_config.json", persona_dir=persona_dir).last_main_number
     return bool(_due(folder_number)) or folder_number != APP_NUMBER
 
 
@@ -46,7 +46,7 @@ def run_due_updates(persona_dir: Path) -> None:
         return
     path = persona_dir / "persona_config.json"
     try:
-        folder_number = PersonaConfig.load(path).last_main_number
+        folder_number = PersonaConfig.load(path, persona_dir=persona_dir).last_main_number
         from brain.cli import _run_model_migration  # in the function: brain.cli imports this module
 
         # Before any save: a save gives the file a new modified time, which the decision may go by.
@@ -55,10 +55,10 @@ def run_due_updates(persona_dir: Path) -> None:
         for update in _due(folder_number):
             update(persona_dir)
         if stat_path(path) is not None:
-            config = PersonaConfig.load(path)  # read again: an update may have changed it
+            config = PersonaConfig.load(path, persona_dir=persona_dir)  # read again: an update may have changed it
             if config.last_main_number != APP_NUMBER:
                 config.last_main_number = APP_NUMBER
-                config.save(path)
+                config.save(path, persona_dir=persona_dir)
     except Exception:  # noqa: BLE001 - a failed update, read or write must never stop a start or a command
         logger.exception(
             "the one-time updates of %s did not finish; its number was not recorded", persona_dir

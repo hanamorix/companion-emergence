@@ -83,10 +83,15 @@ class SessionEngine:
         # interactive chat always has priority (fail-open: a throttle error must
         # not block, mirroring cli_throttle's own fail-open posture).
         try:
-            if self._throttle.should_yield():
-                return False
+            chatting = self._throttle.should_yield()
         except Exception:  # noqa: BLE001 — fail open, never block on throttle error
-            pass
+            chatting = False
+        # What a peer writes on its old session after a repair is lost, so the first opening since waits only for a reply being
+        # written and for a stop, not for a quiet chat; it calls no model (#838 E1). Accepted (P4): a peer paired after a
+        # repair counts too; a later renewal waits for a quiet chat, and a message on a session we have no key for would be
+        # lost until then (no way to that is known); a peer that does not answer gets one opening per tick, also in a chat.
+        if chatting and not (self._store.awaits_first_session(peer_id) and self._throttle.reply_gate_open()):
+            return False
         if self._store.get_active_session(peer_id) is not None:
             return False
         # cooldown: every ended session must be past its cooldown. Use the store's

@@ -160,6 +160,96 @@ describe("ensureBridgeRunning: a start already under way (#456 review R2-M1)", (
   });
 });
 
+describe("ensureBridgeRunning: a database repair (#838 spec 8.5)", () => {
+  const EXIT_1 = "supervisor start failed (exit 1): refused: damaged, repair pending";
+  const EXIT_2 = "supervisor start failed (exit 2): bridge already starting (lockfile held)";
+  let noted = false;
+  let noteState: string | undefined;
+  let healthy = false;
+
+  /** The start fails with `failure`; the damage note and /health follow `noted`, `noteState` and `healthy`. */
+  function world(failure: string) {
+    mockInvoke.mockImplementation(async (cmd) => {
+      if (cmd === "get_bridge_credentials") return { port: 41001, auth_token: "tok" };
+      if (cmd === "ensure_bridge_running") throw failure;
+      if (cmd === "read_damage_note")
+        return { damage: noted ? { databases: ["memories.db"], state: noteState } : null, ask: [], info: [] };
+      return undefined;
+    });
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => {
+        if (!healthy) throw new TypeError("fetch failed");
+        return new Response(JSON.stringify({ liveness: "ok" }), { status: 200 });
+      }),
+    );
+  }
+
+  beforeEach(async () => {
+    const { resetBridgeCredentialCache } = await import("./bridge");
+    resetBridgeCredentialCache();
+    healthy = false;
+    noteState = undefined;
+    vi.useFakeTimers();
+    vi.stubEnv("DEV", false);
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+    vi.unstubAllEnvs();
+  });
+
+  it("ends the waiting with the start's error once the note says it cannot be read or fixed", async () => {
+    const { ensureBridgeRunning } = await import("./appConfig");
+    world(EXIT_1);
+    noted = true;
+    noteState = "restoring";
+    const caught = ensureBridgeRunning("alice").catch((e) => e);
+    await vi.advanceTimersByTimeAsync(60_000);
+    noteState = "cannot_be_read_or_fixed";
+    await vi.advanceTimersByTimeAsync(60_000);
+    await expect(caught).resolves.toBe(EXIT_1);
+  });
+
+  it.each([
+    ["exit 2 under a note", EXIT_2, true],
+    ["another failure under a note", EXIT_1, true],
+    ["a note written while a start under way is waited for", EXIT_2, false],
+  ])("%s: waits as long as the note stays, then for the bridge", async (_name, failure, notedAtStart) => {
+    const { ensureBridgeRunning } = await import("./appConfig");
+    world(failure);
+    noted = notedAtStart;
+    const settled = vi.fn();
+    const p = ensureBridgeRunning("alice");
+    p.then(settled, settled);
+    await vi.advanceTimersByTimeAsync(1000);
+    noted = true;
+    await vi.advanceTimersByTimeAsync(HEALTH_WAIT_MS * 4);
+    expect(settled).not.toHaveBeenCalled();
+    const probes = vi.mocked(fetch).mock.calls.length;
+    await vi.advanceTimersByTimeAsync(HEALTH_WAIT_MS);
+    expect(vi.mocked(fetch).mock.calls.length).toBe(probes); // while the note is there only the note is read
+    noted = false; // the repair removed the note; its bridge is not answering yet
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(settled).not.toHaveBeenCalled();
+    healthy = true;
+    await vi.advanceTimersByTimeAsync(1000);
+    await expect(p).resolves.toBeUndefined();
+  });
+
+  it("fails with the start's error when the note goes and no bridge answers", async () => {
+    const { ensureBridgeRunning } = await import("./appConfig");
+    world(EXIT_2);
+    noted = true;
+    const caught = ensureBridgeRunning("alice").catch((e) => e);
+    await vi.advanceTimersByTimeAsync(HEALTH_WAIT_MS * 2);
+    noted = false;
+    await vi.advanceTimersByTimeAsync(HEALTH_WAIT_MS * 2);
+    expect(await caught).toBe(EXIT_2);
+  });
+});
+
 describe("ensureBridgeRunning: the engine's start-up progress (HR5 parts 4 and 5)", () => {
   const EXIT_2 = "supervisor start failed (exit 2): bridge already starting (lockfile held)";
   const REC = { phase: "rebuilding", done: 3, total: 9 };

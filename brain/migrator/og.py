@@ -12,6 +12,8 @@ from typing import Any
 
 import numpy as np
 
+from brain.migrator.left_out import stops_import
+
 # M-8 (audit-2 follow-up): tightened from 5*60 to 90.
 #
 # Rationale: OG NellBrain's supervisor wakes every ingest_interval_sec=60
@@ -97,27 +99,30 @@ class OGReader:
         """
         ids_path = self._dir / "connection_matrix_ids.json"
         matrix_path = self._dir / "connection_matrix.npy"
-        ids = self._read_json(ids_path)
-        if not isinstance(ids, list):
-            raise ValueError(f"{ids_path} is not a JSON list")
+        with stops_import(ids_path):
+            ids = self._read_json(ids_path)
+            if not isinstance(ids, list) or not all(isinstance(i, str) for i in ids):
+                raise ValueError(f"{ids_path} is damaged: it should be a list of memory ids and is not")
 
-        matrix = np.load(matrix_path)
-        # np.load doesn't expose its raw bytes, so the manifest entry does a
-        # second read_bytes() for the SHA — asymmetric with the JSON path
-        # which passes the already-read buffer. check_preflight + post-run
-        # re-stat close the TOCTOU window in practice.
-        self._record_manifest(matrix_path)
+        with stops_import(matrix_path):
+            matrix = np.load(matrix_path).astype(float)
+            # np.load doesn't expose its raw bytes, so the manifest entry does a
+            # second read_bytes() for the SHA — asymmetric with the JSON path
+            # which passes the already-read buffer. check_preflight + post-run
+            # re-stat close the TOCTOU window in practice.
+            self._record_manifest(matrix_path)
 
-        if matrix.ndim != 2 or matrix.shape[0] != matrix.shape[1]:
-            raise ValueError(f"{matrix_path}: expected square 2-D matrix, got shape {matrix.shape}")
-        if len(ids) != matrix.shape[0]:
-            raise ValueError(f"id count {len(ids)} does not match matrix dim {matrix.shape[0]}")
+            if matrix.ndim != 2 or matrix.shape[0] != matrix.shape[1]:
+                raise ValueError(f"{matrix_path}: expected square 2-D matrix, got shape {matrix.shape}")
+            if len(ids) != matrix.shape[0]:
+                raise ValueError(f"id count {len(ids)} does not match matrix dim {matrix.shape[0]}")
 
         # Incidentally touch hebbian_state.json so it lands in the manifest,
         # even though its contents are not currently used.
         state_path = self._dir / "hebbian_state.json"
         if state_path.exists():
-            self._read_json(state_path)
+            with stops_import(state_path):
+                self._read_json(state_path)
 
         return ids, matrix
 

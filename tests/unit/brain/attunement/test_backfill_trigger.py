@@ -6,6 +6,12 @@ from pathlib import Path
 
 from brain import dev_constants
 from brain.attunement.backfill import should_run_backfill
+from brain.attunement.feed_source import build_attunement_entries
+from brain.attunement.schemas import Evidence, PatternCandidate
+from brain.attunement.store import BufferTurn, merge_into_learned
+from brain.health import question_notice
+from brain.health.unreadable import run_unreadable_pass
+from tests.unit.brain.health.test_unreadable_838 import Locked, _kept
 
 
 def _seed_buffer(persona_dir: Path, n_turns: int) -> None:
@@ -66,6 +72,29 @@ def test_triggers_when_prior_state_was_deferred(tmp_path: Path):
         "schema_version": dev_constants.ATTUNEMENT_SCHEMA_VERSION,
     }))
     assert should_run_backfill(tmp_path) is True
+
+
+def test_a_state_that_cannot_be_read_does_not_count_the_history_again(tmp_path: Path, monkeypatch):
+    """#838 B73: the look sets the state aside; with patterns learned no pass is due, and nothing new shows in the feed."""
+    monkeypatch.setenv("KINDLED_HOME", str(tmp_path))
+    persona = tmp_path / "personas" / "bob"
+    persona.mkdir(parents=True)
+    _seed_buffer(persona, n_turns=15)
+    state = persona / "attunement" / "backfill_state.json"
+    state.parent.mkdir()
+    state.write_text("{}")
+    seen = PatternCandidate("tone", "dry", "dry", [Evidence(quote="turn 1", turn_id="m-1")])
+    merge_into_learned(persona, [seen], [BufferTurn(id="m-1", content="turn 1")])
+    locked = Locked(monkeypatch)
+    locked.lock(state)
+    question_notice.note(state)
+
+    run_unreadable_pass(persona)
+
+    locked.unlock()
+    assert [k.read_bytes() for k in _kept(persona)] == [b"{}"]
+    assert should_run_backfill(persona) is False
+    assert build_attunement_entries(persona) == []
 
 
 def test_triggers_when_prior_state_is_corrupt(tmp_path: Path):

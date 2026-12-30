@@ -83,18 +83,27 @@ def _checked(version: str, fields: dict) -> BuildIdentity:
 
 def read_main_number(package_dir: Path) -> int | None:
     # Not imported at the top: hatch_build.py loads this module without the app's dependencies.
-    from brain.health.json_io import read_json
+    from brain.health.json_io import JsonFileError, Recovery, read_json
 
-    number = read_json(package_dir / MAIN_NUMBER_FILE, default=lambda: None, expect=int)
+    # RAISE, as for the build stamp: the package's own file is never repaired. A damaged one reads as unknown.
+    try:
+        number = read_json(package_dir / MAIN_NUMBER_FILE, default=lambda: None, recover=Recovery.RAISE, expect=int)  # json-io: ok -- #838 2.1
+    except JsonFileError:  # json-io: ok -- #838 2.1, the install's own file, not a saved one
+        return None
     return number if type(number) is int and number > 0 else None  # type(): `true` is an int too
 
 
 def load(package_dir: Path) -> BuildIdentity:
     """The identity of the ``brain`` package in ``package_dir``: the stamp its build wrote, else git in a checkout."""
     from brain import __version__, dev_constants
-    from brain.health.json_io import read_json
+    from brain.health.json_io import JsonFileError, Recovery, read_json
 
-    stamp = read_json(package_dir / STAMP_FILE, default=dict, expect=dict)
+    # RAISE: the stamp is a file of the installed package, not one the app saved, so a damaged one is never repaired. It reads as
+    # unknown, like a missing one.
+    try:
+        stamp = read_json(package_dir / STAMP_FILE, default=dict, recover=Recovery.RAISE, expect=dict)  # json-io: ok -- #838 2.1
+    except JsonFileError:  # json-io: ok -- #838 2.1, the install's own stamp, not a saved file
+        stamp = {}
     fields = stamp or read_checkout(package_dir.parent, dev_constants.BUILD_IDENTITY_GIT_TIMEOUT_S)
     return _checked(__version__, {**fields, "main_number": read_main_number(package_dir)})
 
@@ -119,5 +128,5 @@ def recent_starts(persona_dir: Path, n: int) -> list[tuple[str, BuildIdentity]]:
     """The last ``n`` recorded bridge starts, oldest first: (start time, build). `nell status` prints them."""
     from brain.health.json_io import read_jsonl_tail
 
-    rows = read_jsonl_tail(persona_dir / STARTS_FILE, n)
+    rows = read_jsonl_tail(persona_dir / STARTS_FILE, n, persona_dir=persona_dir)
     return [(str(row.get("at", "unknown")), _checked(str(row.get("version", "unknown")), row)) for row in rows]

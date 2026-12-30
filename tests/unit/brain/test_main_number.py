@@ -14,12 +14,13 @@ from brain.persona_config import PersonaConfig
 )
 def test_only_a_whole_number_above_0_counts(tmp_path: Path, written: str | None, number: int | None) -> None:
     config = tmp_path / "persona_config.json"
-    config.write_text("{}" if written is None else f'{{"last_main_number": {written}}}', encoding="utf-8")
+    entry = "" if written is None else f', "last_main_number": {written}'
+    config.write_text(f'{{"provider": "fake", "searcher": "noop"{entry}}}', encoding="utf-8")
     if written is not None:
         (tmp_path / MAIN_NUMBER_FILE).write_text(written, encoding="utf-8")
     assert read_main_number(tmp_path) == number
-    PersonaConfig.load(config).save(config)
-    assert PersonaConfig.load(config).last_main_number == (number or 0)
+    PersonaConfig.load(config, persona_dir=tmp_path).save(config, persona_dir=tmp_path)
+    assert PersonaConfig.load(config, persona_dir=tmp_path).last_main_number == (number or 0)
 
 
 def test_the_tree_holds_a_number() -> None:

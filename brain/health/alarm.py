@@ -5,6 +5,7 @@ from __future__ import annotations
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
+from brain import dev_constants
 from brain.emotion.vocabulary import VOCABULARY_FILENAME
 from brain.health.anomaly import AlarmEntry
 from brain.health.json_io import Recovery, iter_jsonl, read_jsonl_tail
@@ -26,14 +27,17 @@ WINDOW_DAYS = 7
 RECURRING_THRESHOLD = 6
 
 # The two files the consolidation gate sets rows aside in (#470 review item 5). Nothing else reads them, so without this a
-# gate bug that quarantines every candidate is invisible. The names are the producers' (`engines.consolidation` for the
-# quarantine, `memory.pending` for the damaged lines); a test pins that they are equal. They are literals here, not imports,
-# so `health` does not depend on `memory` and `scripts/organ_wireback_audit.py` (one file at a time) sees the read.
+# gate bug that quarantines every candidate is invisible. The quarantine file's name is the producer's (`engines.consolidation`);
+# the damaged-lines file is the older ROOT file earlier versions wrote (`memory.pending`): since #838 4.1 the queue keeps a damaged
+# line aside under `damaged_files/<stamp>/` and the alarm counts it through that keep-aside's own alarm-log row (6.3), so this
+# check still counts the root file's older rows and no new one is written there. A test pins that the names are equal. They are
+# literals here, not imports, so `health` does not depend on `memory` and `scripts/organ_wireback_audit.py` (one file at a time)
+# sees the read.
 QUARANTINE_FILENAME = "consolidation_quarantine.jsonl"
 DAMAGED_FILENAME = "pending_candidates.damaged.jsonl"
 
 
-def _recent_stamps(path: Path, field: str, since: datetime) -> list[datetime]:
+def _recent_stamps(path: Path, field: str, since: datetime, *, persona_dir: Path | None = None) -> list[datetime]:
     """The newest ``RECURRING_THRESHOLD`` stamps of the rows of an append-only, time-ordered JSONL file that are newer than
     ``since`` (oldest first); fewer when the window holds fewer rows.
 
@@ -50,7 +54,7 @@ def _recent_stamps(path: Path, field: str, since: datetime) -> list[datetime]:
     while True:
         stamps: list[datetime] = []
         boundary = False
-        rows = read_jsonl_tail(path, n)
+        rows = read_jsonl_tail(path, n, persona_dir=persona_dir)
         for row in rows:
             try:
                 stamp = parse_iso_utc(row[field])
@@ -69,9 +73,11 @@ def _recent_stamps(path: Path, field: str, since: datetime) -> list[datetime]:
         n *= 2
 
 
-def compute_pending_alarms(persona_dir: Path) -> list[AlarmEntry]:
-    """Walk recent audit log; return alarms not yet acknowledged."""
-    audit_path = persona_dir / "heartbeats.log.jsonl"
+def compute_pending_alarms(persona_dir: Path, *, read_only: bool = False) -> list[AlarmEntry]:
+    """Walk recent audit log; return alarms not yet acknowledged. ``read_only`` (a dry run) writes no alarm-log row, not even
+    that of a file that cannot be read."""
+    reported_to = None if read_only else persona_dir
+    audit_path = persona_dir / dev_constants.HEARTBEAT_LOG_NAME
     cutoff = datetime.now(UTC) - timedelta(days=WINDOW_DAYS)
 
     # First pass: collect all anomalies + acknowledgments in window.
@@ -79,7 +85,7 @@ def compute_pending_alarms(persona_dir: Path) -> list[AlarmEntry]:
     acknowledged_files: set[str] = set()
     acknowledged_at: dict[str, datetime] = {}  # file name -> the latest acknowledgement in the window
 
-    for entry in iter_jsonl(audit_path, recover=Recovery.RAISE):
+    for entry in iter_jsonl(audit_path, recover=Recovery.RAISE, persona_dir=reported_to):
         try:
             ts = parse_iso_utc(entry["timestamp"])
         except (KeyError, ValueError, TypeError):
@@ -143,7 +149,8 @@ def compute_pending_alarms(persona_dir: Path) -> list[AlarmEntry]:
         (DAMAGED_FILENAME, "kept_at", "damaged_queue_lines"),
     )
     for name, field, kind in kept_aside:
-        stamps = _recent_stamps(persona_dir / name, field, max(cutoff, acknowledged_at.get(name, cutoff)))
+        since = max(cutoff, acknowledged_at.get(name, cutoff))
+        stamps = _recent_stamps(persona_dir / name, field, since, persona_dir=reported_to)
         if len(stamps) >= RECURRING_THRESHOLD:
             alarms.append(
                 AlarmEntry(

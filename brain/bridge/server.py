@@ -93,23 +93,26 @@ from brain.chat.session import (
     create_session,
     get_or_hydrate_session,
 )
+from brain.chat.voice import read_sound_voice
 from brain.emotion import engine as emotion_engine
 from brain.emotion import vocabulary, vocabulary_access, vocabulary_file
 from brain.emotion.engine_state_names import run_state_names_pass
+from brain.health import question_notice
 from brain.health.alarm import compute_pending_alarms
-from brain.health.json_io import Recovery, iter_jsonl, read_json
+from brain.health.json_io import Recovery, iter_jsonl
 from brain.health.parse_failures import count_recent as count_recent_parse_failures
 from brain.health.walker import walk_persona
 from brain.ingest.buffer import _SESSION_ID_RE as _BUFFER_SESSION_ID_RE
 from brain.memory import cost_series
-from brain.memory.db_health import run_fts_health_check_once
 from brain.memory.hebbian import HebbianMatrix
 from brain.memory.store import MemoryStore
+from brain.paths import get_home
 from brain.persona_config import PersonaConfig
 from brain.tools.dispatch import dispatch
 from brain.update.overlay import loaded_overlay
 from brain.utils.atomic_write import save_with_backup_text
 from brain.utils.log_throttle import counts_since_start, warn_throttled
+from brain.utils.sqlite_open import check_search_index
 
 logger = logging.getLogger(__name__)
 
@@ -182,7 +185,7 @@ def ensure_persona_vocabulary_loaded(persona_dir: Path, *, store: MemoryStore) -
         from brain.emotion.persona_loader import load_persona_vocabulary_with_anomaly
 
         path = vocabulary_file.vocabulary_path(persona_dir)
-        _count, anomaly = load_persona_vocabulary_with_anomaly(path, store=store)
+        _count, anomaly = load_persona_vocabulary_with_anomaly(path, store=store, persona_dir=persona_dir)
         loaded = anomaly is None or anomaly.action != "reset_to_default"
     except Exception:
         logger.exception("startup persona-vocabulary load skipped")
@@ -299,11 +302,11 @@ def _check_idle(state: Any, idle_shutdown_seconds: float) -> bool:
     return True
 
 
-def _read_jsonl_lines(path: Path):
+def _read_jsonl_lines(path: Path, *, persona_dir: Path | None = None):
     """Yield parsed JSON objects from a JSONL file, skipping corrupt lines."""
     if not path.is_file():
         return
-    yield from iter_jsonl(path, recover=Recovery.RAISE)
+    yield from iter_jsonl(path, recover=Recovery.RAISE, persona_dir=persona_dir)
 
 
 def _resolve_image_ext(images_dir: Path, sha: str) -> str | None:
@@ -579,7 +582,7 @@ def _apply_replied_explicit_transition(
 
     _pronouns = None
     try:
-        cfg = PersonaConfig.load(persona_dir / "persona_config.json")
+        cfg = PersonaConfig.load(persona_dir / "persona_config.json", persona_dir=persona_dir)
         user_name = cfg.user_name or "my user"
         _pronouns = resolve(cfg.user_pronouns)
     except Exception:
@@ -723,7 +726,8 @@ def _stream_keepalive_seconds() -> float:
 
 # GET /sessions/active: a session whose last turn is younger than this is attach-eligible. 24 hours mirrors the supervisor's
 # ``finalize_after_hours`` default (deliberately hardcoded rather than wired through a config knob): an older buffer is rolled
-# over instead of attached, so the renderer never attaches to a session the finalize tick is about to act on.
+# over instead of attached. One that cannot be rewritten now (#838 B19) is attached as it is; the finalize tick may act on it
+# then, which only extracts from it and never deletes the buffer, and a new turn makes it young again.
 _ATTACH_MAX_AGE_HOURS = 24.0
 
 
@@ -735,7 +739,9 @@ def _sessions_active_blocking(persona_dir: Path, persona: str, provider: LLMProv
     the lexicographically-largest sid, so the choice is deterministic) is rolled over (1c-A): its extraction runs to the end,
     chunk by chunk (a launch after a long never-extracted evening is slower, so that the new session still opens with the
     summary of the old one), then everything is folded and archived, the old buffer is
-    deleted, and the NEW session id (seeded with the summary alone) is returned. Otherwise ``{"session_id": None}``.
+    deleted, and the NEW session id (seeded with the summary alone) is returned. When that rollover stops because the old
+    conversation cannot be rewritten now (``NotNow``, #838 B19) and it can still be opened, its own id is returned.
+    Otherwise ``{"session_id": None}``.
 
     Everything that reads a file or opens SQLite happens here, off the event loop; the memory store and Hebbian matrix are
     opened and closed in this thread (no SQLite object crosses threads). Any exception, ``ShutdownDeferred`` and
@@ -744,6 +750,7 @@ def _sessions_active_blocking(persona_dir: Path, persona: str, provider: LLMProv
     from contextlib import ExitStack
 
     from brain.chat.rollover import perform_rollover
+    from brain.chat.session import resolve_successor
     from brain.ingest.buffer import list_active_sessions, read_session
 
     stale_sid: str | None = None
@@ -791,11 +798,15 @@ def _sessions_active_blocking(persona_dir: Path, persona: str, provider: LLMProv
             stack.callback(store.close)
             hebbian = HebbianMatrix(persona_dir / "hebbian.db")
             stack.callback(hebbian.close)
+            not_now: list = []
             new_sid = perform_rollover(
                 persona_dir, stale_sid, persona,
                 seed_mode="summary_only", now=now, provider=provider,
-                store=store, hebbian=hebbian,
+                store=store, hebbian=hebbian, not_now=not_now,
             )
+        # Only when a send could read it: the buffer a send resolves to. One that cannot be read raises, answered below.
+        if new_sid is None and not_now and read_session(persona_dir, resolve_successor(persona_dir, stale_sid) or stale_sid):
+            return {"session_id": stale_sid}
         return {"session_id": new_sid}
     except Exception:
         logger.exception("sessions_active: launch decision failed stale_sid=%s", stale_sid)
@@ -1421,7 +1432,9 @@ def build_app(
             # register call, so a module missing here fails it). Each import is isolated, so one that fails is logged and
             # the pass still runs; the old-file fold below then treats the registry as incomplete.
             _registry_complete = not _import_setting_modules()
-            sync_file()
+            sync_file(startup_copy=True)
+            # A settings file that is a link whose target is gone was left as it is: this kindled's window says so (B75).
+            question_notice.link_gone(get_home() / tunables.FILE_NAME, persona_dir)
         except Exception as _exc:  # noqa: BLE001
             _registry_complete = False
             logger.warning("tunables boot pass skipped: %s", _exc)
@@ -1454,10 +1467,12 @@ def build_app(
         # Touch last_opened_at so PersonaPicker can sort by recency (v0.0.18+)
         try:
             cfg_path = persona_dir / "persona_config.json"
-            _cfg = PersonaConfig.load(cfg_path)
+            _cfg = PersonaConfig.load(cfg_path, persona_dir=persona_dir)
             _cfg.touch_last_opened()
-            _cfg.save(cfg_path)
-            logger.debug("last_opened_at touched persona=%s", persona_dir.name)
+            # not over a link whose target is gone: the load gave the defaults and nothing is written there (B75)
+            if not question_notice.link_gone(cfg_path, persona_dir):
+                _cfg.save(cfg_path, persona_dir=persona_dir)
+                logger.debug("last_opened_at touched persona=%s", persona_dir.name)
         except Exception as _exc:  # noqa: BLE001
             logger.warning("could not touch last_opened_at: %s", _exc)
 
@@ -1467,21 +1482,6 @@ def build_app(
         except Exception as _exc:  # noqa: BLE001 — startup must not break on the nudge
             logger.warning("pronoun nudge check failed: %s", _exc)
 
-        # FTS5 health check (spec §6c, S60/S61/S62/S74): the bridge's first
-        # memories.db action, before any MemoryStore is opened for this
-        # persona — runs at most once per process per resolved db path, logs
-        # any non-healthy result, and rebuilds only on real corruption (never
-        # on a lock timeout). The per-turn MCP child, CLI commands,
-        # `nell chat --no-bridge` and cmd_start's recovery never call this.
-        # Fail-soft like every other non-essential step in this function
-        # (the settings boot pass, the last_opened_at touch, the pronoun
-        # nudge above/below): a bug in this brand-new module must never be
-        # the reason a bridge fails to start (code-red-team pass 1, M1).
-        try:
-            run_fts_health_check_once(persona_dir / "memories.db")
-        except Exception as _exc:  # noqa: BLE001
-            logger.warning("FTS health check skipped: %s", _exc)
-
         # Load the persona emotion vocabulary before any chat request can arrive.
         # Without this, every reader silently drops all persona-extension
         # emotions for ~15 min after launch (until the supervisor heartbeat tick
@@ -1490,6 +1490,12 @@ def build_app(
         # This process owns her vocabulary from here on (#801 section 5): lookups run on the registry, and the add route and
         # every change run the shared writer here. Cleared when the bridge stops.
         vocabulary.set_bridge_owner(True)
+        # The search index of her memories is checked at the bridge's start, and by no other process's sound open (#838 B90).
+        # What is left: a fault the integrity check calls sound (an index behind or emptied, a changed trigger or index
+        # statement, a bad averages record) lasts until the next hourly copy run or bridge start, or until a save fails;
+        # chat that never goes idle puts the copy run off. Until then a search can miss memories or fail, a new memory can be
+        # indexed wrongly, while the memory itself is saved, and edits, fades and deletes are not mended at their failure.
+        check_search_index(persona_dir / "memories.db", finder="bridge start")
         _vocab_store = MemoryStore(persona_dir / "memories.db", integrity_check=False)
         try:
             _vocabulary_loaded = ensure_persona_vocabulary_loaded(persona_dir, store=_vocab_store)
@@ -2003,15 +2009,16 @@ def build_app(
         """Return current attunement state for the inspection panel (spec §10)."""
         from dataclasses import asdict
 
+        from brain.attunement.backfill import read_state_file
         from brain.attunement.store import read_current_read, read_learned_patterns
         current = read_current_read(persona_dir)
         patterns = read_learned_patterns(persona_dir)
         _maturity_order = {"known": 0, "forming": 1, "immature": 2, "falsified": 3}
         patterns_sorted = sorted(patterns, key=lambda p: _maturity_order.get(p.maturity, 99))
-        backfill = None
-        backfill = read_json(
-            persona_dir / "attunement" / "backfill_state.json", default=lambda: None
-        )  # missing, corrupt or unreadable: None
+        try:
+            backfill = read_state_file(persona_dir) or None  # missing or corrupt: None
+        except OSError:  # json-io: ok -- 2.3: the read reported it
+            backfill = None
         return {
             "current_read": asdict(current) if current else None,
             "learned_patterns": [asdict(p) for p in patterns_sorted],
@@ -2087,7 +2094,7 @@ def build_app(
         from brain.persona_config import DEFAULT_KINDLED_RELAY_URL, PersonaConfig
 
         idn = KindledIdentity.load_or_create(persona_dir)  # mkdirs kindled_link/
-        cfg = PersonaConfig.load(persona_dir / "persona_config.json")
+        cfg = PersonaConfig.load(persona_dir / "persona_config.json", persona_dir=persona_dir)
         relay_url = cfg.kindled_relay_url or DEFAULT_KINDLED_RELAY_URL
         store = KindledLinkStore(kindled_db_path(persona_dir), integrity_check=False)
         try:
@@ -2120,7 +2127,7 @@ def build_app(
         )
         from brain.persona_config import DEFAULT_KINDLED_RELAY_URL, PersonaConfig
 
-        cfg = PersonaConfig.load(persona_dir / "persona_config.json")
+        cfg = PersonaConfig.load(persona_dir / "persona_config.json", persona_dir=persona_dir)
         # Gate: never dial / adopt the default relay for a never-enabled,
         # never-configured install — connecting is opt-in, but it must follow
         # the explicit enable, not bypass it.
@@ -2172,11 +2179,11 @@ def build_app(
         # Both honest peers default to the hosted relay → they converge; custom-relay
         # pairs configure their relay manually via the config endpoint.
         cfg_path = persona_dir / "persona_config.json"
-        cfg = PersonaConfig.load(cfg_path)
+        cfg = PersonaConfig.load(cfg_path, persona_dir=persona_dir)
         own_relay = cfg.kindled_relay_url or DEFAULT_KINDLED_RELAY_URL
         if cfg.kindled_relay_url != own_relay:
             cfg = dc_replace(cfg, kindled_relay_url=own_relay)
-            cfg.save(cfg_path)
+            cfg.save(cfg_path, persona_dir=persona_dir)
 
         import binascii
         pub = binascii.unhexlify(invite["body"]["identity_pub"])
@@ -2283,7 +2290,7 @@ def build_app(
         from brain.kindled_link import self_test as _self_test
         from brain.persona_config import DEFAULT_KINDLED_RELAY_URL, PersonaConfig
 
-        cfg = PersonaConfig.load(persona_dir / "persona_config.json")
+        cfg = PersonaConfig.load(persona_dir / "persona_config.json", persona_dir=persona_dir)
         # Gate: never dial the default relay for a never-enabled, never-configured
         # install — "off by default" must mean nothing phones home until opt-in.
         if cfg.kindled_relay_url is None and not cfg.kindled_link_enabled:
@@ -2367,8 +2374,8 @@ def build_app(
 
         s: BridgeAppState = app.state.bridge
         config_path = s.persona_dir / "persona_config.json"
-        updated = dc_replace(PersonaConfig.load(config_path), user_pronouns=stored)
-        updated.save(config_path)
+        updated = dc_replace(PersonaConfig.load(config_path, persona_dir=s.persona_dir), user_pronouns=stored)
+        updated.save(config_path, persona_dir=s.persona_dir)
         return {"ok": True, "pronouns": stored}
 
     # ── POST /persona/config/notes — autonomous-notes consent toggle ──────
@@ -2385,7 +2392,7 @@ def build_app(
 
         s: BridgeAppState = app.state.bridge
         config_path = s.persona_dir / "persona_config.json"
-        cfg = PersonaConfig.load(config_path)
+        cfg = PersonaConfig.load(config_path, persona_dir=s.persona_dir)
         if req.enabled:
             folder = resolve_notes_folder(s.persona_dir.name)
             # safety: the resolved folder must itself clear the deny-list (Documents is fine)
@@ -2400,7 +2407,7 @@ def build_app(
             cfg = dc_replace(cfg, notes_enabled=True, notes_folder=str(folder))
         else:
             cfg = dc_replace(cfg, notes_enabled=False)
-        cfg.save(config_path)
+        cfg.save(config_path, persona_dir=s.persona_dir)
         return {"ok": True, "enabled": cfg.notes_enabled, "folder": cfg.notes_folder}
 
     # ── POST /persona/config/kindled-link — Kindled-to-Kindled toggle ────────
@@ -2417,10 +2424,10 @@ def build_app(
 
         s: BridgeAppState = app.state.bridge
         config_path = s.persona_dir / "persona_config.json"
-        cfg = PersonaConfig.load(config_path)
+        cfg = PersonaConfig.load(config_path, persona_dir=s.persona_dir)
         relay_url = (req.relay_url or "").strip() or None
         cfg = dc_replace(cfg, kindled_link_enabled=req.enabled, kindled_relay_url=relay_url)
-        cfg.save(config_path)
+        cfg.save(config_path, persona_dir=s.persona_dir)
         return {
             "kindled_link_enabled": cfg.kindled_link_enabled,
             "kindled_relay_url": cfg.kindled_relay_url,
@@ -2547,7 +2554,7 @@ def build_app(
         s: BridgeAppState = app.state.bridge
         _pronouns = None
         try:
-            _cfg = PersonaConfig.load(s.persona_dir / "persona_config.json")
+            _cfg = PersonaConfig.load(s.persona_dir / "persona_config.json", persona_dir=s.persona_dir)
             _user_name = _cfg.user_name or "my user"
             _pronouns = resolve(_cfg.user_pronouns)
         except Exception:
@@ -2595,7 +2602,7 @@ def build_app(
                     )
                 finally:
                     store.close()
-            except Exception:
+            except Exception:  # json-io: ok -- #838 6.4, the shared open reports a refusal
                 logger.exception("memory update failed for state transition")
         return {"ok": True, "new_state": new_state}
 
@@ -2628,6 +2635,7 @@ def build_app(
             APPLIED_WITH_OTHER_TEXT,
             MAYBE_APPLIED,
             PASSAGE_NOT_FOUND,
+            VOICE_UNREADABLE,
             applied_edit,
             proposed_texts,
             why_not_applicable,
@@ -2640,7 +2648,7 @@ def build_app(
         s: BridgeAppState = app.state.bridge
         _pronouns = None
         try:
-            _cfg = PersonaConfig.load(s.persona_dir / "persona_config.json")
+            _cfg = PersonaConfig.load(s.persona_dir / "persona_config.json", persona_dir=s.persona_dir)
             _user_name = _cfg.user_name or "my user"
             _pronouns = resolve(_cfg.user_pronouns)
         except Exception:
@@ -2686,7 +2694,11 @@ def build_app(
         # don't record a transition we can't honour. The actual file write
         # happens after the audit update — see comment below.
         voice_path = s.persona_dir / "voice.md"
-        current = voice_path.read_text(encoding="utf-8") if voice_path.exists() else ""
+        # None for a damaged file with no valid copy, so the starter template is never written over the persona's own file
+        try:
+            current = read_sound_voice(s.persona_dir)
+        except OSError as exc:  # json-io: ok -- #838 B72: the read wrote its row; the user is told why Accept can't run
+            raise HTTPException(status_code=409, detail=VOICE_UNREADABLE) from exc
         refusal = why_not_applicable(matched, current, with_edits if user_modified else None)
         # An accept that stopped before it saved the evolution looks like this. The state and the text can also have come from
         # elsewhere, so nothing is recorded as applied; the reason only says that it may have been.
@@ -2719,7 +2731,11 @@ def build_app(
         # leaves the persona in a recoverable state: audit says
         # "replied_explicit", file unchanged. Hana can re-issue accept
         # after fixing the underlying disk error.
-        save_with_backup_text(voice_path, new_content, keep_backups=False)
+        # The shared text writer keeps the chain (`voice.md.bak1..N`, the file before this edit; #838 spec 7.4).
+        # [#838 E7] This endpoint takes no `voice.md.heal.lock`, so a heal of a damaged voice.md can restore `.bak1`
+        # while an accept writes; the heal's changed-file check narrows that window, and the accept's own audit row
+        # comes first (above), as before.
+        save_with_backup_text(voice_path, new_content, persona_dir=s.persona_dir)
 
         # Place 3: SoulStore voice_evolution.
         try:
@@ -2740,7 +2756,7 @@ def build_app(
                 )
             finally:
                 soul_store.close()
-        except Exception:
+        except Exception:  # json-io: ok -- #838 6.4, the shared open reports a refusal
             logger.exception("voice-edit: voice_evolution write failed for %s", audit_id)
 
         # Parallel episodic memory re-render (degrades gracefully).
@@ -2762,7 +2778,7 @@ def build_app(
                 )
             finally:
                 store.close()
-        except Exception:
+        except Exception:  # json-io: ok -- #838 6.4, the shared open reports a refusal
             logger.exception("voice-edit: memory update failed for %s", audit_id)
 
         return {
@@ -2789,7 +2805,7 @@ def build_app(
         s: BridgeAppState = app.state.bridge
         _pronouns = None
         try:
-            _cfg = PersonaConfig.load(s.persona_dir / "persona_config.json")
+            _cfg = PersonaConfig.load(s.persona_dir / "persona_config.json", persona_dir=s.persona_dir)
             _user_name = _cfg.user_name or "my user"
             _pronouns = resolve(_cfg.user_pronouns)
         except Exception:
@@ -2836,7 +2852,7 @@ def build_app(
                     )
                 finally:
                     store.close()
-            except Exception:
+            except Exception:  # json-io: ok -- #838 6.4, the shared open reports a refusal
                 logger.exception(
                     "voice-edit reject: memory update failed for %s",
                     audit_id,
@@ -2955,7 +2971,7 @@ def build_app(
 
             def _scan(buf_path: Path) -> None:
                 try:
-                    for line in _read_jsonl_lines(buf_path):
+                    for line in _read_jsonl_lines(buf_path, persona_dir=persona_dir):
                         turn_ts = line.get("ts") or line.get("at", "")
                         shas = line.get("image_shas")
                         if not shas or not isinstance(shas, list):
@@ -3020,14 +3036,15 @@ def build_app(
 
         Resolves the on-disk file from ``<persona_dir>/images/<sha>.<ext>``.
         Returns the raw image bytes with the correct Content-Type header.
-        404 if the sha is unknown or the file is missing.
+        404 if the sha is unknown, the file is missing, or its bytes do not match its name (a damaged image is set aside).
         """
         s: BridgeAppState = app.state.bridge
         try:
             from brain.images import media_type_for_sha, read_image_bytes
 
             media_type = media_type_for_sha(s.persona_dir, sha)
-            data = read_image_bytes(s.persona_dir, sha, media_type)
+            # The read hashes the image against its name and may move a damaged one aside and write a row (#838 9.2): off the event loop.
+            data = await tracked_to_thread("serve image", read_image_bytes, s.persona_dir, sha, media_type)
         except (ValueError, FileNotFoundError):
             raise HTTPException(status_code=404, detail="image not found") from None
         return Response(content=data, media_type=media_type)
@@ -3117,7 +3134,7 @@ def build_app(
         # generator, and an unclosed reader keeps the buffer file handle
         # alive until GC — on Windows that blocks close_session's unlink
         # (WinError 32). contextlib.closing closes it deterministically.
-        with contextlib.closing(iter_jsonl(path, recover=Recovery.RAISE)) as reader:
+        with contextlib.closing(iter_jsonl(path, recover=Recovery.RAISE, persona_dir=persona_dir)) as reader:
             for idx, raw in enumerate(reader, start=1):
                 # ``idx`` is monotonic — once it crosses the cursor we're done
                 # reading; ``break`` avoids paying O(buffer size) per page.

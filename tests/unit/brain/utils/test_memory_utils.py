@@ -41,8 +41,8 @@ def _conversation_memory(store: MemoryStore, *, created_at: datetime) -> Memory:
 
 
 def test_days_since_human_takes_no_store():
-    """It reads the conversation files only: its parameters are the clock and the folder."""
-    assert list(inspect.signature(days_since_human).parameters) == ["now", "persona_dir"]
+    """It reads the conversation files only: no memory store is handed to it."""
+    assert "store" not in inspect.signature(days_since_human).parameters
 
 
 def test_days_since_human_returns_999_when_no_signal_anywhere(tmp_path: Path):
