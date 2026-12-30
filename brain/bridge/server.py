@@ -2388,7 +2388,9 @@ def build_app(
 
         from brain.files.write_guard import check_write_target
         from brain.notes.config import resolve_notes_folder
+        from brain.notes.recover import recover_lost_notes
         from brain.persona_config import PersonaConfig
+        from brain.update_errors import IndependentUpdateError
 
         s: BridgeAppState = app.state.bridge
         config_path = s.persona_dir / "persona_config.json"
@@ -2404,10 +2406,18 @@ def build_app(
                     status_code=422, content={"ok": False, "error": probe.error}
                 )
             folder.mkdir(parents=True, exist_ok=True)
-            cfg = dc_replace(cfg, notes_enabled=True, notes_folder=str(folder))
+            # Number 0: the next start runs the one-time updates again, so lost notes that fail to be written below are
+            # not left recorded as done (#1058). Notes turned on by editing persona_config.json do not set it: accepted.
+            cfg = dc_replace(cfg, notes_enabled=True, notes_folder=str(folder), last_main_number=0)
         else:
             cfg = dc_replace(cfg, notes_enabled=False)
         cfg.save(config_path, persona_dir=s.persona_dir)
+        if req.enabled:
+            try:
+                recover_lost_notes(s.persona_dir)  # the one-time update writes nothing while notes are off (#1058)
+            except IndependentUpdateError as exc:  # all it raises; the switch-on itself has succeeded
+                key = f"lost_notes:{s.persona_dir}"
+                warn_throttled(logger, key, "could not write the lost notes of %s (%s)", s.persona_dir, exc, exc_message=False)
         return {"ok": True, "enabled": cfg.notes_enabled, "folder": cfg.notes_folder}
 
     # ── POST /persona/config/kindled-link — Kindled-to-Kindled toggle ────────

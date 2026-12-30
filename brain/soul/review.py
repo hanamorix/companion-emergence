@@ -207,7 +207,7 @@ def parse_decision(raw: str, candidate_id: str) -> Decision:
         )
 
     try:
-        data = json.loads(block)
+        data = json.loads(block, strict=False)
     except (ValueError, RecursionError) as exc:  # JSONDecodeError is a ValueError; RecursionError: nested past the limit
         return Decision(
             candidate_id=candidate_id,

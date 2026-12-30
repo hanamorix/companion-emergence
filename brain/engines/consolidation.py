@@ -908,7 +908,7 @@ def _parse_reappraisal(raw: str, current: float) -> Reappraisal:
     data: object = None
     if re.search(r"\{.*\}", raw, re.DOTALL):
         try:
-            data = json.loads(_extract_json(raw))
+            data = json.loads(_extract_json(raw), strict=False)
         except ValueError:
             data = None
     if isinstance(data, dict):
@@ -1308,7 +1308,7 @@ def _make_haiku_classifier(sessions: _JudgeSessions) -> Classifier:
         if block is None:
             raise UnusableClassifierReply("no JSON object in the reply", reply)
         try:
-            data = json.loads(block)
+            data = json.loads(block, strict=False)
         except (ValueError, RecursionError) as exc:
             raise UnusableClassifierReply("the reply is not valid JSON", reply) from exc
         if not isinstance(data, dict):

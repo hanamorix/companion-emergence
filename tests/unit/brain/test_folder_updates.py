@@ -10,6 +10,7 @@ import pytest
 from brain import folder_updates, paths, tunables
 from brain.bridge.model_tier import model_for_tier
 from brain.model_migration import migrate_persona_models
+from brain.update_errors import IndependentUpdateError
 
 
 @pytest.mark.parametrize(
@@ -19,6 +20,7 @@ from brain.model_migration import migrate_persona_models
         pytest.param(5, 9, [7, None], [None], 5, id="lower-written"),
         pytest.param(5, 5, [None, 5], [None], None, id="equal"),
         pytest.param(9, 4, [None, "fail", 8], [None], None, id="failed"),
+        pytest.param(9, 4, [None, "independent", 8], [None, 8], None, id="independent"),
         pytest.param(None, 4, [None], [], None, id="app-unknown"),
         pytest.param(9, "absent", [None, 1], [None, 1], None, id="no-config"),
         pytest.param(9, "unreadable", [None], [], None, id="unreadable"),
@@ -32,18 +34,21 @@ def test_run_due_updates(tmp_path, monkeypatch, caplog, app, config, updates, ra
         path.write_text(json.dumps({"provider": "fake", "searcher": "noop", "last_main_number": config}))
     before = path.read_bytes() if path.is_file() else None
     seen = []
+    error_text = "made-up failure"  # a variable: the logged trace quotes source lines, never messages
 
     def make(number):
         def update(persona_dir):
             assert persona_dir == tmp_path
             if number == "fail":
-                raise RuntimeError("made-up failure")
+                raise RuntimeError(error_text)
+            if number == "independent":
+                raise IndependentUpdateError("its own words") from RuntimeError(error_text)
             seen.append(number)
             # Where a record is expected, the update changes the config too: the change must survive the record.
             if written is not None and path.is_file():
                 path.write_text(json.dumps({**json.loads(path.read_text()), "user_name": "Bob"}))
 
-        return (8 if number == "fail" else number, update)
+        return (8 if isinstance(number, str) else number, update)
 
     monkeypatch.setattr(folder_updates, "APP_NUMBER", app)
     monkeypatch.setattr(folder_updates, "UPDATES", [make(number) for number in updates])
@@ -58,8 +63,9 @@ def test_run_due_updates(tmp_path, monkeypatch, caplog, app, config, updates, ra
         assert not path.exists()
     elif before is not None:
         assert path.read_bytes() == before  # nothing written
-    failed = "fail" in updates or config == "unreadable"
+    failed = bool({"fail", "independent"} & set(updates)) or config == "unreadable"
     assert ("did not finish" in caplog.text) == failed
+    assert error_text not in caplog.text  # no error text in the log (#1058)
 
 
 @pytest.mark.parametrize("settings", [None, "not [ toml"], ids=["started-wins", "settings-unreadable"])

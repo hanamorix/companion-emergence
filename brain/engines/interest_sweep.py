@@ -73,7 +73,7 @@ def run_sweep_tick(
         prompt = seg[0] + listing + seg[1] + _lived_sample(store) + seg[2]
         raw = provider.generate(prompt, system=_SYSTEM)
         try:
-            data = json.loads(extract_json_object(raw))
+            data = json.loads(extract_json_object(raw), strict=False)
             if not isinstance(data, dict):
                 raise ValueError(f"expected a JSON object, got {type(data).__name__}")
         except ValueError as exc:

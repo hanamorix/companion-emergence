@@ -1132,6 +1132,7 @@ def test_cs2_h_the_allowlist_end_state_has_only_not_file_io_and_held_entries() -
         "brain/felt_time/state.py",  # #838 step 31 (10.2): felt time's repairing read; both readers catch its raise
         "brain/health/daily_copy.py",  # #838 step 29 (2.3): a `rolled_to` pointer that cannot be read stops that buffer's step
         "brain/chat/voice.py",  # #838 step 35 (6.5): a question that cannot be written never stops the reply's read
+        "brain/notes/recover.py",  # #1058, #838 2.3: a log that cannot be read fails the recovery after the rows that read
         "brain/recovery/engine.py",  # #838 step 35 (8.7): a damage note that cannot be read is taken for new damage
         "brain/health/damage_note.py",  # #838 step 23 (8.5): an unreadable damage note counts as a note
         "brain/health/question_notice.py",  # #838 step 30 (6.5): a note that cannot be written and an answer that cannot be read
