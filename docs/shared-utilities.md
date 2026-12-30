@@ -265,10 +265,12 @@ Storage is UTC everywhere; local time is for display only.
 
 | function | where (path:line) | what it is for |
 |---|---|---|
-| `extract_json_object` | brain/utils/llm_output.py:22 | Return the JSON object substring inside a model reply; raises ValueError if none can be found. |
-| `loads_json_object_ex` | brain/utils/llm_output.py:36 | Parse a reply that should be one JSON object and also say whether the object was found inside prose. |
-| `loads_json_object` | brain/utils/llm_output.py:62 | Parse a reply that should be one JSON object: whole reply first, then the tolerant scrape; raises ValueError. |
-| `find_json_object_block` | brain/utils/llm_output.py:176 | Find the JSON object that is the model's answer in text, tolerant of preamble and braces in strings, optionally preferring an object with a given key. |
+| `extract_json_object` | brain/utils/llm_output.py:23 | Return the JSON object substring inside a model reply; raises ValueError if none can be found. |
+| `whole_text` | brain/utils/llm_output.py:37 | Text with "?" for half an emoji, which no text file, database or answer to the app can hold. For any text from a model that is stored or sent. |
+| `loads_whole` | brain/utils/llm_output.py:56 | Parse JSON from a model with every text in it whole (`whole_text`) and real line breaks accepted; ValueError for anything unusable. Use it instead of `json.loads` on a reply. |
+| `loads_json_object_ex` | brain/utils/llm_output.py:64 | Parse a reply that should be one JSON object and also say whether the object was found inside prose. |
+| `loads_json_object` | brain/utils/llm_output.py:90 | Parse a reply that should be one JSON object: whole reply first, then the tolerant scrape; raises ValueError. |
+| `find_json_object_block` | brain/utils/llm_output.py:204 | Find the JSON object that is the model's answer in text, tolerant of preamble and braces in strings, optionally preferring an object with a given key. |
 
 ### `brain/utils/emotion.py`
 
