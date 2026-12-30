@@ -290,6 +290,7 @@ PERSONA_FILES: tuple[tuple[FileClass, tuple[str, ...]], ...] = (
             "chat_usage.jsonl",
             "cache_debug.jsonl",
             "extractor_errors.jsonl",
+            "extractor_scores.jsonl",
             "attunement_errors.jsonl",
             "attunement_rejections.jsonl",
             "gate_rejections.jsonl",

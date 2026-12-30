@@ -987,6 +987,16 @@ def test_run_log_rotation_tick_rotates_oversize_extractor_errors(tmp_path: Path)
     assert (persona_dir / "extractor_errors.jsonl.1.gz").exists()
 
 
+def test_run_log_rotation_tick_rotates_oversize_extractor_scores(tmp_path: Path) -> None:
+    """#639: one row per extractor call, read only by the operator, so it is bounded like chat_usage.jsonl."""
+    persona_dir = _persona_dir(tmp_path)
+    _write_oversize_log(persona_dir, "extractor_scores.jsonl", size_bytes=200_000)
+
+    _run_log_rotation_tick(persona_dir, _CapturingBus(), rolling_size_bytes=10_000)
+
+    assert (persona_dir / "extractor_scores.jsonl.1.gz").exists()
+
+
 def test_run_log_rotation_tick_archives_old_year_in_soul_audit(
     tmp_path: Path,
 ) -> None:
