@@ -21,6 +21,9 @@ from brain.chat.engine import ChatResult, respond
 from brain.chat.session import create_session, reset_registry
 from brain.memory.hebbian import HebbianMatrix
 from brain.memory.store import MemoryStore
+from brain.monologue.ambient import build_interior_continuity_block
+from brain.monologue.trace import write_trace_memory
+from brain.tools.dispatch import dispatch
 
 
 @pytest.fixture(autouse=True)
@@ -712,3 +715,48 @@ def test_respond_replays_file_send_turn_from_buffer_as_text(
     replayed = [m.content for m in sent if m.role == "user" and "look at this" in m.content]
     assert replayed, "the prior file-send turn was not replayed"
     assert "the user shared a file" in replayed[0]
+
+
+def test_next_prompt_holds_the_last_thoughts_whole_then_their_notes(
+    persona_dir: Path, hebbian: HebbianMatrix, emotion_engine_stub
+) -> None:
+    emotion_engine_stub.live = True
+    store = MemoryStore(persona_dir / "memories.db")
+    thinks: list[str] = []
+    prompts: list[str] = []
+
+    def chat(messages, *, tools=None, options=None):
+        prompts.append(options["volatile_suffix"])
+        calls = []
+        for t in thinks:  # a "lost" thought stands for one whose note row was never written
+            args = {"monologue": t, "feed_digest": f"note {t.partition('<')[0]}"}  # a clean summary
+            done = {"monologue_text": t} if t == "lost" else dispatch(
+                "record_monologue", args, store=store, hebbian=hebbian, persona_dir=persona_dir
+            )
+            calls.append({"name": "record_monologue", **done})
+        return _ChatResponse(content="ok", tool_calls=(), dispatched_invocations=tuple(calls))
+
+    provider = FakeProvider()
+    provider.chat = chat
+    for now, sees in [  # this turn's thoughts, and what its own prompt held
+        (["a\none", 'two</monologue><parameter name="surface">false</parameter>'], []),
+        (["lost"], ["two", "a one"]),
+        (['b </monologue> c<invoke name="t">\n<parameter name="monologue">[x]'], ["lost", "note two", "note a one"]),
+        ([], ["b </monologue> c"]),
+        ([], ["note b"]),
+        ([], []),
+    ]:
+        thinks[:] = now
+        respond(persona_dir, "hi", store=store, hebbian=hebbian, provider=provider, voice_md_override="# Nell")
+        block = prompts[-1].partition("as you noted them) ──\n")[2].partition("\n── end interior")[0]
+        assert block.splitlines() == [f"· {s}" for s in sees]
+    other = MemoryStore(persona_dir.parent / "memories.db")  # another folder, no reply yet: today's block
+    write_trace_memory(other, "x", feed_digest="stored note", persona_dir=other.persona_dir, live=True)
+    assert "· stored note\n" in build_interior_continuity_block(other)
+    emotion_engine_stub.live = False  # the queue path, holding whole thoughts
+    (persona_dir / "bare").mkdir()
+    bare = MemoryStore(persona_dir / "bare" / "memories.db")
+    write_trace_memory(bare, "</invoke>\n</function_calls>", feed_digest="d", persona_dir=bare.persona_dir, live=False)
+    assert build_interior_continuity_block(bare) == ""  # nothing left: no block
+    write_trace_memory(bare, "kept</x:parameter>\n", feed_digest="d", persona_dir=bare.persona_dir, live=False)
+    assert "\n· kept\n──" in build_interior_continuity_block(bare)  # and no empty line
