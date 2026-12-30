@@ -1101,6 +1101,9 @@ class ClaudeCliProvider(LLMProvider):
         system: str | None = None,
         persona_dir: Path | None = None,
     ) -> str:
+        #: The model ids the last ``generate`` call says answered (#639): a job set to an alias such as ``haiku``
+        #: doesn't say which model that was. Empty when no answer came back or it names none; an error answer can name one.
+        self.last_answered_by: list[str] = []
         # #456 (D17): once the hard exit has begun, block (no spawn, no answer from a killed call).
         shutdown_progress.abandon_gate()
         # #456: a stopping bridge starts no new background call ("not now"; the caller keeps its work).
@@ -1169,6 +1172,8 @@ class ClaudeCliProvider(LLMProvider):
             if not isinstance(payload, dict):
                 raise ValueError("not a result object")
             log_usage(persona_dir, call_type="generate", model=model, frame=payload)
+            models = payload.get("modelUsage")
+            self.last_answered_by = list(models) if isinstance(models, dict) else []
             # #119: the CLI can exit 0 and report the failure inside the frame,
             # so the returncode guard above never sees it. Without this the error
             # string was returned as the generation itself — and this is the
