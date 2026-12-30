@@ -67,7 +67,6 @@ what each release has to clear.
 ### Known problems
 - **Kindled Links (experimental):** after a change of the pairing key, no more messages arrive ([#1055](https://github.com/hanamorix/companion-emergence/issues/1055)).
 - **She can misjudge how long ago something was**, although she is told the time ([#615](https://github.com/hanamorix/companion-emergence/issues/615)).
-- **New soul moments can stop forming** from her thoughts ([#639](https://github.com/hanamorix/companion-emergence/issues/639)).
 
 ### Made by
 - **[Hana Mori](https://github.com/hanamorix)** and **[ThinkerOfThoughts](https://github.com/ThinkerOfThoughts)**, Co-Developer. The emotion engine, memory by meaning and the repair of damaged files are mostly his work.
