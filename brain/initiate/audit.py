@@ -12,7 +12,6 @@ must remain accessible.
 from __future__ import annotations
 
 import logging
-import re
 import sys
 import threading
 from collections.abc import Callable, Iterator
@@ -23,19 +22,22 @@ from brain.health.json_io import (
     Recovery,
     append_jsonl,
     iter_jsonl,
+    iter_jsonl_raw,
     iter_jsonl_reversed,
+    keep_lines_aside,
     write_jsonl,
 )
-from brain.health.log_rotation import year_archives
+from brain.health.jsonl_nul_repair import decide_lines
+from brain.health.jsonl_reader import UnloadableJsonlLineError, classify_line
+from brain.health.log_rotation import archive_rows, read_year_archive, year_archives
 from brain.initiate import presence_state
 from brain.initiate.d_call_schema import DCallRow
 from brain.initiate.schemas import AuditRow, StateName
+from brain.utils.damaged_files import is_fail_closed_jsonl
 from brain.utils.file_lock import file_lock
 from brain.utils.time import lenient_utc
 
 logger = logging.getLogger(__name__)
-
-_ARCHIVE_PATTERN = re.compile(r"^initiate_audit\.(\d{4})\.jsonl\.gz$")
 
 # Decisions whose reply-lag matters for compute_user_presence's
 # response_lag_p50 signal (#225). Mirrors user_pattern._SEND_DECISIONS —
@@ -56,9 +58,10 @@ _SEND_DECISIONS = frozenset({"send_notify", "send_quiet"})
 _AUDIT_LOCK = threading.Lock()
 
 
-def append_audit_row(persona_dir: Path, row: AuditRow) -> None:
-    """Append one row to initiate_audit.jsonl (creates file lazily)."""
-    append_jsonl(persona_dir / "initiate_audit.jsonl", row.to_dict(), on_error="log", nonfinite="null")
+def append_audit_row(persona_dir: Path, row: AuditRow) -> bool:
+    """Append one row to initiate_audit.jsonl (creates file lazily); False when it could not be written (logged)."""
+    path = persona_dir / "initiate_audit.jsonl"
+    return append_jsonl(path, row.to_dict(), on_error="log", nonfinite="null") is not None
 
 
 def update_audit_state(
@@ -92,18 +95,26 @@ def update_audit_state(
     if not path.exists():
         return False
     with _AUDIT_LOCK:
-        rows: list[AuditRow] = []
+        rows: list[AuditRow | dict] = []
         found = False
         lag_seconds: float | None = None
         # The file lock makes read-and-rewrite one step against the (separate-process or thread) appenders:
         # an append landing between the read and the replace used to be lost.
         with file_lock(path):
             # RAISE: the rows are rewritten below, so a failed read must not look like a short log.
-            for rec in iter_jsonl(path, recover=Recovery.RAISE):
+            lines = iter_jsonl_raw(path, recover=Recovery.RAISE, bad_lines=True, persona_dir=persona_dir)
+            # The pass's own line handling (#838 4.2): the readable records of a NUL-damaged line take its place.
+            plan = decide_lines([(text, rec is not None) for text, rec in lines], is_fail_closed_jsonl((path.name,)))
+            for text in plan.out:
+                verdict = classify_line(text)
+                rec = verdict.data
+                if rec is None:  # #646, S75: a line left in place stops the rewrite, which would drop it
+                    raise UnloadableJsonlLineError(None, verdict.reason or "", path)
                 try:
                     row = AuditRow.from_dict(rec)
                 except KeyError as exc:
-                    logger.warning("skipping corrupt audit row in %s: %s", path, exc)
+                    logger.warning("carrying over an audit row without a needed key in %s: %s", path, exc)
+                    rows.append(rec)  # unchanged (#838 B16Q2): a dropped row would be put back by the daily copy every run
                     continue
                 if row.audit_id == audit_id:
                     if only_if is not None and not only_if(row):
@@ -122,7 +133,13 @@ def update_audit_state(
                 rows.append(row)
             if not found:
                 return False
-            if not write_jsonl(path, [r.to_dict() for r in rows], fsync=False, on_error="log", nonfinite="null"):
+            # The rewrite drops or replaces the damaged lines, so their bytes are kept aside first (#838 4.1).
+            try:
+                keep_lines_aside(path, persona_dir, plan.kept)
+            except OSError:  # json-io: ok -- spec 4.1: keep_lines_aside reported the fault; nothing is rewritten
+                return False
+            records = [r.to_dict() if isinstance(r, AuditRow) else r for r in rows]
+            if not write_jsonl(path, records, fsync=False, on_error="log", nonfinite="null"):
                 return False
         if lag_seconds is not None:
             try:
@@ -134,8 +151,8 @@ def update_audit_state(
 
 def awaits_answer(row: dict) -> bool:
     """Whether this audit row was sent and neither replied to nor dismissed. `update_audit_state` only finds rows in the
-    active log, so the yearly rotation leaves these there (#935). A damaged row does not count: recording an answer
-    rewrites that log with the rows it can read, and would drop it."""
+    active log, so the yearly rotation leaves these there (#935). A damaged row does not count: no answer can be
+    recorded on a row that cannot be read, so it goes to its year's archive."""
     try:
         sent = AuditRow.from_dict(row)
         delivery = sent.delivery or {}
@@ -151,7 +168,7 @@ def waiting_messages(persona_dir: Path, *, now: datetime) -> list[dict[str, str]
     fields of their `initiate_delivered` event, for an app that has just started (#936). Voice edits have their own list."""
     waiting = []
     # Backwards, so it stops at the first row that is too old: the app asks often.
-    for raw in iter_jsonl_reversed(persona_dir / "initiate_audit.jsonl"):
+    for raw in iter_jsonl_reversed(persona_dir / "initiate_audit.jsonl", persona_dir=persona_dir):
         at = lenient_utc(raw.get("ts"))
         if at is None:
             continue
@@ -203,11 +220,13 @@ def read_recent_audit(
     cutoff = now - timedelta(hours=window_hours)
     # A row is archived under the year as its ts is written; a day covers one written with another UTC offset.
     first_year = (cutoff - timedelta(days=1)).year
-    archives = [a for a in year_archives(path) if int(a.name.split(".")[1]) >= first_year]
+    archives = [a for a in year_archives(persona_dir, path.stem) if int(a.name.split(".")[1]) >= first_year]
     # A rotation cut short leaves a row in the archive and the active file; the last version read, the newest, counts.
     rows: dict[str, tuple[datetime, AuditRow]] = {}
     for log in (*archives, path):
-        for rec in iter_jsonl(log, recover=Recovery.RAISE if log == path else Recovery.DEFAULT):
+        live = log == path
+        records = iter_jsonl(log, recover=Recovery.RAISE, persona_dir=persona_dir) if live else archive_rows(log, persona_dir)
+        for rec in records:
             try:
                 row = AuditRow.from_dict(rec)
                 row_ts = datetime.fromisoformat(row.ts)
@@ -226,24 +245,18 @@ def iter_initiate_audit_full(persona_dir: Path) -> Iterator[AuditRow]:
     Mirrors brain.soul.audit.iter_audit_full. Walks
     initiate_audit.YYYY.jsonl.gz archives oldest year -> newest year, then
     the active file, whose first rows can be older than the last archived
-    ones: those still waiting for an answer (#935). Streaming via iter_jsonl so memory stays
-    bounded.
+    ones: those still waiting for an answer (#935). The active file streams via iter_jsonl;
+    each yearly archive is read whole, one at a time (``log_rotation.read_year_archive``: a
+    damaged archive is repaired first, #838 9.1).
     """
-    if persona_dir.exists():
-        archives: list[tuple[int, Path]] = []
-        for child in persona_dir.iterdir():
-            m = _ARCHIVE_PATTERN.match(child.name)
-            if m:
-                archives.append((int(m.group(1)), child))
-        archives.sort(key=lambda t: t[0])
-        for _year, archive_path in archives:
-            for raw in iter_jsonl(archive_path, recover=Recovery.RAISE):
-                try:
-                    yield AuditRow.from_dict(raw)
-                except (KeyError, TypeError):
-                    continue
+    for archive_path in year_archives(persona_dir, "initiate_audit"):
+        for _text, raw in read_year_archive(archive_path, persona_dir).rows:
+            try:
+                yield AuditRow.from_dict(raw)
+            except (KeyError, TypeError):
+                continue
     active = persona_dir / "initiate_audit.jsonl"
-    for raw in iter_jsonl(active, recover=Recovery.RAISE):
+    for raw in iter_jsonl(active, recover=Recovery.RAISE, persona_dir=persona_dir):
         try:
             yield AuditRow.from_dict(raw)
         except (KeyError, TypeError):
@@ -265,7 +278,7 @@ def read_recent_d_calls(
     path = persona_dir / "initiate_d_calls.jsonl"
     now = now or datetime.now(UTC)
     cutoff = now - timedelta(hours=window_hours)
-    for rec in iter_jsonl(path, recover=Recovery.RAISE):
+    for rec in iter_jsonl(path, recover=Recovery.RAISE, persona_dir=persona_dir):
         try:
             row = DCallRow.from_dict(rec)
             recent = datetime.fromisoformat(row.ts) >= cutoff

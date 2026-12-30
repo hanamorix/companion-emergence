@@ -6,8 +6,20 @@ The app is moving every JSON and JSONL file read and write onto ``brain.health.j
 sites it moves in the same diff.
 
 Allowlist lines: ``path::kind::count   # tag``. ``kind`` is ``read``, ``write``, ``not-file-io`` (a json call that is not
-file I/O: a model reply, an HTTP body, a sqlite column, a prompt string) or ``legacy:<helper>`` (a call of
-``attempt_heal`` and the other legacy helpers json_io replaces). The count is a ceiling that must also be met exactly
+file I/O: a model reply, an HTTP body, a sqlite column, a prompt string), ``legacy:<helper>`` (a call of
+``attempt_heal`` and the other legacy helpers json_io replaces) or ``skip`` (#838: a ``try`` whose body calls a shared
+reader or store opener, and whose ``except`` handler neither always raises, nor always calls a repair hand-off, nor carries
+a ``# json-io: ok -- <spec section>`` marker on its ``except`` line or the continuation lines of its header; one count per
+handler; every one is ``held: #838 level 2``
+and the #838 build clears them, so the count only goes down) or ``recover:<function>`` (#838 B1: a read that hands a damaged
+file to its caller: a call passing ``recover=Recovery.RAISE`` or ``Recovery.RESTORE`` to any callee except the JSONL readers
+in ``JSONL_READERS``; a call to one of those readers passing ``strict=True``; a ``recover=Recovery.RAISE``/``RESTORE``
+default in a ``def``, ``async def`` or ``lambda`` signature. ``<function>`` is the dotted qualified name of the enclosing classes and functions,
+``<module>`` at module level, so a second match in a listed function raises its count; a lambda's own default is
+``<enclosing>.<lambda>``, a call inside a lambda body takes the enclosing function's key. A ``# json-io: ok -- <section>``
+marker on the first or last line of the call, or on the lines of the parameter and its default, exempts the site; a
+middle line of a multi-line call does not. The value may also be a conditional with a raising branch, which goes beyond
+B1's literal words and errs toward catching; no site is one today. Held ones are ``held: #838 level 2``). The count is a ceiling that must also be met exactly
 unless the entry is tagged ``incoming: #N`` (a pending PR changes that file: slack either way is allowed, and a
 ``warnings.warn`` says to lower the ceiling and drop the tag once the PR has landed). An untagged entry above the
 observed count FAILS with a message to lower it, so freed slack can never be reused silently (N-3). ``permanent: why``
@@ -24,13 +36,38 @@ helper) is not followed; readers that parse through a domain constructor with no
 "loads")``, ``from json import *``, ``json.JSONDecoder().decode(...)`` and other JSON libraries are not seen. Import
 aliases are tracked per scope (a function-local ``import json as _json`` counts); a json function passed around as a
 value (``map(json.loads, lines)``, ``loads = json.loads``) or fetched with ``__import__("json")`` /
-``importlib.import_module("json")`` is counted as ``indirect``. Run ``python tests/unit/test_no_direct_json_io.py
+``importlib.import_module("json")`` is counted as ``indirect``. The ``skip`` category sees only the reader names pinned in
+``SHARED_READERS``, ``STORE_OPENERS`` and ``WRAPPER_READERS`` (matched on the callee text, so an alias, ``as`` or an assigned
+reference is not seen), and no other wrapper around them (handlers around helpers such as ``load_or_recover`` are not
+counted); a top-level ``raise`` clears a handler even after a conditional ``return``; a repair hand-off clears a handler
+when any unconditional statement of it holds the call (a call inside a conditional expression or after a ``return`` still
+clears); a reader call in a nested class body, a decorator or a default argument is not seen; a ``try`` that has handlers owns
+its body, so an outer handler is not counted for a reader call the inner handlers already answer for (even when those
+inner handlers re-raise only some faults); the handlers inside
+``brain/health/json_io.py`` (``SKIP_FILES``) are not scanned, its line-judging functions are pinned instead
+(``_JSON_IO_LINE_JUDGES``); the text read (``read_text_result``, #838 step 8) is a pinned reader.
+
+Accepted edges of the ``recover:`` category (#838 B1; each is also in the commit message): calls are not followed, so a
+swallowing handler around a helper that reads is not seen at the helper's callers (the helper's own literal value is);
+a value passed through a variable at the outermost call (``recover=policy``), likewise ``strict=flag``, ``strict=1`` or a
+``**kwargs`` pass, is not matched (a wrapper's own pass-through is not matched, its callers' literal values are);
+``Recovery["RAISE"]``, a tuple or a ``getattr`` value, and a positional ``Recovery`` value are not matched; a wrapper whose
+signature defaults ``strict=True`` is not matched; ``from m import *`` is not seen; ``functools.partial(iter_jsonl,
+recover=Recovery.RAISE)`` is counted under the callee ``partial`` although the reader runs later; two same-named defs in one
+scope share a key; a kept (marked) site whose caller later stops repairing stays marked; a valid-JSON line the parser cannot
+load stays in the fail-closed set until #646 (S75); ``Recovery`` import names are file-wide, not per scope, and a default
+set by assignment or a class-attribute default is not a signature; one match removed and another added in the same function
+keeps the count. Also not handled (no site today): an aliased JSONL reader name is matched on its alias text; a marker
+text inside a string exempts its line; one marker exempts every match on its line; boolean-operator, walrus and ``**``
+dict values are not matched; two lambdas in one function share a key; calls in a decorator or a default argument take the
+decorated function's key. Run ``python tests/unit/test_no_direct_json_io.py
 --print`` to regenerate the observed counts in allowlist format.
 """
 
 from __future__ import annotations
 
 import ast
+import functools
 import re
 import sys
 import warnings
@@ -60,10 +97,69 @@ LEGACY = {
 # The module itself and the legacy helpers' own files are not call sites of what they define.
 SKIP_FILES = {"brain/health/json_io.py"}
 SKIP_LEGACY_IN = {
-    "brain/health/attempt_heal.py",
     "brain/health/jsonl_reader.py",
     "brain/health/json_io.py",
 }
+# The `skip` category (#838 spec 11.2): a `try` whose body calls one of these and whose `except` handler neither re-raises
+# nor hands the file to a repair path. Names are matched against the callee text: equal, or ending with "." plus the name.
+# The key check (9.3) and the blob reads (9.2) do not exist yet; the step that adds each adds its name.
+SHARED_READERS = {
+    # brain/health/json_io.py
+    "read_json",
+    "read_json_result",
+    "read_text_result",
+    "read_json_walk",
+    "iter_jsonl",
+    "parse_jsonl",
+    "read_jsonl",
+    "iter_jsonl_raw",
+    "read_jsonl_from",
+    "read_jsonl_tail",
+    "iter_jsonl_reversed",
+    "read_keeping_damaged",  # #838 4.1: raises JsonFileError when a damaged line cannot be kept aside
+    "keep_lines_aside",
+    # brain/utils/toml_io.py
+    "read_toml",
+    "read_toml_result",
+    "read_toml_cached",
+}
+STORE_OPENERS = {  # each one opens a SQLite file (test_cs2_i checks that it reaches the shared open or sqlite3.connect)
+    "MemoryStore",
+    "HebbianMatrix",
+    "SoulStore",
+    "WorksStore",
+    "KindledLinkStore",
+    "load_known_names",  # a function: KnownNames itself is a data class that opens nothing
+    "MemoryActivationBaseline",
+    "open_store_connection",
+}
+WRAPPER_READERS = {  # wrappers around the shared readers, one per row of L2-sites sections 9 and 12.4 that lists a handler around it
+    "read_session",  # ingest/buffer.py; L2 section 9 (bridge/server.py:779, body/energy_inputs.py:107)
+    "read_session_after",  # ingest/buffer.py; L2 section 9 (ingest/pipeline.py:777)
+    "read_counts",  # bridge/call_counter.py; L2 section 12.4 (call_counter.py handlers)
+}
+# Calls that hand a damaged file to a repair path. Qualified, so an unrelated `.rebuild()` does not exempt. Provisional:
+# the repair route of the #838 build steps 2 and 3 does not exist yet, so this exempts nothing today.
+REPAIR_HANDOFFS = {
+    "vocabulary_file.repair",
+    "engine_rebuild.rebuild",
+    "engine_rebuild.replay",
+}
+# The `recover` category (#838 B1): a call that hands a damaged file to its caller. The JSONL readers are the names a
+# `recover=Recovery.RAISE` or `RESTORE` value is NOT counted on (a JSONL reader skips a damaged line whatever its `recover`);
+# for them a `strict=True` is what counts.
+JSONL_READERS = {
+    "iter_jsonl",
+    "read_jsonl",
+    "iter_jsonl_raw",
+    "read_jsonl_tail",
+    "read_jsonl_from",
+    "iter_jsonl_reversed",
+    "parse_jsonl",
+}
+RAISING_RECOVERY = {"RAISE", "RESTORE"}
+RECOVER_PREFIX = "recover:"
+SKIP_HELD_TAG = "held: #838 level 2"
 MARKER = re.compile(r"#\s*json-io:\s*ok\s*--\s*(\S.*)$")
 NOT_FILE_CLASSES = (
     "model-reply",
@@ -127,6 +223,69 @@ def _is_open_call(node: ast.AST) -> bool:
     )
 
 
+_NESTED_SCOPES = (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda, ast.ClassDef)
+_CONDITIONAL_STATEMENTS = (
+    ast.If, ast.For, ast.AsyncFor, ast.While, ast.Try, ast.TryStar, ast.Match,
+)  # fmt: skip
+
+
+def _callee_text(call: ast.Call) -> str:
+    return ast.unparse(call.func)
+
+
+def _callee_matches(text: str, names: set[str]) -> bool:
+    """True when the callee text equals a name or ends with "." plus it (``json_io.read_json`` matches ``read_json``)."""
+    return any(text == n or text.endswith("." + n) for n in names)
+
+
+def _scope_walk(node: ast.AST, own_try_bodies: bool):
+    """The nodes of one scope: a nested def, lambda or class is not entered.
+
+    With ``own_try_bodies`` a nested ``try`` that has handlers owns its body (the body is not walked: its own
+    handlers answer for it); its handlers, ``else`` and ``finally`` are. A ``try`` with only ``finally`` owns nothing.
+    """
+    if isinstance(node, _NESTED_SCOPES):
+        return
+    yield node
+    owned = (
+        node.body
+        if own_try_bodies and isinstance(node, (ast.Try, ast.TryStar)) and node.handlers
+        else []
+    )
+    for child in ast.iter_child_nodes(node):
+        if child in owned:
+            continue
+        yield from _scope_walk(child, own_try_bodies)
+
+
+def _scope_calls(stmts: list[ast.stmt], own_try_bodies: bool) -> list[ast.Call]:
+    return [
+        n for s in stmts for n in _scope_walk(s, own_try_bodies) if isinstance(n, ast.Call)
+    ]
+
+
+def _calls_a_reader(body: list[ast.stmt]) -> bool:
+    names = SHARED_READERS | STORE_OPENERS | WRAPPER_READERS
+    return any(_callee_matches(_callee_text(c), names) for c in _scope_calls(body, own_try_bodies=True))
+
+
+def _always_raises(stmts: list[ast.stmt]) -> bool:
+    """True when the statement list always ends in a raise. A conditional raise does not count; nested defs are ignored."""
+    for s in stmts:
+        if isinstance(s, ast.Raise):
+            return True
+        if isinstance(s, ast.If) and s.orelse and _always_raises(s.body) and _always_raises(s.orelse):
+            return True
+        if isinstance(s, (ast.With, ast.AsyncWith)) and _always_raises(s.body):
+            return True
+        if isinstance(s, (ast.Try, ast.TryStar)) and (
+            _always_raises(s.finalbody)
+            or (_always_raises(s.body) and all(_always_raises(h.body) for h in s.handlers))
+        ):
+            return True
+    return False
+
+
 class _FileScan(ast.NodeVisitor):
     def __init__(self, lines: list[str], count_legacy: bool) -> None:
         self.lines = lines
@@ -137,6 +296,9 @@ class _FileScan(ast.NodeVisitor):
             {}
         ]  # per-scope name -> op for `from json import loads as x`
         self.fn_stack: list[ast.AST] = []
+        self.scope_names: list[str] = []  # enclosing class and function names, for the `recover:` key
+        self.recovery_names: set[str] = set()  # file-wide names bound by `from <module> import Recovery [as x]`
+        self._recover_pending: list[tuple[str, set[int], ast.AST | None]] = []
         self.bad_markers: list[int] = []
         self._call_funcs: set[int] = set()
 
@@ -147,6 +309,9 @@ class _FileScan(ast.NodeVisitor):
                 self.module_aliases[-1].add(a.asname or "json")
 
     def visit_ImportFrom(self, node: ast.ImportFrom) -> None:
+        for a in node.names:
+            if a.name == "Recovery":
+                self.recovery_names.add(a.asname or "Recovery")
         if node.module == "json":
             for a in node.names:
                 if a.name in JSON_OPS:
@@ -156,9 +321,12 @@ class _FileScan(ast.NodeVisitor):
         self.module_aliases.append(set())
         self.func_aliases.append({})
         self.fn_stack.append(node)
+        self.scope_names.append(node.name)  # type: ignore[attr-defined]
         saved = (getattr(self, "_flow", None), getattr(self, "_fn_node", None))
         self._analyse_function(node)
+        self._recover_defaults(node.args, self._qualname())
         self.generic_visit(node)
+        self.scope_names.pop()
         self._flow, self._fn_node = (
             saved  # a nested function must not replace the enclosing function's flow data
         )
@@ -171,6 +339,19 @@ class _FileScan(ast.NodeVisitor):
 
     def visit_AsyncFunctionDef(self, node: ast.AST) -> None:  # noqa: N802
         self._scoped(node)
+
+    def visit_ClassDef(self, node: ast.ClassDef) -> None:  # noqa: N802
+        self.scope_names.append(node.name)
+        self.generic_visit(node)
+        self.scope_names.pop()
+
+    def visit_Lambda(self, node: ast.Lambda) -> None:  # noqa: N802
+        self._recover_defaults(node.args, self._qualname() + ".<lambda>")
+        self.generic_visit(node)  # calls in a lambda body take the enclosing function's key
+
+    def visit_Module(self, node: ast.Module) -> None:  # noqa: N802
+        self.generic_visit(node)
+        self._resolve_recover_sites()
 
     # -- per-function data flow (names only) -----------------------------------------------------------------
     def _analyse_function(self, fn: ast.AST) -> None:
@@ -280,10 +461,80 @@ class _FileScan(ast.NodeVisitor):
             )
             if name in LEGACY:
                 self.counts[f"legacy:{name}"] += 1
+        self._recover_call(node)
         self.generic_visit(node)
 
-    def _marked(self, node: ast.Call) -> bool:
+    # -- the `recover:` category (#838 B1): a read that leaves a damaged file for its caller -----------------------
+    def _qualname(self) -> str:
+        return ".".join(self.scope_names) or "<module>"
+
+    def _recover_call(self, node: ast.Call) -> None:
+        """Remember a call that may match: R1 (a raising `recover=` to a non-JSONL callee) or R2 (`strict=True` to a JSONL reader)."""
+        callee = _callee_text(node)
+        by_name = {k.arg: k.value for k in node.keywords if k.arg}
         span = {node.lineno, node.end_lineno or node.lineno}
+        if _callee_matches(callee, JSONL_READERS):
+            strict = by_name.get("strict")
+            if isinstance(strict, ast.Constant) and strict.value is True:
+                self._recover_pending.append((self._qualname(), span, None))
+        elif "recover" in by_name:
+            self._recover_pending.append((self._qualname(), span, by_name["recover"]))
+
+    def _recover_defaults(self, args: ast.arguments, key_name: str) -> None:
+        positional = [*args.posonlyargs, *args.args]
+        pairs = list(zip(positional[len(positional) - len(args.defaults) :], args.defaults, strict=True))
+        pairs += [(a, d) for a, d in zip(args.kwonlyargs, args.kw_defaults, strict=True) if d is not None]
+        for arg, default in pairs:
+            if arg.arg == "recover":
+                span = set(range(arg.lineno, (default.end_lineno or default.lineno) + 1))
+                self._recover_pending.append((key_name, span, default))
+
+    def _raising(self, value: ast.AST | None) -> bool:
+        """True for `Recovery.RAISE`/`RESTORE` (the file's own name for `Recovery`, or any `.Recovery.` chain), also under a conditional."""
+        if value is None:  # an R2 strict call: already matched
+            return True
+        if isinstance(value, ast.IfExp):
+            return self._raising(value.body) or self._raising(value.orelse)
+        if isinstance(value, ast.Attribute) and value.attr in RAISING_RECOVERY:
+            base = value.value
+            if isinstance(base, ast.Name):
+                return base.id in self.recovery_names
+            return isinstance(base, ast.Attribute) and base.attr == "Recovery"
+        return False
+
+    def _resolve_recover_sites(self) -> None:
+        # Resolved after the whole module is visited, so an import below its use, or inside another function, still resolves.
+        for key, span, value in self._recover_pending:
+            if self._raising(value) and not self._marked(span):
+                self.counts[RECOVER_PREFIX + key] += 1
+
+    # -- the `skip` category: a try around a shared reader whose handler swallows the fault -----------------------
+    def visit_Try(self, node: ast.Try) -> None:  # noqa: N802 - ast.NodeVisitor protocol
+        if _calls_a_reader(node.body):
+            for handler in node.handlers:
+                if not self._handler_is_cleared(handler):
+                    self.counts["skip"] += 1
+        self.generic_visit(node)
+
+    visit_TryStar = visit_Try  # noqa: N815 - ast.NodeVisitor protocol; `except*` handlers count like `except`
+
+    def _handler_is_cleared(self, handler: ast.ExceptHandler) -> bool:
+        if _always_raises(handler.body):
+            return True
+        # a hand-off clears the handler only when it always runs: a call under an if, loop or inner try may not
+        unconditional = [s for s in handler.body if not isinstance(s, _CONDITIONAL_STATEMENTS)]
+        if any(
+            _callee_matches(_callee_text(c), REPAIR_HANDOFFS)
+            for c in _scope_calls(unconditional, own_try_bodies=False)
+        ):
+            return True
+        # the marker may sit on the `except` line, or on a continuation line of a multi-line header, or (one-line handler) on the line of
+        # its single statement; a marker on the first body line of a multi-line handler does not count
+        type_end = handler.type.end_lineno if handler.type is not None else handler.lineno
+        header_end = max(type_end or handler.lineno, handler.body[0].lineno - 1)
+        return self._marked(set(range(handler.lineno, header_end + 1)))
+
+    def _marked(self, span: set[int]) -> bool:
         for ln in span:
             m = MARKER.search(self.lines[ln - 1])
             if m:
@@ -294,7 +545,7 @@ class _FileScan(ast.NodeVisitor):
         return False
 
     def _classify(self, node: ast.Call, op: str) -> None:
-        if self._marked(node):
+        if self._marked({node.lineno, node.end_lineno or node.lineno}):
             return
         file_vars, assigned, write_arg_names = getattr(self, "_flow", (set(), {}, set()))
         in_function = bool(self.fn_stack)
@@ -408,6 +659,20 @@ def parse_allowlist(text: str) -> dict[tuple[str, str], Entry]:
     return out
 
 
+def _route_hint(kind: str) -> str:
+    if kind.startswith(RECOVER_PREFIX):
+        return (
+            "this read hands a damaged file to its caller: move it to CONTENT, HEAL or the walk, or mark the site "
+            "`# json-io: ok -- <spec section>` when its caller repairs or replaces the file"
+        )
+    if kind == "skip":
+        return (
+            "re-raise the fault, or mark the handler `# json-io: ok -- <spec section>`; "
+            "a handler that only logs still counts until the read reports the fault itself"
+        )
+    return "route it through brain.health.json_io"
+
+
 def compare(
     root: Path, observed: dict[str, Counter[str]], allow: dict[tuple[str, str], Entry]
 ) -> tuple[list[str], list[str]]:
@@ -419,7 +684,7 @@ def compare(
         exists = (root / rel).exists()
         if obs > entry.count:
             errors.append(
-                f"{rel}: {obs} `{kind}` site(s), allowlist says {entry.count}: route it through brain.health.json_io"
+                f"{rel}: {obs} `{kind}` site(s), allowlist says {entry.count}: {_route_hint(kind)}"
             )
         elif obs < entry.count:
             if entry.incoming:
@@ -437,9 +702,12 @@ def compare(
     for rel, counts in observed.items():
         for kind, n in counts.items():
             if n > 0 and (rel, kind) not in allow:
-                errors.append(
-                    f"{rel}: {n} `{kind}` site(s) not in the allowlist: use brain.health.json_io (or `# json-io: ok -- reason`)"
+                hint = (
+                    _route_hint(kind)
+                    if kind == "skip" or kind.startswith(RECOVER_PREFIX)
+                    else "use brain.health.json_io (or `# json-io: ok -- reason`)"
                 )
+                errors.append(f"{rel}: {n} `{kind}` site(s) not in the allowlist: {hint}")
     return errors, warns
 
 
@@ -559,7 +827,7 @@ def test_cs2_b_each_pattern_family_is_classified(source: str, expected: dict[str
 
 def test_cs2_b_the_legacy_helper_files_do_not_count_their_own_definitions() -> None:
     src = "def attempt_heal(p, f):\n    return attempt_heal(p, f)\n"
-    assert scan_source(src, "brain/health/attempt_heal.py") == Counter()
+    assert scan_source(src, "brain/health/jsonl_reader.py") == Counter()
 
 
 def _allow(text: str) -> dict:
@@ -749,52 +1017,51 @@ _DELETED_LEGACY_NAMES = {
     "read_last_n_jsonl_lines",
 }
 
-# Frozen copies of what the held felt-time files still call, byte for byte (main's rulings, 2026-10-18).
-_KEPT_SAVE_WITH_BACKUP = (
-    "def save_with_backup(path: Path, data: Any, backup_count: int = 3) -> None:\n"
-    '    """Atomic JSON save with .bak rotation. Delegates to save_with_backup_text."""\n'
-    '    save_with_backup_text(path, json.dumps(data, indent=2) + "\\n", backup_count=backup_count)'
-)
+
+def _def_names(source: str) -> set[str]:
+    """The names of the top-level defs and classes of a source text."""
+    return set(_top_defs(ast.parse(source)))
 
 
-def _defs(path: Path) -> dict[str, ast.AST]:
-    tree = ast.parse(path.read_text(encoding="utf-8"))
+def _top_defs(tree: ast.Module) -> dict[str, ast.AST]:
     return {
         n.name: n for n in tree.body if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
     }
 
 
-def test_pc2_legacy_names_are_undefined_and_kept_helpers_are_exact() -> None:
+# The one place a JSONL line is judged, below json_io (#643); a new function here changes `test_pc2` (#838 spec 11.1 (2)).
+_JSONL_READER_DEFS = {
+    "JsonlLineError",
+    "UnloadableJsonlLineError",
+    "LineVerdict",
+    "classify_line",
+    "_parse_lines",
+    "first_damaged_line",  # the shared save's check before a rotation (#838 7.1)
+}
+# The functions of json_io.py that judge or parse a JSONL line; a new hand-written skip loop there changes this set
+# (#838 spec 11.1 (3)).
+_JSON_IO_LINE_JUDGES = {"_stream", "_stream_raw", "_reversed_rows"}
+_LINE_JUDGING_CALLS = {"classify_line", "_parse_lines", "json.loads", "json.load"}
+
+
+def _line_judges(source: str) -> set[str]:
+    """The names of the functions in ``source`` whose own body (nested defs excluded) judges or parses a line."""
+    return {
+        fn.name
+        for fn in ast.walk(ast.parse(source))
+        if isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef))
+        and any(_callee_text(c) in _LINE_JUDGING_CALLS for c in _scope_calls(fn.body, own_try_bodies=False))
+    }
+
+
+def test_pc2_legacy_names_are_undefined_and_the_line_reader_holds_only_its_parts() -> None:
     from tests.source_tree import brain_sources, brain_trees
 
     for rel, tree in brain_trees().items():
         defined = {n.name for n in ast.walk(tree) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))}
         assert not (defined & _DELETED_LEGACY_NAMES), (rel, defined & _DELETED_LEGACY_NAMES)
-    heal = REPO / "brain" / "health" / "attempt_heal.py"
-    swb = _defs(heal)["save_with_backup"]
-    assert ast.dump(swb) == ast.dump(ast.parse(_KEPT_SAVE_WITH_BACKUP).body[0]), "save_with_backup must stay byte-identical"
-    reader = _defs(REPO / "brain" / "health" / "jsonl_reader.py")
     # classify_line and LineVerdict are here on purpose (#643): the one place a JSONL line is judged, below json_io
-    assert set(reader) == {
-        "JsonlLineError",
-        "UnloadableJsonlLineError",
-        "LineVerdict",
-        "classify_line",
-        "_parse_lines",
-        "iter_jsonl_skipping_corrupt",
-    }
-    # The only brain modules that still call the kept helpers are the held felt-time files.
-    importers = set()
-    for rel, text in brain_sources().items():
-        if rel in ("brain/health/attempt_heal.py", "brain/health/jsonl_reader.py", "brain/health/json_io.py"):
-            continue
-        if re.search(r"import[^\n]*\b(save_with_backup|iter_jsonl_skipping_corrupt)\b", text):
-            importers.add(rel)
-    assert importers == {
-        "brain/felt_time/state.py",
-        "brain/felt_time/chat_log.py",
-        "brain/felt_time/anchors.py",
-    }, importers
+    assert _def_names(brain_sources()["brain/health/jsonl_reader.py"]) == _JSONL_READER_DEFS
 
 
 def test_cs2_h_the_allowlist_end_state_has_only_not_file_io_and_held_entries() -> None:
@@ -804,29 +1071,172 @@ def test_cs2_h_the_allowlist_end_state_has_only_not_file_io_and_held_entries() -
             continue
         assert entry.tag.startswith("held:"), f"{rel}::{kind} is neither not-file-io nor held: {entry.tag!r}"
         assert not entry.permanent, f"{rel}::{kind}: permanent entries are in-site markers now"
+        if kind == "skip" or kind.startswith(RECOVER_PREFIX):
+            assert entry.tag == SKIP_HELD_TAG, f"{rel}::{kind}: {entry.tag!r}"
     assert not any(k == "indirect" for (_r, k) in allow)
 
     # A closed set: a new `held:` entry (or a new in-site marker file) is a decision, so it changes this test too.
     held = {rel for (rel, kind), entry in allow.items() if entry.tag.startswith("held:")}
     assert held == {
-        "brain/bridge/persona_state.py",
+        "brain/body/energy_inputs.py",
+        "brain/bridge/call_counter.py",
+        "brain/bridge/cli_throttle.py",
         "brain/bridge/provider.py",
-        "brain/felt_time/anchors.py",
+        "brain/bridge/server.py",
+        "brain/bridge/shutdown_progress.py",
+        "brain/bridge/supervisor.py",
+        "brain/chat/engine.py",
+        "brain/emotion/engine_files.py",
+        "brain/emotion/vocabulary_file.py",
         "brain/felt_time/chat_log.py",
-        "brain/felt_time/state.py",
-        "brain/health/attempt_heal.py",
+        "brain/files/protected_memory.py",
+        "brain/health/soul_candidate_repair.py",
+        "brain/ingest/buffer.py",
+        "brain/ingest/pipeline.py",
+        "brain/memory/recall_diagnostics.py",
+        "brain/migrator/companion_emergence.py",
+        "brain/model_migration.py",
+        "brain/recovery/cli.py",
     }, held
     from tests.source_tree import brain_sources
 
     marked = {rel for rel, text in brain_sources().items() if "# json-io: ok --" in text}
     assert marked == {
+        "brain/recovery/cli.py",  # #838 3.6: the dry run's JSON line on stdout for a refused database, no file
+        "brain/build_identity.py",  # #838 2.1: the installed package's stamp is not a saved file and is never repaired
+        # #838 step 24 (6.4): store-open sites; the shared open reports a refused open
+        "brain/bridge/feed.py",
+        "brain/chat/pass2_queue.py",  # #838 2.3, B72: a queue fault is reported and goes no further; it must not reach the reply
+        "brain/bridge/persona_state.py",
+        "brain/bridge/server.py",
+        "brain/bridge/supervisor.py",
+        "brain/chat/prompt.py",
+        "brain/engines/consolidation.py",
+        "brain/felt_time/__init__.py",
+        "brain/health/walker.py",
+        "brain/initiate/review.py",
+        "brain/initiate/tools.py",
+        "brain/kindled_link/relationship.py",
+        "brain/memory/floor_startup.py",
+        "brain/memory/known_names.py",
+        "brain/memory/relevance.py",
+        "brain/self_model/resolve.py",
+        "brain/bridge/db_repair.py",  # #838 step 24 (8.5): an unparseable damage note is rebuilt
         "brain/cli.py",
+        "brain/creative/dna.py",  # #838 B1: the kept recover sites (bundled defaults, migration sources, repair and reload)
+        "brain/emotion/engine_files.py",  # #838 step 15 (4.6): `read_changes`' repair of a change-log file; its two handlers
+        "brain/emotion/persona_loader.py",  # #838 step 6 (3.9): the reload's I/O-fault handler keeps the held copy
+        "brain/emotion/vocabulary_file.py",
+        "brain/engines/_interests.py",
+        "brain/engines/reflex.py",
+        "brain/felt_time/state.py",  # #838 step 31 (10.2): felt time's repairing read; both readers catch its raise
+        "brain/health/daily_copy.py",  # #838 step 29 (2.3): a `rolled_to` pointer that cannot be read stops that buffer's step
+        "brain/chat/voice.py",  # #838 step 35 (6.5): a question that cannot be written never stops the reply's read
+        "brain/recovery/engine.py",  # #838 step 35 (8.7): a damage note that cannot be read is taken for new damage
+        "brain/health/damage_note.py",  # #838 step 23 (8.5): an unreadable damage note counts as a note
+        "brain/health/question_notice.py",  # #838 step 30 (6.5): a note that cannot be written and an answer that cannot be read
+        "brain/initiate/adaptive.py",  # #838 step 40 (3.10): a hand-written file that is damaged is left, the mode is the default
+        "brain/health/unreadable.py",  # #838 step 30 (6.5): a database copy or pair record that cannot be used
         "brain/health/log_rotation.py",
         "brain/ingest/buffer.py",
+        "brain/ingest/extraction_backfill.py",  # #838 step 11b (2.3): a cursor that cannot be read, reported by the read
+        "brain/memory/judge_lora.py",  # #838 step 11b (2.3): a judge pointer that cannot be read, reported by the read
+        "brain/kindled_link/identity.py",  # #838 step 18 (9.3): a fingerprint record that cannot be read, reported by the read
+        "brain/initiate/audit.py",  # #838 step 28 (4.1): a failed keep-aside has reported itself; the state change is not written
+        "brain/narrative_memory/__init__.py",  # #838 6.4: the arcs pass goes on without a store that refused to open
+        "brain/initiate/emit.py",  # #838 step 26b (2.3): a set-aside queue file that fails to read or delete stays, reported
+        "brain/memory/pending.py",  # #838 step 26b (2.3): the same for the pending queue's set-aside files
         "brain/initiate/reflection.py",  # #841: d_reason's string escape (owner decision 2026-11-28)
+        "brain/migrator/companion_emergence.py",
+        "brain/migrator/emergence_kit.py",
         "brain/migrator/og.py",
+        "brain/migrator/og_interests.py",
+        "brain/migrator/og_journal_dna.py",
+        "brain/migrator/og_reflex.py",
+        "brain/migrator/og_reflex_log.py",
+        "brain/migrator/og_soul.py",
+        "brain/tunables.py",  # #838 step 7 (10.1): the settings reader's handlers
+        "brain/tunables_migration.py",
         "brain/update/overlay_hook.py",
     }, marked
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# The `skip` category (#838 step 1, spec 11.1 and 11.2)
+# ---------------------------------------------------------------------------------------------------------------
+
+_NO_BASE = (
+    "the scanner and its pinned sets are new test code over unchanged product code, so the base passes by design; "
+    "a scanner that counts nothing leaves allowlist entries with no site, which fails the tree check in this file"
+)
+
+
+@functools.cache
+def _brain_defs_by_name() -> dict[str, tuple[tuple[str, ast.Module, ast.AST], ...]]:
+    """Every def or class of ``brain/`` by name, as ``(path, module tree, node)``: one walk of the shared parsed trees per process.
+
+    Walking all of ``brain/`` once per looked-up name used 12 s of CPU in one test (CI's 2 s budget); the lookups share this index.
+    """
+    from tests.source_tree import brain_trees
+
+    index: dict[str, list[tuple[str, ast.Module, ast.AST]]] = defaultdict(list)
+    for rel, tree in brain_trees().items():
+        for n in ast.walk(tree):
+            if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                index[n.name].append((rel, tree, n))
+    return {name: tuple(found) for name, found in index.items()}
+
+
+def _defined_in_brain(name: str, module_stem: str | None = None):
+    """The def or class nodes called ``name`` in ``brain/`` (only in ``<module_stem>.py`` when one is given)."""
+    return [
+        (tree, n)
+        for rel, tree, n in _brain_defs_by_name().get(name, ())
+        if module_stem is None or Path(rel).stem == module_stem
+    ]
+
+
+def _reaches_a_store_open(tree: ast.Module, node: ast.AST) -> bool:
+    """True when ``node`` calls the shared open or ``sqlite3.connect``, directly or through a helper of the same module."""
+    module_defs = {
+        n.name: n for n in ast.walk(tree) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
+    }
+    pending, seen = [node], set()
+    while pending:
+        current = pending.pop()
+        for c in ast.walk(current):
+            if not isinstance(c, ast.Call):
+                continue
+            text = _callee_text(c)
+            if text == "sqlite3.connect" or _callee_matches(text, {"open_store_connection"}):
+                return True
+            helper = text.rsplit(".", 1)[-1]
+            if helper in module_defs and helper not in seen:
+                seen.add(helper)
+                pending.append(module_defs[helper])
+    return False
+
+
+@pytest.mark.no_base_failure(reason=_NO_BASE)
+def test_cs2_i_every_pinned_name_is_defined_in_brain_and_every_store_opener_opens_a_store() -> None:
+    plain = SHARED_READERS | STORE_OPENERS | WRAPPER_READERS
+    for name in sorted(plain):
+        assert _defined_in_brain(name), f"{name} is not defined in brain/: a rename blinded the skip category"
+    for qualified in sorted(REPAIR_HANDOFFS):
+        module, _, name = qualified.rpartition(".")
+        assert _defined_in_brain(name, module), f"{qualified}: no `{name}` in a module named {module}.py"
+    for name in sorted(STORE_OPENERS):
+        assert any(_reaches_a_store_open(t, n) for t, n in _defined_in_brain(name)), (
+            f"{name} does not reach open_store_connection or sqlite3.connect: it is not a store opener"
+        )
+
+
+@pytest.mark.no_base_failure(reason=_NO_BASE)
+def test_cs2_j_json_io_line_judging_functions_are_pinned() -> None:
+    """Spec 11.1 (3): a new hand-written JSONL skip loop in json_io.py changes this set."""
+    from tests.source_tree import brain_sources
+
+    assert _line_judges(brain_sources()["brain/health/json_io.py"]) == _JSON_IO_LINE_JUDGES
 
 
 if __name__ == "__main__":  # pragma: no cover

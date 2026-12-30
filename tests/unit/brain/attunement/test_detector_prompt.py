@@ -63,6 +63,6 @@ def test_prompt_states_user_pronouns() -> None:
     assert "When a description refers to the user, use he/him." in prompt
 
 
-def test_prompt_user_pronouns_default_she_her() -> None:
+def test_prompt_user_pronouns_default_they_them() -> None:
     prompt = build_detector_system_prompt(companion_name="Mira", user_name="Alex")
-    assert "When a description refers to the user, use she/her." in prompt
+    assert "When a description refers to the user, use they/them." in prompt

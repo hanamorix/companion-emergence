@@ -84,10 +84,11 @@ def test_minimal_keeps_only_what_the_app_reads_back(tmp_path: Path) -> None:
     assert "private body text" not in json.dumps(rec)
 
 
-def test_log_invocation_persona_config_beats_environment(tmp_path: Path, monkeypatch) -> None:
+@pytest.mark.parametrize("level", ["metadata", "minimal"])
+def test_log_invocation_persona_config_beats_environment(tmp_path: Path, monkeypatch, level: str) -> None:
     monkeypatch.setenv("NELL_MCP_AUDIT_LOG_LEVEL", "full")
     (tmp_path / "persona_config.json").write_text(
-        json.dumps({"mcp_audit_log_level": "metadata"}), encoding="utf-8"
+        json.dumps({"mcp_audit_log_level": level}), encoding="utf-8"
     )
 
     log_invocation(

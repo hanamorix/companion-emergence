@@ -149,7 +149,8 @@ class _LockErrorCapture(logging.Handler):
             # database is locked") through this handler's own formatter.
             haystacks.append(self.format(record))
         text = " ".join(haystacks).lower()
-        if "database is locked" in text or ("locked" in text and "database" in text):
+        # "sqlite_busy"/"sqlite_locked": a trace without messages (`without_messages`) names the error instead
+        if "sqlite_busy" in text or "sqlite_locked" in text or ("locked" in text and "database" in text):
             # Round-3 red-team MINOR, fixed: record the actual matched text
             # (including the exception's own "database is locked" message
             # when that's what fired), not just the generic log label --
@@ -717,7 +718,8 @@ def test_stand_in_healthy_loop_passes_every_assertion(tmp_path: Path) -> None:
 
 
 def test_stand_in_clean_finish_shape_passes(tmp_path: Path) -> None:
-    """A forgetting pass that finished in the window clears its cursor but
+    """A forgetting pass that finished in the window leaves no cursor (the stand-in
+    writes none; the real pass leaves its completion record) but
     leaves forgetting_state.json and a non-active row: that is real work."""
     ready = threading.Event()
     _stress_body(

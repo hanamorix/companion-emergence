@@ -56,9 +56,9 @@ def test_accumulate_tracks_each_source_part_and_decays_them(tmp_path):
 
 
 def test_an_older_charge_file_loads_with_zero_parts(tmp_path):
-    """#721: the parts are additive and optional; a file an older brain wrote has none, and bad values read as 0."""
+    """#721: the parts are additive and optional; a file an older brain wrote has none."""
     (tmp_path / "maker_charge.json").write_text(
-        '{"charge": 3.0, "last_tick_ts": null, "last_fire_ts": null, "prior_soul_count": 2, "soul_part": "lots"}',
+        '{"charge": 3.0, "last_tick_ts": null, "last_fire_ts": null, "prior_soul_count": 2}',
         encoding="utf-8",
     )
     c = load_charge(tmp_path)

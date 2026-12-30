@@ -20,6 +20,7 @@ from brain.bridge.supervisor import _run_calibration_tick
 from brain.memory import judge_lora, relevance_judge
 from brain.memory.relevance_judge import FakeRelevanceJudgeProvider
 from brain.memory.store import MemoryStore
+from tests.judge_checkpoint import write_checkpoint
 
 
 def _seed_unlabeled_row(pd: Path) -> None:
@@ -39,7 +40,7 @@ def _place_checkpoint(pd: Path, *, adapter_layout: bool = False) -> Path:
     if adapter_layout:
         (staged / "adapter_config.json").write_text("{}", encoding="utf-8")
     else:
-        (staged / "model.safetensors.txt").write_text("x", encoding="utf-8")
+        write_checkpoint(staged)
     judge_lora.swap_champion_pointer(root, staged)
     return staged
 

@@ -228,6 +228,13 @@ describe("ConnectionPanel — StatusBanner (P3-6 + P4-2)", () => {
     expect(screen.queryByText(/No action needed for normal app use/i)).not.toBeInTheDocument();
   });
 
+  it("shows they/them as the default, in the label and the picker, when pronouns are unset", () => {
+    render(<ConnectionPanel state={baseState()} persona="test" />);
+    expect(screen.getByText("they/them (default)")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "change pronouns" }));
+    expect(screen.getByRole("radio", { name: "they/them" })).toBeChecked();
+  });
+
   it("renders the privacy row marked accent (local-only)", () => {
     render(<ConnectionPanel state={baseState()} persona="test" />);
     expect(screen.getByText(/local-only/i)).toBeInTheDocument();

@@ -229,6 +229,21 @@ class TestPersistence:
         on_disk = json.loads(path.read_text())
         assert on_disk == [record]
 
+    def test_a_damaged_queue_file_keeps_its_good_records_and_gets_no_backup(self, tmp_path):
+        """The queue keeps no backup copy (#838 spec 7.2), so a torn record is left out; the whole ones before it stay (3.13),
+        the next save writes a valid file, and no ``.bak`` file appears."""
+        import json
+
+        path = tmp_path / "pass2_queue.json"
+        path.write_bytes(b'[{"id": "a", "kind": "x"}, {"id"')
+        assert pass2_queue.queue_length(tmp_path) == 1
+
+        record = {"id": pass2_queue.new_record_id(), "kind": "test_probe"}
+        pass2_queue.enqueue(record, persona_dir=tmp_path)
+
+        assert json.loads(path.read_bytes()) == [{"id": "a", "kind": "x"}, record]
+        assert list(tmp_path.glob("pass2_queue.json.bak*")) == []
+
     def test_item_removed_only_after_processing(self, tmp_path):
         """S64: peek shows the item present until AFTER it's dispatched."""
         seen_present_during_run = {}
