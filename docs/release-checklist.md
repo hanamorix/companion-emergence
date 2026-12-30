@@ -24,8 +24,9 @@ Run these commands locally — same shape as CI runs on every PR (`uv`
   - confirm memories ingest
   - run soul review/growth paths that are meant to be active for
     this release
-- Review `docs/audits/` and confirm no unresolved P1/P2 findings
-  apply to the release candidate.
+- Review the open issues labelled `severity:high` and confirm that none
+  of them blocks the release candidate. Name the ones users can run into
+  as known problems in `CHANGELOG.md`.
 
 ## Privacy and local-data checks
 
