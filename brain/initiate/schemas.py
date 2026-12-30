@@ -57,13 +57,13 @@ StateName = Literal[
 def make_candidate_id(now: datetime) -> str:
     """Generate a sortable, unique candidate ID. Format: ic_<iso8601>_<rand>."""
     stamp = now.strftime("%Y-%m-%dT%H-%M-%S")
-    return f"ic_{stamp}_{secrets.token_hex(2)}"
+    return f"ic_{stamp}_{secrets.token_hex(4)}"
 
 
 def make_audit_id(now: datetime) -> str:
     """Generate a sortable, unique audit ID. Format: ia_<iso8601>_<rand>."""
     stamp = now.strftime("%Y-%m-%dT%H-%M-%S")
-    return f"ia_{stamp}_{secrets.token_hex(2)}"
+    return f"ia_{stamp}_{secrets.token_hex(4)}"
 
 
 @dataclass

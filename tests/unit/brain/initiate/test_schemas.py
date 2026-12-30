@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import re
 from datetime import UTC, datetime
+
+import pytest
 
 from brain.initiate.schemas import (
     AuditRow,
@@ -155,3 +158,12 @@ def test_candidate_source_includes_recall_resonance():
 
     valid: CandidateSource = "recall_resonance"  # type: ignore[assignment]
     assert valid == "recall_resonance"
+
+
+@pytest.mark.parametrize("make", ["make_candidate_id", "make_audit_id"])
+def test_ids_from_the_same_second_have_eight_random_digits(make: str) -> None:
+    """With four, two impulses of one second got the same id once in 65,536 times, and one was counted as the other (#1057)."""
+    from brain.initiate import schemas
+
+    made = getattr(schemas, make)(datetime(2026, 5, 11, 14, 32, 4, tzinfo=UTC))
+    assert re.fullmatch(r"i[ac]_2026-05-11T14-32-04_[0-9a-f]{8}", made)
