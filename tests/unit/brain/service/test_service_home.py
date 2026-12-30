@@ -48,17 +48,22 @@ def _home_in(platform: str, config: str) -> str | None:
     return found.group(1) if found else None
 
 
-@pytest.fixture(params=list(BACKENDS))
-def platform(request: pytest.FixtureRequest, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> str:
-    backend, runner, folder, _attr, _encoding = BACKENDS[request.param]
+def _use(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, platform: str) -> str:
+    """Point ``nell service`` at one real backend, with no data folder set in the environment."""
+    backend, runner, folder, _attr, _encoding = BACKENDS[platform]
     monkeypatch.delenv("KINDLED_HOME", raising=False)
     monkeypatch.delenv("NELLBRAIN_HOME", raising=False)
     if not hasattr(os, "getuid"):  # launchd's domain is gui/<uid>; Windows has no os.getuid
         monkeypatch.setattr(os, "getuid", lambda: 501, raising=False)
-    monkeypatch.setattr("brain.service.current_platform", lambda: request.param)
+    monkeypatch.setattr("brain.service.current_platform", lambda: platform)
     monkeypatch.setattr(backend, folder, lambda: tmp_path / "config")
     monkeypatch.setattr(backend, runner, lambda args, **_kw: subprocess.CompletedProcess(args, 0, "", ""))
-    return request.param
+    return platform
+
+
+@pytest.fixture(params=list(BACKENDS))
+def platform(request: pytest.FixtureRequest, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> str:
+    return _use(monkeypatch, tmp_path, request.param)
 
 
 @pytest.fixture
@@ -76,39 +81,42 @@ def _dry_run(capsys: pytest.CaptureFixture[str], nell: Path, *extra: str) -> str
 
 
 @pytest.mark.parametrize(
-    ("env", "expected"),
+    ("option", "kindled", "nellbrain", "winner"),
     [
-        ({"KINDLED_HOME": "new"}, "new"),
-        ({"NELLBRAIN_HOME": "old"}, "old"),
-        ({"KINDLED_HOME": "new", "NELLBRAIN_HOME": "old"}, "new"),
-        ({"KINDLED_HOME": "", "NELLBRAIN_HOME": "old"}, "old"),
-        ({"KINDLED_HOME": ""}, None),
-        ({}, None),
+        ("option", "kindled", "nellbrain", "option"),
+        (None, "kindled", "nellbrain", "kindled"),
+        (None, None, "nellbrain", "nellbrain"),
+        (None, "", "nellbrain", "nellbrain"),  # set but empty counts as not set, as in brain.paths
     ],
 )
-def test_the_dry_run_names_the_folder_from_the_environment(
-    platform: str,
+def test_which_folder_the_service_gets(
     nell: Path,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
-    env: dict[str, str],
-    expected: str | None,
+    option: str | None,
+    kindled: str | None,
+    nellbrain: str,
+    winner: str,
 ) -> None:
-    for name, folder in env.items():
-        monkeypatch.setenv(name, str(tmp_path / folder) if folder else "")
+    """The choice is made once, before any backend, so one backend is enough here. On Windows no source worked before."""
+    platform = _use(monkeypatch, tmp_path, "win32")
+    if kindled is not None:
+        monkeypatch.setenv("KINDLED_HOME", str(tmp_path / kindled) if kindled else "")
+    monkeypatch.setenv("NELLBRAIN_HOME", str(tmp_path / nellbrain))
+    extra = ["--nellbrain-home", str(tmp_path / option)] if option else []
 
-    home = _home_in(platform, _dry_run(capsys, nell))
-
-    assert home == (str(tmp_path / expected) if expected else None)
+    assert _home_in(platform, _dry_run(capsys, nell, *extra)) == str(tmp_path / winner)
 
 
-def test_the_option_wins_over_the_environment(
-    platform: str, nell: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+@pytest.mark.no_base_failure(reason="guards what #1091 must not change: a service without a custom folder names none")
+def test_without_a_custom_folder_the_service_names_none(
+    platform: str, nell: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    monkeypatch.setenv("KINDLED_HOME", str(tmp_path / "from-env"))
-    chosen = tmp_path / "chosen"
-    assert _home_in(platform, _dry_run(capsys, nell, "--nellbrain-home", str(chosen))) == str(chosen)
+    unset = _dry_run(capsys, nell)
+    monkeypatch.setenv("KINDLED_HOME", "")
+    assert _dry_run(capsys, nell) == unset
+    assert "KINDLED_HOME" not in unset
 
 
 def test_the_real_install_writes_what_the_dry_run_shows(
@@ -137,7 +145,7 @@ def test_a_relative_folder_becomes_absolute(
 def test_print_plist_names_the_folder_from_the_environment(
     nell: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    monkeypatch.setattr("brain.service.current_platform", lambda: "darwin")
+    _use(monkeypatch, tmp_path, "darwin")
     monkeypatch.setenv("KINDLED_HOME", str(tmp_path / "data"))
     assert cli.main(["service", "print-plist", "--persona", "trial", "--nell-path", str(nell)]) == 0
     assert _home_in("darwin", capsys.readouterr().out) == str(tmp_path / "data")
@@ -204,6 +212,7 @@ def test_the_bundled_windows_task_sets_the_folder_before_python_looks_for_a_brai
     assert args[:4] == ["supervisor", "run", "--persona", "trial"]
 
 
+@pytest.mark.no_base_failure(reason="runs cmd.exe, so it only runs on Windows and is skipped where that check runs")
 @pytest.mark.skipif(sys.platform != "win32", reason="runs cmd.exe")
 def test_any_other_windows_nell_gets_the_folder(tmp_path: Path) -> None:
     folder = tmp_path / "my tools"
