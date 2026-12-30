@@ -175,7 +175,9 @@ def test_c16_forgetting_sigkill_mid_item_resumes_without_redoing_done(
     assert sorted(scored_order) == sorted(own_ids - {scored_id_1}), (
         f"exactly the 2 remaining items run on resume, once each; scored {scored_order}"
     )
-    assert job_progress.load_progress(persona_dir, "forgetting") == {}, "a clean finish clears the cursor"
+    assert job_progress.load_progress(persona_dir, "forgetting") == {"completed": True}, (
+        "a clean finish replaces the cursor with the completion record"
+    )
     # A foreign scored id means another test leaked a live supervisor thread
     # still running a forgetting pass (#445). Look at the thread name below and
     # at tests that start run_folded threads, first test_c15c_stress.py's joins

@@ -42,9 +42,13 @@ def test_cross_session_does_not_suppress(tmp_path):
     assert should_reflect(sig, tmp_path, kind="attunement", now=old + timedelta(hours=6)) is True
 
 
-def test_corrupt_state_fails_open(tmp_path):
-    (tmp_path / "reflection_state.json").write_text("{not json")
-    assert should_reflect(SalienceSignal.maximal(), tmp_path, kind="attunement", now=_t0()) is True
+@pytest.mark.parametrize("content", ["{not json", "[1]"], ids=["unparseable", "not-an-object"])
+def test_damaged_state_is_read_as_empty_and_replaced(tmp_path, content):
+    (tmp_path / "reflection_state.json").write_text(content)
+    sig = SalienceSignal.maximal()
+    assert should_reflect(sig, tmp_path, kind="attunement", now=_t0()) is True
+    # the gate wrote a good state, so the next turn inside the window is debounced
+    assert should_reflect(sig, tmp_path, kind="attunement", now=_t0() + timedelta(seconds=1)) is False
 
 
 def test_per_kind_independent(tmp_path):

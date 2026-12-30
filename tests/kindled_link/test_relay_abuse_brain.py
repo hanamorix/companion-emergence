@@ -131,6 +131,9 @@ def test_queued_rotation_notice_keeps_the_relay_error(tmp_path):
             env = {"expires_at": "2099-01-01T00:00:00Z"}
             return [{"peer_id": "p", "envelope_json": json.dumps(env)}]
 
+        def get_peer(self, peer_id):
+            return {"consent_state": "paired"}
+
         def clear_rotation_notice(self, peer_id):
             raise AssertionError("a relay failure must leave the notice queued")
 

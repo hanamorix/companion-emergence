@@ -121,6 +121,14 @@ def get_home() -> Path:
     return home.resolve()
 
 
+def kindled_name(persona_dir: Path) -> str:
+    """The kindled's name as a text for the user says it: the persona folder's name with underscores as spaces and the first
+    letter capital, as the chat shows it. There is no other display name. A command (``--persona <name>``) takes the raw folder
+    name."""
+    words = persona_dir.name.replace("_", " ")
+    return words[:1].upper() + words[1:]
+
+
 def get_persona_dir(name: str) -> Path:
     """Return the directory for a specific persona's private data.
 

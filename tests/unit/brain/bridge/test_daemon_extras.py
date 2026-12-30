@@ -654,6 +654,20 @@ def test_acquire_lock_succeeds_on_fresh_persona_dir(tmp_path: Path) -> None:
     assert (persona_dir / daemon.LOCKFILE).exists()
 
 
+def test_a_pid_that_cannot_be_written_leaves_no_lock_held(tmp_path: Path, monkeypatch) -> None:
+    def full_disk(*args):
+        raise OSError(28, "No space left on device")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(daemon.os, "write", full_disk)
+        with pytest.raises(OSError, match="No space left"):
+            daemon.acquire_lock(tmp_path)
+
+    fd = daemon.acquire_lock(tmp_path)
+    assert fd is not None
+    daemon.release_lock(tmp_path, fd)
+
+
 def test_acquire_lock_content_is_irrelevant_only_the_os_lock_matters(
     tmp_path: Path,
 ) -> None:
@@ -870,7 +884,8 @@ def test_cmd_start_rotates_the_bridge_log_before_handing_the_lock_on(
     monkeypatch.setattr("subprocess.Popen", stop_at_spawn)
     with pytest.raises(_StopAtSpawnError):
         daemon.cmd_start(_args("nell"))
-    assert order == ["rotate", "release"]
+    # the first release is the look at the question notice, before the start's own hold of the lock
+    assert order == ["release", "rotate", "release"]
 
 
 def test_a_failed_rotation_never_blocks_a_start(
@@ -1082,7 +1097,7 @@ def test_cmd_start_returns_2_when_lock_held(
     monkeypatch.setattr(daemon, "spawn_detached", fail_spawn)
     rc = daemon.cmd_start(_args("nell"))
     assert rc == 2
-    assert "lockfile held" in capsys.readouterr().err
+    assert "already starting" in capsys.readouterr().err
 
 
 def test_cmd_start_kills_orphan_child_when_health_never_responds(
@@ -1694,10 +1709,7 @@ def test_cmd_stop_on_windows_does_not_fallback_to_sigterm_when_http_fails(
 
 
 def test_cmd_start_refusal_wording_is_byte_identical(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys) -> None:
-    """C28: both refusal strings are byte-identical to today's wording — the
-    state-file pre-check ("bridge already running on port … (pid …)") and
-    the lock branch ("bridge already starting (lockfile held)"). Neither
-    changed shape when the lock mechanism underneath them did."""
+    """C28: both refusal paths say their words: the state-file pre-check (port and process) and the lock branch."""
     from brain.bridge import state_file
 
     _patch_paths(monkeypatch, tmp_path)
@@ -1712,7 +1724,7 @@ def test_cmd_start_refusal_wording_is_byte_identical(tmp_path: Path, monkeypatch
     monkeypatch.setattr(state_file, "is_running", lambda _p: True)
     rc = daemon.cmd_start(_args("nell"))
     assert rc == 2
-    assert "bridge already running on port 51500 (pid 555)" in capsys.readouterr().err
+    assert "already running (port 51500, process 555)" in capsys.readouterr().err
 
     # Second refusal path: is_running False but the OS lock is already held.
     monkeypatch.setattr(state_file, "is_running", lambda _p: False)
@@ -1722,7 +1734,7 @@ def test_cmd_start_refusal_wording_is_byte_identical(tmp_path: Path, monkeypatch
         monkeypatch.setattr(daemon, "acquire_lock", lambda _p: None)
         rc = daemon.cmd_start(_args("nell"))
         assert rc == 2
-        assert "bridge already starting (lockfile held)" in capsys.readouterr().err
+        assert "already starting, or a repair is running" in capsys.readouterr().err
     finally:
         daemon.release_lock(persona_dir, held_fd)
 
@@ -2141,13 +2153,13 @@ def test_cmd_start_child_lost_lock_returns_2_promptly_with_lock_wording(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys
 ) -> None:
     """The child exits 2 (runner.main's refusal) and no live bridge is
-    recorded: report at once with the S57 lock wording, byte-identical, and
+    recorded: report at once with the lock branch's words, and
     return 2, instead of waiting out the 50s readiness window."""
     child = _FakeChild(pid=7001, rc=2, alive_polls=3)
     clock = _early_exit_setup(tmp_path, monkeypatch, child)
     rc = daemon.cmd_start(_args("nell"))
     assert rc == 2
-    assert capsys.readouterr().err == "bridge already starting (lockfile held)\n"
+    assert capsys.readouterr().err == "the app's background service is already starting, or a repair is running\n"
     assert clock["now"] < 1.0  # 4 poll ticks, not the 50s deadline
     assert daemon._spawned_children == {}  # handle dropped
 
@@ -2155,8 +2167,8 @@ def test_cmd_start_child_lost_lock_returns_2_promptly_with_lock_wording(
 def test_cmd_start_child_refused_live_bridge_reports_already_running_and_readiness(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys
 ) -> None:
-    """The child exits 2 because another bridge is live: the S57 'already
-    running' wording (byte-identical) and the live bridge's readiness in
+    """The child exits 2 because another bridge is live: the 'already
+    running' words and the live bridge's readiness in
     `out`, exactly as cmd_start's own pre-check reports it."""
     from brain.bridge import state_file
 
@@ -2179,7 +2191,7 @@ def test_cmd_start_child_refused_live_bridge_reports_already_running_and_readine
     out: dict = {}
     rc = daemon.cmd_start(_args("nell"), out=out)
     assert rc == 2
-    assert capsys.readouterr().err == "bridge already running on port 51777 (pid 8123)\n"
+    assert capsys.readouterr().err == "the app's background service is already running (port 51777, process 8123)\n"
     r = out["readiness"]
     assert (r.pid, r.port, r.auth_token) == (8123, 51777, "tok")
     assert clock["now"] < 1.0

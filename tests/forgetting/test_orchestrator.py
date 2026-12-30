@@ -4,11 +4,13 @@ from unittest.mock import MagicMock
 
 import pytest
 
+from brain import dev_constants
 from brain.felt_time.state import FeltTimeState
 from brain.felt_time.state import persist as persist_felt_time
 from brain.forgetting import FORGETTING_STATE_FILENAME, run_pass
 from brain.memory.pending import PendingQueue
 from brain.memory.store import Memory, MemoryStore
+from brain.utils.damaged_files import move_aside
 
 
 @pytest.fixture
@@ -530,6 +532,8 @@ def test_run_pass_changes_nothing_when_the_soul_exemptions_cannot_be_read(
     with caplog.at_level(logging.WARNING, logger="brain.forgetting"):
         summary = run_pass(tmp_path, event_bus=bus)
 
+    # A damaged soul database leaves a damage note (#838), which refuses the read below.
+    (tmp_path / dev_constants.DAMAGE_NOTE_FILENAME).unlink(missing_ok=True)
     assert _state_of(tmp_path, memory_id) == "active"
     assert summary["faded"] == summary["unfaded"] == summary["lost"] == 0
     assert summary["exemptions_unavailable"] == 1
@@ -680,10 +684,15 @@ def test_430_c4a_unreadable_merge_archive_fails_closed(tmp_path, caplog):
     assert _state_of(tmp_path, memory_id) == "active"
 
 
-def test_a_shown_memory_is_not_faded_while_its_item_waits(tmp_path):
-    claimed, queued = _old_low_salience_memory(tmp_path), _old_low_salience_memory(tmp_path)
+@pytest.mark.parametrize("set_aside", [False, True])
+def test_a_shown_memory_is_not_faded_while_its_item_waits(tmp_path, set_aside):
+    settled, claimed, queued = (_old_low_salience_memory(tmp_path) for _ in range(3))
     queue = PendingQueue(tmp_path)
-    queue.enqueue_reappraisal(claimed, source="recall")
-    queue.claim()
+    queue.enqueue_reappraisals([settled, claimed], source="recall")
+    batch = queue.claim()
+    batch.settle(batch.entries[0])
     queue.enqueue_reappraisal(queued, source="recall")
+    if set_aside:  # as the repair of damaged files leaves them
+        for path in (queue.processing_path, queue.settled_path, queue.path):
+            move_aside(path, tmp_path, "2026-12-01T00-00-00Z", flat=True)
     assert run_pass(tmp_path, event_bus=MagicMock())["exempt"] == 2

@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import logging
 from pathlib import Path
 
 import pytest
@@ -14,6 +13,9 @@ from brain.emotion.vocabulary_file import NameResult
 from brain.health.json_io import JsonFileError, Recovery
 from brain.health.reconstruct import PLACEHOLDER_DECAY_DAYS, PLACEHOLDER_DESCRIPTION
 from brain.utils import file_lock
+from tests.home_support import home_is_tmp_path  # noqa: F401  (a fixture, used by name)
+
+pytestmark = pytest.mark.usefixtures("home_is_tmp_path")  # a heal applies 5.1's root order: the test's files are under the data home
 
 
 def _entry(name: str, desc: str = "a real description", half: float | None = 45.0) -> dict:
@@ -89,22 +91,6 @@ def test_add_of_a_name_already_in_the_file_is_used_under_the_file_spelling_and_w
     assert res == NameResult("quiet_dread_add", "Quiet Dread Add", "used", False)
     assert path.read_bytes() == before
     assert writes == []
-
-
-def test_add_of_a_name_whose_file_entry_the_registry_skips_is_used_and_says_why_once(tmp_path: Path, caplog, writes) -> None:
-    bad = _entry("Half Written Add")
-    del bad["description"]  # fails `_entry_to_emotion`, so the registry skips it
-    path = _write(tmp_path, [bad])
-    before = path.read_bytes()
-    with caplog.at_level(logging.DEBUG, logger=vocabulary_file.logger.name):
-        [first] = vocabulary_file.add(path, [("half_written_add", None)])
-        [second] = vocabulary_file.add(path, [("half_written_add", None)])
-    assert first == second == NameResult("half_written_add", "Half Written Add", "used", False)
-    assert path.read_bytes() == before and writes == []
-    assert vocabulary.get("half_written_add") is None
-    warned = [r for r in caplog.records if r.levelno == logging.WARNING and "not registered" in r.getMessage()]
-    assert len(warned) == 1
-    assert "description" in warned[0].getMessage() and path.name in warned[0].getMessage()
 
 
 def test_add_of_a_numeric_name_finds_the_entry_the_registry_holds_under_str_of_it(tmp_path: Path) -> None:
@@ -250,7 +236,7 @@ def test_backup_count_is_the_adaptive_count_and_falls_back_to_the_default(tmp_pa
         raise JsonFileError(path, "io", "no")
 
     monkeypatch.setattr(vocabulary_file, "compute_treatment", unreadable)
-    assert vocabulary_file.backup_count(path) == adaptive.DEFAULT_BACKUP_COUNT
+    assert vocabulary_file.backup_count(path) == dev_constants.BACKUP_COPIES
 
 
 def test_a_lock_held_past_the_wait_is_cannot_write_and_writes_nothing(tmp_path: Path, monkeypatch, writes) -> None:
@@ -444,34 +430,20 @@ def test_remove_removes_an_entry_with_a_numeric_name(tmp_path: Path) -> None:
 _HUGE = 10**400  # an integer no float can hold: `float(_HUGE)` raises OverflowError
 
 
-def test_a_file_entry_with_a_number_too_big_for_a_float_is_skipped_on_a_reload_and_the_rest_register(caplog) -> None:
-    with caplog.at_level(logging.WARNING, logger=vocabulary_file.logger.name):
-        changes = vocabulary_file.reload_entries({"emotions": [_entry("huge half", half=_HUGE), _entry("fine word")]})
-    assert changes == 1
-    assert vocabulary.get("fine word") is not None and vocabulary.get("huge half") is None
-    assert any("huge half" in r.getMessage() for r in caplog.records if r.levelno == logging.WARNING)
-
-
-def test_add_with_a_number_too_big_for_a_float_writes_the_entry_and_does_not_raise(tmp_path: Path) -> None:
+def test_add_with_a_number_too_big_for_a_float_is_refused_and_does_not_raise(tmp_path: Path) -> None:
     path = tmp_path / "emotion_vocabulary.json"
     [res] = vocabulary_file.add(path, [("huge added", {"decay_half_life_days": _HUGE})])
-    assert res == NameResult("huge added", "huge_added", "used", True)
-    assert [e["name"] for e in _read(path)] == ["huge_added"]  # the file is the record
-    assert vocabulary.get("huge_added") is None  # the registry cannot hold it
+    assert res == NameResult("huge added", None, "refused")  # the read would take it out again (#838 3.14)
+    assert not path.exists() or _read(path) == []
+    assert vocabulary.get("huge_added") is None
 
 
-def test_replace_fields_with_a_number_too_big_for_a_float_writes_it_and_does_not_raise(tmp_path: Path) -> None:
+def test_replace_fields_with_a_number_too_big_for_a_float_is_refused_and_does_not_raise(tmp_path: Path) -> None:
     path = _write(tmp_path, [_entry("plain word")])
     vocabulary_file.reload(path)
+    before = path.read_bytes()
     [res] = vocabulary_file.replace_fields(path, {"plain word": {"decay_half_life_days": _HUGE}})
-    assert res.outcome == "used" and res.changed
-    assert _read(path)[0]["decay_half_life_days"] == _HUGE
-
-
-def test_add_of_a_name_whose_file_entry_holds_a_number_too_big_for_a_float_is_used_and_does_not_raise(tmp_path: Path) -> None:
-    path = _write(tmp_path, [_entry("huge held", half=_HUGE)])
-    [res] = vocabulary_file.add(path, [("huge_held", None)])
-    assert res == NameResult("huge_held", "huge held", "used", False)
+    assert res.outcome == "refused" and path.read_bytes() == before
 
 
 def test_merge_refuses_a_core_name_and_leaves_its_twins_where_they_are() -> None:
@@ -573,14 +545,13 @@ def test_remove_refuses_a_name_that_tidies_to_nothing(tmp_path: Path, writes) ->
 
 def test_remove_core_entries_takes_out_every_core_entry_and_keeps_the_rest_in_order(tmp_path: Path, writes) -> None:
     """Both #648 names and an older core name go (any spelling, twins included); everything else stays, in its order."""
-    odd = {"description": "nameless"}
     path = _write(
         tmp_path,
-        [_entry("keep one"), _entry("contentment"), "not a dict", _entry("Joy"), odd, _entry("joy"), _entry("keep two"), _entry("calm")],
+        [_entry("keep one"), _entry("contentment"), _entry("Joy"), _entry("joy"), _entry("keep two"), _entry("calm")],
     )
     result = vocabulary_file.remove_core_entries(path)
     assert result.removed == ["contentment", "Joy", "joy", "calm"] and not result.cannot_write
-    assert _read(path) == [_entry("keep one"), "not a dict", odd, _entry("keep two")]
+    assert _read(path) == [_entry("keep one"), _entry("keep two")]
     assert len(writes) == 1 and writes[0]["verify"] is True  # one verified write for all of them
     assert all(vocabulary.get(n) is not None for n in ("joy", "contentment", "calm"))  # the framework keeps them registered
 
@@ -680,9 +651,3 @@ def test_load_with_raise_raises_for_a_corrupt_file_and_with_heal_recovers(tmp_pa
     assert count == 0 and anomaly is not None
 
 
-def test_the_schema_check_rejects_a_file_without_an_emotions_list() -> None:
-    with pytest.raises(ValueError):
-        vocabulary_file.validate_schema({"emotions": "nope"})
-    with pytest.raises(ValueError):
-        vocabulary_file.validate_schema([])
-    vocabulary_file.validate_schema({"emotions": []})

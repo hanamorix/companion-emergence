@@ -9,7 +9,7 @@ Spec: the 2026-05-18 forgetting design (§5), never committed and lost (#797).
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from dataclasses import asdict
 from datetime import UTC, datetime
 from pathlib import Path
@@ -17,6 +17,7 @@ from pathlib import Path
 from brain.emotion import engine
 from brain.forgetting.salience import SalienceInputs
 from brain.health.json_io import Recovery, append_jsonl, iter_jsonl, read_jsonl
+from brain.health.report import report_io_fault
 from brain.memory.name_rules import (
     WORD_RE as _WORD_RE,
 )
@@ -33,6 +34,39 @@ from brain.utils.finite import clamp_nonfinite
 GRAVEYARD_FILENAME = "forgotten_memories.jsonl"
 
 
+def _newest(entries: Iterable[dict]) -> list[dict]:
+    """The last line in the file for each memory id, in file order; a line with no id, or an id that is not text, is kept.
+
+    An older line of the same memory stays in the file, and in the daily copy, and is not shown.
+    Accepted edge (P4): a put-back from the daily copy knows a line by its text, then by its id, so for a memory with several lines
+    that the file has lost it can put an older text after a newer one, and the older one is then shown.
+    """
+    kept: dict[object, dict] = {}
+    for number, entry in enumerate(entries):
+        memory_id = entry.get("memory_id")
+        key = memory_id if isinstance(memory_id, str) else number
+        kept.pop(key, None)  # so the order is that of the lines that are kept
+        kept[key] = entry
+    return list(kept.values())
+
+
+def held_ids(persona_dir: Path) -> dict[str, str]:
+    """The last text the graveyard holds for each memory id: one read of the file, for the guard in :func:`append`.
+
+    When the read raises, the guard is skipped: the failure is reported through the alarm log (6.1, an I/O fault row for the
+    graveyard, throttled per file) and an empty map comes back, so the forgetting pass goes on and writes its line as before.
+    Accepted edge [S75, #646]: a valid-JSON line the parser cannot load (an integer of more than 4,300 digits, nesting too deep)
+    left in the graveyard makes ``read_all`` raise, so a memory that returned after a restore can get a second line with the
+    same text until that line is dealt with; an app-written file never contains one.
+    """
+    try:
+        entries = read_all(persona_dir)
+    except Exception as exc:  # noqa: BLE001 - any failed read skips the guard; the pass must not stop on it
+        report_io_fault(persona_dir, persona_dir / GRAVEYARD_FILENAME, exc)
+        return {}
+    return {e["memory_id"]: e.get("summary") for e in entries if isinstance(e.get("memory_id"), str)}
+
+
 def append(
     persona_dir: Path,
     *,
@@ -42,8 +76,9 @@ def append(
     lived_age_hours: float,
     reason: str,
     hebbian_neighbors: list[tuple[str, float]] | None = None,
-) -> None:
-    """Atomic append to forgotten_memories.jsonl.
+    held: dict[str, str] | None = None,
+) -> bool:
+    """Atomic append to forgotten_memories.jsonl; False, and no line, when the last line of this id has exactly this text.
 
     Mirrors brain/growth/arc_storage.append_removed_arc exactly:
     file_lock + open(path, 'ab') + os.fsync for Windows-safe concurrent
@@ -51,7 +86,15 @@ def append(
 
     Graveyard write MUST happen before hard_delete — per spec §4
     "write JSONL entry first".
+
+    A memory that returns after a restore and is forgotten again with the same text gets no second line. With any other text (a
+    changed date included) it gets a new line, and the readers take that one. ``held`` is the map from :func:`held_ids`: a pass
+    reads it once and gives it to every append, and a line written puts its text into it; without it the graveyard is read here,
+    once for this call.
     """
+    texts = held_ids(persona_dir) if held is None else held
+    if texts.get(memory.id) == memory.content:
+        return False
     persona_dir.mkdir(parents=True, exist_ok=True)
     live_engine = engine.engine_for(persona_dir)
     entry = {
@@ -74,6 +117,8 @@ def append(
     }
     path = persona_dir / GRAVEYARD_FILENAME
     append_jsonl(path, clamp_nonfinite(entry, where=f"graveyard entry {memory.id}"), fsync=True)  # recovery float()s the neighbour weights
+    texts[memory.id] = memory.content
+    return True
 
 
 #: Ordinary query words shorter than this are not searched (today's minimum,
@@ -183,7 +228,7 @@ def search(
         return []
     hints = words | {w for phrase in name_phrases for w in phrase}
     hits: list[tuple[dict, bool]] = []
-    for entry in iter_jsonl(path, recover=Recovery.RAISE):
+    for entry in _newest(iter_jsonl(path, recover=Recovery.RAISE, persona_dir=persona_dir)):
         matched, by_name = _field_matches(entry.get("summary") or "", words, name_phrases, hints)
         if matched:
             hits.append((entry, by_name))
@@ -193,10 +238,13 @@ def search(
     return [entry for entry, _ in hits[:limit]]
 
 
-def read_all(persona_dir: Path) -> list[dict]:
-    """All graveyard entries in append order.
+def read_all(persona_dir: Path, *, read_only: bool = False) -> list[dict]:
+    """The newest entry of each memory, in append order (:func:`_newest`).
 
     Used by the ambient prompt block to count recent losses. Pure read —
-    no mutation, no sorting. Returns empty list if file absent.
+    no mutation, no sorting. Returns empty list if file absent. ``read_only``
+    (a dry run) writes no alarm-log row for a file that cannot be read.
     """
-    return read_jsonl(persona_dir / GRAVEYARD_FILENAME, recover=Recovery.RAISE)
+    return _newest(
+        read_jsonl(persona_dir / GRAVEYARD_FILENAME, recover=Recovery.RAISE, persona_dir=None if read_only else persona_dir)
+    )

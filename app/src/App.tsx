@@ -35,6 +35,8 @@ import { useSoulFlash } from "./useSoulFlash";
 import { useRestartBridge } from "./hooks/useRestartBridge";
 import { useBridgeWatchdog } from "./hooks/useBridgeWatchdog";
 import { StopProgress } from "./components/panels/StopProgress";
+import { DamageNotice } from "./components/DamageNotice";
+import { NoticeBox } from "./components/ui";
 import { Wizard } from "./wizard/Wizard";
 import { PersonaPicker } from "./wizard/PersonaPicker";
 import { errString } from "./lib/errString";
@@ -174,6 +176,8 @@ export default function App() {
       <BootScreen subtitle={`Starting brain for ${phase.persona}…`}>
         {/* #456 (C17 h): a bridge still stopping at launch is waited for, with the same display and offer */}
         <StopProgress persona={phase.persona} currentMode="bridge_down" />
+        {/* #838: the start waits here while a damaged database is repaired */}
+        <DamageNotice persona={phase.persona} />
       </BootScreen>
     );
   }
@@ -275,7 +279,8 @@ function BridgeErrorScreen({
           display: "flex",
           flexDirection: "column",
           alignItems: "center",
-          justifyContent: "center",
+          justifyContent: "safe center", // the top stays reachable when the notices below make it scroll
+          overflowY: "auto",
           gap: 14,
           width: "100vw",
           height: "100vh",
@@ -314,6 +319,10 @@ function BridgeErrorScreen({
           <BootButton onClick={onOpenAnyway}>Open degraded</BootButton>
           <BootButton onClick={onRunSetup}>Re-run setup</BootButton>
           <BootButton onClick={() => void copyDiagnostics()}>Copy diagnostics</BootButton>
+        </div>
+        {/* #838: a file that cannot be read can be what keeps the bridge from starting; a yes is followed by a Retry. */}
+        <div style={{ width: "100%", maxWidth: 460 }}>
+          <DamageNotice persona={persona} onYes={onRetry} />
         </div>
         {logPath && (
           <div style={{ marginTop: 16, fontSize: 11, color: "var(--mauve)", textAlign: "left", maxWidth: 460 }}>
@@ -623,6 +632,8 @@ function Ready({ config, setConfig, persona }: ReadyProps) {
             />
           </div>
         )}
+        {/* #838: read from the persona folder, not from the state: the bridge is off while a database is repaired. */}
+        <DamageNotice persona={persona} />
         {state?.tunables_notice && (
           <NoticeBox testId="tunables-notice">{tunablesNoticeMessage(state.tunables_notice)}</NoticeBox>
         )}
@@ -649,29 +660,6 @@ function Ready({ config, setConfig, persona }: ReadyProps) {
           mode={stateError ? "bridge_down" : (state?.mode ?? "live")}
         />
       </div>
-    </div>
-  );
-}
-
-/** One small status box above the chat, for a notice the brain keeps for the window (the tunables notice, the rebuild notice, the memory-model download notice).
- *  It has no state and no button: a notice shown here cannot be closed, it goes when the brain stops sending it. */
-function NoticeBox({ testId, children }: { testId: string; children: ReactNode }) {
-  return (
-    <div
-      role="status"
-      data-testid={testId}
-      style={{
-        border: "1px solid var(--panel-border, rgba(234,222,218,0.18))",
-        borderRadius: 8,
-        padding: 10,
-        background: "var(--panel-bg)",
-        fontSize: 11,
-        lineHeight: 1.5,
-        color: "var(--text-mute)",
-        wordBreak: "break-word",
-      }}
-    >
-      {children}
     </div>
   );
 }

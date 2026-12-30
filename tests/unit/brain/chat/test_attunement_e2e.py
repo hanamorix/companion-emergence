@@ -312,7 +312,7 @@ def test_ambient_block_injected_when_current_read_exists(tmp_path: Path):
 
     assert "warm" in block, f"tone_label not in attunement block: {block!r}"
     assert "flowing" in block, f"cadence_label not in attunement block: {block!r}"
-    assert "What you sense about her right now" in block
+    assert "What you sense about them right now" in block
 
 
 def test_ambient_block_absent_when_no_state(tmp_path: Path):

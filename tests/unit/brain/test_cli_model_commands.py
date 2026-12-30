@@ -49,7 +49,7 @@ def test_set_sonnet_writes_the_chat_default_id_with_no_probe_and_keeps_the_entry
 
 def test_set_sonnet_when_the_value_already_is_the_default_says_so_and_leaves_the_file_alone(capture_claude_argv, capsys) -> None:
     assert _run(["set", "sonnet"]) == 0
-    assert not _PATH().exists()  # nothing to write and no file yet: not created
+    assert tunables.get_raw(_CHAT) == "claude-sonnet-5"  # the settings sync's entry; the set wrote nothing over it
     tunables.set_values({"other.key": 1})
     before = _PATH().stat().st_mtime_ns
     capsys.readouterr()

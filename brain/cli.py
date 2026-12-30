@@ -7,6 +7,7 @@ since shipped — see the resolved-stubs note below `_build_args_from_config`.
 from __future__ import annotations
 
 import argparse
+import functools
 import json
 import logging
 import os
@@ -14,10 +15,16 @@ import shutil
 import subprocess
 import sys
 import time
+from collections.abc import Callable
 from pathlib import Path
 
-from brain import __version__, prompt_strings
-from brain.bridge import state_file
+from brain import (
+    __version__,
+    dev_constants,
+    folder_updates,  # noqa: F401 - imported early, see APP_NUMBER there
+    prompt_strings,
+)
+from brain.bridge import state_file, stop_watch
 from brain.bridge.provider import get_provider
 from brain.emotion import engine as emotion_engine
 from brain.emotion import engine_files, vocabulary_access, vocabulary_file
@@ -29,10 +36,24 @@ from brain.engines.dream import DreamEngine
 from brain.engines.heartbeat import HeartbeatConfig, HeartbeatEngine
 from brain.engines.reflex import ReflexEngine
 from brain.engines.research import ResearchEngine
+from brain.health import damage_note
 from brain.health.alarm import compute_pending_alarms
-from brain.health.json_io import JsonFileError, Recovery, append_jsonl, iter_jsonl, read_jsonl
+from brain.health.anomaly import BrainIntegrityError
+from brain.health.json_io import (
+    DATABASE_STATES,
+    DamagedRead,
+    DryRunReads,
+    JsonFileError,
+    Recovery,
+    dry_kwargs,
+    iter_jsonl,
+    quiet_reads,
+    read_jsonl,
+)
+from brain.health.report import report_row
 from brain.health.walker import walk_persona
 from brain.memory.hebbian import HebbianMatrix
+from brain.memory.judge_lora import champion_dir
 from brain.memory.store import Memory, MemoryStore
 from brain.migrator.cli import build_parser as _build_migrate_parser
 from brain.paths import (
@@ -40,6 +61,7 @@ from brain.paths import (
     get_home,
     get_log_dir,
     get_persona_dir,
+    kindled_name,
     list_persona_names,
 )
 from brain.persona_config import PersonaConfig
@@ -51,6 +73,7 @@ from brain.setup import (
     validate_persona_name,
     write_persona_config,
 )
+from brain.utils.damaged_files import queue_file_of
 from brain.utils.time import iso_utc
 
 # Text externalized to prompt_strings.toml [cli] (issue #129 stage 2b).
@@ -60,16 +83,128 @@ _REFLEX_SYSTEM_PROMPT_SEGMENTS = prompt_strings.register_segments("cli.reflex_sy
 _RESEARCH_SYSTEM_PROMPT_SEGMENTS = prompt_strings.register_segments("cli.research_system_prompt_segments")
 
 
-def _resolve_routing(persona_dir: Path, args: argparse.Namespace) -> tuple[str, str]:
+def _resolve_routing(
+    persona_dir: Path, args: argparse.Namespace, dry_reads: DryRunReads | None = None
+) -> tuple[str, str]:
     """Resolve provider + searcher: CLI flag overrides persona file overrides default.
 
     The brain owns provider/searcher; CLI flags are developer overrides only,
-    never written back. Per principle audit 2026-04-25 (PR-B).
+    never written back. Per principle audit 2026-04-25 (PR-B). ``dry_reads``: a ``--dry-run`` command's collector.
     """
-    config = PersonaConfig.load(persona_dir / "persona_config.json")
+    config = PersonaConfig.load(persona_dir / "persona_config.json", persona_dir=persona_dir, **dry_kwargs(dry_reads))
     provider = getattr(args, "provider", None) or config.provider
     searcher = getattr(args, "searcher", None) or config.searcher
     return provider, searcher
+
+
+def _damaged_label(found: DamagedRead, persona_dir: Path) -> str:
+    """The file as the report names it: relative to the persona folder when it is inside, else its full path."""
+    try:
+        return str(found.path.relative_to(persona_dir))
+    except ValueError:
+        return str(found.path)
+
+
+def offer_dry_run_repairs(reads: DryRunReads, persona_dir: Path, *, ask: bool) -> None:
+    """The end of a ``--dry-run`` command (#838 S99): name each file its reads found damaged (which copy was read, and that it was
+    not repaired) and each thing the dry run skipped, on stderr; then ask once whether to repair what a repair can fix. ``ask`` is
+    False for a command with JSON output or without a terminal: no question is printed, so its last line of output stays its own.
+
+    Yes: each is repaired by the repairing read of its own reader (restored from the newest valid backup or reset, the damaged copy
+    kept aside under ``damaged_files/``). No, end of input, or no question: nothing is written. A file that could not be read
+    (an I/O fault) is named and is not repaired by a yes.
+    """
+    for note in reads.notes:
+        print(note, file=sys.stderr)
+    damaged = reads.damaged
+    if not damaged:
+        return
+    for found in damaged:
+        label = _damaged_label(found, persona_dir)
+        if found.state == "lost_changes":
+            print(f"{label}: damaged, some saved changes are missing. Not repaired.", file=sys.stderr)
+        elif found.state == "damaged_database":
+            print(f"{label}: damaged, not repaired.", file=sys.stderr)
+        elif found.state == "unreadable":
+            print(f"{label}: could not be read. Not repaired.", file=sys.stderr)
+        elif found.copy is None:
+            print(
+                f"{label}: damaged and no backup of it can be used, so the standard content was used. Not repaired.",
+                file=sys.stderr,
+            )
+        elif found.copy == "merged":
+            print(
+                f"{label}: damaged, so its good entries were read together with those in the backups. Not repaired.",
+                file=sys.stderr,
+            )
+        else:
+            print(f"{label}: damaged, so the copy {found.copy} was read. Not repaired.", file=sys.stderr)
+    if not ask or not any(found.repair is not None for found in damaged):
+        return
+    try:
+        stops = {Path(name).name for name in damage_note.STOPPING_DATABASES}
+        stop = any(found.state in DATABASE_STATES and found.path.name in stops for found in damaged)
+        warning = " If you say yes, the app stops while a database is repaired, then starts again by itself." if stop else ""
+        paired = any(found.state in DATABASE_STATES and found.path.name in damage_note.PAIR_DATABASES for found in damaged)
+        if paired:
+            warning += " The memories (memories.db) and the links between them (hebbian.db) are always replaced together."
+        answer = _prompt_yes_no(
+            "Repair the damaged files now? Anything that cannot be recovered will be gone for good. Damaged files from "
+            f"{kindled_name(persona_dir)}'s folder are kept in {persona_dir / dev_constants.DAMAGED_FILES_DIRNAME} for "
+            f"{dev_constants.DAMAGED_FILES_MAX_AGE_DAYS} days and then deleted.{warning}"
+        )
+    except (OSError, ValueError, RuntimeError):  # no terminal to read from (stdin captured, closed or gone): the same as end of input, no
+        answer = False
+    if not answer:
+        return
+    for found, result in reads.repair():
+        label = _damaged_label(found, persona_dir)
+        if isinstance(result, OSError):
+            print(f"{label}: could not be repaired ({result}).", file=sys.stderr)
+        elif found.state == "lost_changes" or result is False:  # False: a damaged database whose open was refused
+            print(f"{label}: repair started.", file=sys.stderr)
+        else:
+            print(f"{label}: repaired.", file=sys.stderr)
+
+
+def _offers_repair(handler: Callable[[argparse.Namespace], int]) -> Callable[[argparse.Namespace], int]:
+    """Make a handler a ``--dry-run`` command that reports and offers (#838 S99): with ``args.dry_run`` it gets a collector
+    (``args.dry_reads``) that every read it makes is given, and when it ends the command names what its reads found damaged or
+    could not read and offers to repair the damaged. It ends with a return (a refusal included) or with a stop: an error or an
+    exit, which goes on after the report."""
+
+    @functools.wraps(handler)
+    def wrapper(args: argparse.Namespace) -> int:
+        if not getattr(args, "dry_run", False):
+            return handler(args)
+        persona_dir = get_persona_dir(args.persona)
+        args.dry_reads = DryRunReads(persona_dir)
+
+        def report_and_offer() -> None:
+            ask = not getattr(args, "json_out", False) and stop_watch._interactive()  # noqa: SLF001 - the shared terminal check
+            offer_dry_run_repairs(args.dry_reads, persona_dir, ask=ask)
+
+        try:
+            with quiet_reads(args.dry_reads):  # a dry run writes nothing: an unreadable file goes to its report instead
+                try:
+                    code = handler(args)
+                except BrainIntegrityError as exc:
+                    # A damaged database (#838 spec 3.6) or one that lost changes (8.6) refuses its open; the dry run still reports
+                    # it and offers the repair.
+                    if not any(found.state in DATABASE_STATES for found in args.dry_reads.damaged):
+                        raise
+                    print(str(exc), file=sys.stderr)
+                    code = 1
+                except damage_note.NoteUnseenError as exc:  # it cannot be told whether there is a note (8.5): said, nothing offered for it
+                    print(str(exc), file=sys.stderr)
+                    code = 1
+        except (Exception, SystemExit):
+            report_and_offer()
+            raise
+        report_and_offer()
+        return code
+
+    return wrapper
 
 
 def _resolve_persona_or_exit(arg: str | None) -> str:
@@ -174,7 +309,7 @@ def _status_handler(args: argparse.Namespace) -> int:
         _print_bridge_status(state, persona_dir)
         return 1
 
-    config = PersonaConfig.load(persona_dir / "persona_config.json")
+    config = PersonaConfig.load(persona_dir / "persona_config.json", persona_dir=persona_dir)
     print(f"provider: {config.provider}")
     print(f"searcher: {config.searcher}")
     print(f"mcp_audit_log_level: {config.mcp_audit_log_level}")
@@ -203,6 +338,22 @@ def _supervisor_status_handler(args: argparse.Namespace) -> int:
         print(json.dumps(daemon.status_dict(get_persona_dir(args.persona))))  # json-io: ok -- CLI output, not a file
         return 0
     return daemon.cmd_status(args)
+
+
+def _supervisor_repair_handler(args: argparse.Namespace) -> int:
+    """`nell supervisor repair`: the repair process of a damaged database (#838 spec 8.5, 8.7). Internal: the stop spawns it.
+
+    It marks the note as running (the finder waits for that) and then runs the repair (``brain.bridge.db_repair``), which
+    ends every other command and the bridge before it touches a database.
+    """
+    from brain.bridge import daemon, db_repair
+    from brain.health import damage_note
+
+    persona_dir = get_persona_dir(args.persona)
+    with daemon._runtime_log(persona_dir):  # noqa: SLF001 - the one transient attach of the runtime log
+        damage_note.mark_repair_started(persona_dir)
+        db_repair.run_repair(persona_dir)
+    return 0
 
 
 def _supervisor_rebuild_handler(args: argparse.Namespace) -> int:
@@ -254,7 +405,7 @@ def _supervisor_rebuild_handler(args: argparse.Namespace) -> int:
         # nothing else to her vocabulary. A failure is logged and the rebuild goes on: the engine takes a core feeling's half-life
         # from the framework whether or not the file still holds an entry for it, and the next start retries the removal.
         try:
-            vocabulary_file.remove_core_entries(vocabulary_file.vocabulary_path(persona_dir))
+            vocabulary_file.remove_core_entries(vocabulary_file.vocabulary_path(persona_dir), persona_dir=persona_dir)
         except Exception as exc:  # noqa: BLE001 - a bug in the removal must not stop the rebuild
             logging.getLogger(__name__).warning(
                 "the removal of core feelings from her vocabulary file stopped on %s: %s; the rebuild goes on", type(exc).__name__, exc, exc_info=True
@@ -465,7 +616,8 @@ def _service_install_handler(args: argparse.Namespace) -> int:
     from brain.service import lifecycle as _lifecycle
 
     _lifecycle.interactive_stop = lambda persona: _daemon._stop_before_service_change(persona, 180.0)
-    was_running = _lifecycle.bridge_running(args.persona)
+    # not on a dry run: the look at bridge.json repairs a damaged one, and a dry run writes nothing (#838 3.6)
+    was_running = not args.dry_run and _lifecycle.bridge_running(args.persona)
 
     try:
         nell_path = backend.resolve_nell_path(args.nell_path)
@@ -656,7 +808,7 @@ def _dedup_sweep_handler(args: argparse.Namespace) -> int:
         report = run_dedup_sweep(store, persona_dir)
     except SoulExemptionsUnavailableError as exc:
         # The sweep fails closed (#392): it touched nothing. The loader has logged a failed soul read;
-        # a failed queue read is only printed here.
+        # a failed queue read is printed here and has its row in the alarm log.
         print(f"dedup-sweep stopped, nothing was deleted: {exc}.", file=sys.stderr)
         return 1
     finally:
@@ -793,6 +945,7 @@ def _memory_show_handler(args: argparse.Namespace) -> int:
     return 0
 
 
+@_offers_repair
 def _memory_backfill_extraction_handler(args: argparse.Namespace) -> int:
     """`nell memory backfill-extraction` (#523): re-extract conversation text the old extraction's tail cut never showed.
 
@@ -826,7 +979,7 @@ def _memory_backfill_extraction_handler(args: argparse.Namespace) -> int:
         print(eb.stop(persona_dir))
         return 0
     if args.dry_run:
-        print(eb.dry_run_text(persona_dir))
+        print(eb.dry_run_text(persona_dir, dry_reads=DryRunReads.of(True, getattr(args, "dry_reads", None), persona_dir)))
         return 0
 
     calls = eb.planned_calls(persona_dir, mode, restart=args.restart)
@@ -1061,6 +1214,7 @@ def _works_read_handler(args: argparse.Namespace) -> int:
     return 0
 
 
+@_offers_repair
 def _dream_handler(args: argparse.Namespace) -> int:
     """Dispatch `nell dream` to the DreamEngine.
 
@@ -1081,20 +1235,24 @@ def _dream_handler(args: argparse.Namespace) -> int:
     # prettier but stores don't implement __enter__/__exit__ yet.
     from brain.engines.dream import NoSeedAvailable
 
-    provider_name, _ = _resolve_routing(persona_dir, args)
-    store = MemoryStore(db_path=persona_dir / "memories.db")
+    if (refused := _update_folder_or_refuse(persona_dir, args.dry_run)) is not None:
+        return refused
+    reads = DryRunReads.of(args.dry_run, getattr(args, "dry_reads", None), persona_dir)  # a dry run reads without repairing (#838 S99)
+    provider_name, _ = _resolve_routing(persona_dir, args, reads)
+    store = MemoryStore(db_path=persona_dir / "memories.db", dry_reads=reads)
     result = None
     skipped_reason: str | None = None
     try:
         from brain.soul.store import SoulStore
 
-        vocabulary_access.load_read_only(persona_dir)
+        vocabulary_access.load_read_only(persona_dir, **dry_kwargs(reads))
         refused = _engine_ready_or_refuse(persona_dir, args.dry_run)
         if refused is not None:
             return refused
-        hebbian = HebbianMatrix(db_path=persona_dir / "hebbian.db")
-        soul_store = SoulStore(str(persona_dir / "crystallizations.db"))
+        hebbian = HebbianMatrix(db_path=persona_dir / "hebbian.db", dry_reads=reads)
+        soul_store = None
         try:
+            soul_store = SoulStore(str(persona_dir / "crystallizations.db"), dry_reads=reads)
             provider = get_provider(provider_name)
             engine = DreamEngine(
                 store=store,
@@ -1118,7 +1276,8 @@ def _dream_handler(args: argparse.Namespace) -> int:
                 skipped_reason = str(exc)
         finally:
             hebbian.close()
-            soul_store.close()
+            if soul_store is not None:
+                soul_store.close()
     finally:
         store.close()
 
@@ -1146,6 +1305,15 @@ def _drain_emotion_engine(persona_dir: Path) -> None:
     from datetime import UTC, datetime
 
     emotion_engine.engine_for(persona_dir).note_active(datetime.now(UTC))
+
+
+def _update_folder_or_refuse(persona_dir: Path, dry_run: bool) -> int | None:
+    """None to go on, or an exit code. Call before the folder is first read or written; a dry run runs no update."""
+    if dry_run:
+        return None
+    from brain.bridge import daemon
+
+    return daemon.run_update_step(persona_dir)
 
 
 def _engine_ready_or_refuse(persona_dir: Path, dry_run: bool) -> int | None:
@@ -1185,6 +1353,7 @@ def _engine_ready_or_refuse(persona_dir: Path, dry_run: bool) -> int | None:
     return 2
 
 
+@_offers_repair
 def _heartbeat_handler(args: argparse.Namespace) -> int:
     """Dispatch `nell heartbeat` to the HeartbeatEngine."""
     persona_dir = get_persona_dir(args.persona)
@@ -1196,16 +1365,19 @@ def _heartbeat_handler(args: argparse.Namespace) -> int:
             f"Otherwise create {persona_dir} manually to start a fresh persona."
         )
     default_arcs_path = Path(__file__).parent / "engines" / "default_reflex_arcs.json"
-    provider_name, searcher_name = _resolve_routing(persona_dir, args)
+    if (refused := _update_folder_or_refuse(persona_dir, args.dry_run)) is not None:
+        return refused
+    reads = DryRunReads.of(args.dry_run, getattr(args, "dry_reads", None), persona_dir)
+    provider_name, searcher_name = _resolve_routing(persona_dir, args, reads)
     searcher = get_searcher(searcher_name)
 
-    store = MemoryStore(db_path=persona_dir / "memories.db")
+    store = MemoryStore(db_path=persona_dir / "memories.db", dry_reads=reads)
     try:
-        vocabulary_access.load_read_only(persona_dir)
+        vocabulary_access.load_read_only(persona_dir, **dry_kwargs(reads))
         refused = _engine_ready_or_refuse(persona_dir, args.dry_run)
         if refused is not None:
             return refused
-        hebbian = HebbianMatrix(db_path=persona_dir / "hebbian.db")
+        hebbian = HebbianMatrix(db_path=persona_dir / "hebbian.db", dry_reads=reads)
         try:
             provider = get_provider(provider_name)
             engine = HeartbeatEngine(
@@ -1215,7 +1387,7 @@ def _heartbeat_handler(args: argparse.Namespace) -> int:
                 state_path=persona_dir / "heartbeat_state.json",
                 config_path=persona_dir / "heartbeat_config.json",
                 dream_log_path=persona_dir / "dreams.log.jsonl",
-                heartbeat_log_path=persona_dir / "heartbeats.log.jsonl",
+                heartbeat_log_path=persona_dir / dev_constants.HEARTBEAT_LOG_NAME,
                 reflex_arcs_path=persona_dir / "reflex_arcs.json",
                 reflex_log_path=persona_dir / "reflex_log.json",
                 reflex_default_arcs_path=default_arcs_path,
@@ -1229,7 +1401,7 @@ def _heartbeat_handler(args: argparse.Namespace) -> int:
                     + _HEARTBEAT_SYSTEM_PROMPT_SEGMENTS[1]
                 ),
             )
-            result = engine.run_tick(trigger=args.trigger, dry_run=args.dry_run)
+            result = engine.run_tick(trigger=args.trigger, dry_run=args.dry_run, **dry_kwargs(reads))
         finally:
             hebbian.close()
     finally:
@@ -1311,6 +1483,7 @@ def _heartbeat_handler(args: argparse.Namespace) -> int:
     return 0
 
 
+@_offers_repair
 def _reflex_handler(args: argparse.Namespace) -> int:
     """Dispatch `nell reflex` to the ReflexEngine."""
     persona_dir = get_persona_dir(args.persona)
@@ -1323,11 +1496,14 @@ def _reflex_handler(args: argparse.Namespace) -> int:
         )
 
     default_arcs_path = Path(__file__).parent / "engines" / "default_reflex_arcs.json"
-    provider_name, _ = _resolve_routing(persona_dir, args)
+    if (refused := _update_folder_or_refuse(persona_dir, args.dry_run)) is not None:
+        return refused
+    reads = DryRunReads.of(args.dry_run, getattr(args, "dry_reads", None), persona_dir)
+    provider_name, _ = _resolve_routing(persona_dir, args, reads)
 
-    store = MemoryStore(db_path=persona_dir / "memories.db")
+    store = MemoryStore(db_path=persona_dir / "memories.db", dry_reads=reads)
     try:
-        vocabulary_access.load_read_only(persona_dir)
+        vocabulary_access.load_read_only(persona_dir, **dry_kwargs(reads))
         refused = _engine_ready_or_refuse(persona_dir, args.dry_run)
         if refused is not None:
             return refused
@@ -1344,7 +1520,7 @@ def _reflex_handler(args: argparse.Namespace) -> int:
             log_path=persona_dir / "reflex_log.json",
             default_arcs_path=default_arcs_path,
         )
-        result = engine.run_tick(trigger=args.trigger, dry_run=args.dry_run)
+        result = engine.run_tick(trigger=args.trigger, dry_run=args.dry_run, **dry_kwargs(reads))
     finally:
         store.close()
 
@@ -1372,6 +1548,7 @@ def _default_interests_path() -> Path:
     return Path(__file__).parent / "engines" / "default_interests.json"
 
 
+@_offers_repair
 def _research_handler(args: argparse.Namespace) -> int:
     """Dispatch `nell research` to the ResearchEngine."""
     persona_dir = get_persona_dir(args.persona)
@@ -1383,16 +1560,21 @@ def _research_handler(args: argparse.Namespace) -> int:
             f"Otherwise create {persona_dir} manually to start a fresh persona."
         )
 
-    provider_name, searcher_name = _resolve_routing(persona_dir, args)
-    store = MemoryStore(db_path=persona_dir / "memories.db")
+    if (refused := _update_folder_or_refuse(persona_dir, args.dry_run)) is not None:
+        return refused
+    reads = DryRunReads.of(args.dry_run, getattr(args, "dry_reads", None), persona_dir)
+    provider_name, searcher_name = _resolve_routing(persona_dir, args, reads)
+    store = MemoryStore(db_path=persona_dir / "memories.db", dry_reads=reads)
     try:
-        vocabulary_access.load_read_only(persona_dir)
+        vocabulary_access.load_read_only(persona_dir, **dry_kwargs(reads))
         refused = _engine_ready_or_refuse(persona_dir, args.dry_run)
         if refused is not None:
             return refused
         provider = get_provider(provider_name)
         searcher = get_searcher(searcher_name)
-        heartbeat_config = HeartbeatConfig.load(persona_dir / "heartbeat_config.json")
+        heartbeat_config = HeartbeatConfig.load(
+            persona_dir / "heartbeat_config.json", persona_dir=persona_dir, **dry_kwargs(reads)
+        )
         engine = ResearchEngine(
             store=store,
             provider=provider,
@@ -1410,6 +1592,7 @@ def _research_handler(args: argparse.Namespace) -> int:
         result = engine.run_tick(
             trigger=args.trigger,
             dry_run=args.dry_run,
+            **dry_kwargs(reads),
         )
     finally:
         store.close()
@@ -1435,13 +1618,13 @@ def _interest_list_handler(args: argparse.Namespace) -> int:
     persona_dir = get_persona_dir(args.persona)
     if not persona_dir.exists():
         raise FileNotFoundError(f"No persona directory at {persona_dir}")
-    # Listing only reads (#708): a corrupt vocabulary is left as it is for the bridge's start-up, which has the store and can rebuild it.
+    # Listing only needs the names (#708): no store, so no rebuild from memories; a corrupt vocabulary file is repaired like any other read (#838 S99).
     try:
-        load_persona_vocabulary(vocabulary_file.vocabulary_path(persona_dir), read_only=True)
+        load_persona_vocabulary(vocabulary_file.vocabulary_path(persona_dir), read_only=True, persona_dir=persona_dir)
     except JsonFileError as exc:
         print(f"Warning: the emotion vocabulary could not be read and was left as it is ({exc}).", file=sys.stderr)
     interests = InterestSet.load(
-        persona_dir / "interests.json", default_path=_default_interests_path()
+        persona_dir / "interests.json", default_path=_default_interests_path(), persona_dir=persona_dir
     )
     print(f"Interests for persona {args.persona!r} ({len(interests.interests)}):")
     for i in interests.interests:
@@ -1473,7 +1656,7 @@ def _growth_log_handler(args: argparse.Namespace) -> int:
     from brain.growth.log import read_growth_log
 
     log_path = persona_dir / "emotion_growth.log.jsonl"
-    events = read_growth_log(log_path, limit=args.limit)
+    events = read_growth_log(log_path, limit=args.limit, persona_dir=persona_dir)
     if args.type:
         events = [e for e in events if e.type == args.type]
 
@@ -1516,12 +1699,12 @@ def _health_show_handler(args: argparse.Namespace) -> int:
 
     from datetime import UTC, datetime, timedelta
 
-    audit_path = persona_dir / "heartbeats.log.jsonl"
+    audit_path = persona_dir / dev_constants.HEARTBEAT_LOG_NAME
     cutoff = datetime.now(UTC) - timedelta(days=7)
 
     # Collect recent anomaly records from the audit log.
     recent_treatments: list[dict] = []
-    for entry in iter_jsonl(audit_path, recover=Recovery.RAISE):
+    for entry in iter_jsonl(audit_path, recover=Recovery.RAISE, persona_dir=persona_dir):
         try:
             from brain.utils.time import parse_iso_utc
 
@@ -1561,7 +1744,12 @@ def _health_show_handler(args: argparse.Namespace) -> int:
         qpath = t.get("quarantine_path")
         print(f"    {ts_str}  {f}  {action}  (cause: {cause})")
         if qpath:
-            print(f"             forensic: {qpath}")
+            found = Path(qpath)  # a judge folder that could not be moved is set aside beside itself, and goes the same way
+            kept = dev_constants.DAMAGED_FILES_DIRNAME in found.parts or found.name.startswith(f"{champion_dir(persona_dir).name}.")
+            said = f" (kept for {dev_constants.DAMAGED_FILES_MAX_AGE_DAYS} days)" if kept else ""
+            if found.parent.name == dev_constants.DAMAGED_FILES_DIRNAME and queue_file_of(found.name) is None:
+                said = " (kept)"  # a record's copy, straight in the folder: never deleted (#838 B110)
+            print(f"             forensic: {qpath}{said}")
 
     return 0
 
@@ -1587,7 +1775,10 @@ def _health_check_handler(args: argparse.Namespace) -> int:
     for a in healed:
         print(f"⚠️  {a.file}: {a.action} ({a.kind})")
     for a in unhealable:
-        print(f"❌  {a.file}: {a.kind} — unrecoverable")
+        if a.kind == "io_fault":  # not read, or not repaired (an I/O fault, a lock timeout): not known to be damaged beyond repair
+            print(f"❌  {a.file}: could not be read or repaired ({a.detail})")
+        else:
+            print(f"❌  {a.file}: {a.kind} — unrecoverable")
 
     # Healthy files: any JSON file in the walker's default set not in anomalies.
     walker_files = [
@@ -1643,7 +1834,7 @@ def _health_acknowledge_handler(args: argparse.Namespace) -> int:
         "timestamp": iso_utc(datetime.now(UTC)),
         "user_acknowledged": files_to_ack,
     }
-    append_jsonl(persona_dir / "heartbeats.log.jsonl", entry)
+    report_row(persona_dir / dev_constants.HEARTBEAT_LOG_NAME, entry)
 
     n = len(files_to_ack)
     if n == 0:
@@ -1725,7 +1916,7 @@ def _soul_candidates_handler(args: argparse.Namespace) -> int:
         )
 
     candidates_path = persona_dir / "soul_candidates.jsonl"
-    records = read_jsonl(candidates_path, recover=Recovery.RAISE)
+    records = read_jsonl(candidates_path, recover=Recovery.RAISE, persona_dir=persona_dir)
     pending = [r for r in records if r.get("status", "auto_pending") == "auto_pending"]
 
     limit = getattr(args, "limit", None)
@@ -2017,6 +2208,7 @@ def _kindled_self_test_handler(args: argparse.Namespace) -> int:
     return 0 if data.get("ok") else 1
 
 
+@_offers_repair
 def _soul_review_handler(args: argparse.Namespace) -> int:
     """Dispatch `nell soul review` — run autonomous soul review pass."""
     persona_dir = get_persona_dir(args.persona)
@@ -2025,19 +2217,27 @@ def _soul_review_handler(args: argparse.Namespace) -> int:
             f"No persona directory at {persona_dir}. Persona {args.persona!r} does not exist."
         )
 
-    provider_name, _ = _resolve_routing(persona_dir, args)
-    store = MemoryStore(db_path=persona_dir / "memories.db")
+    if (refused := _update_folder_or_refuse(persona_dir, args.dry_run)) is not None:
+        return refused
+    reads = DryRunReads.of(args.dry_run, getattr(args, "dry_reads", None), persona_dir)
+    provider_name, _ = _resolve_routing(persona_dir, args, reads)
+    store = MemoryStore(db_path=persona_dir / "memories.db", dry_reads=reads)
     try:
-        vocabulary_access.load_read_only(persona_dir)
+        vocabulary_access.load_read_only(persona_dir, **dry_kwargs(reads))
         refused = _engine_ready_or_refuse(persona_dir, args.dry_run)
         if refused is not None:
             return refused
         provider = get_provider(provider_name)
+        if reads is not None:
+            try:
+                provider._usage_dry_reads = reads  # the model-call counter is read without repair in a dry run (#838 B11 Q4)
+            except AttributeError:  # a slotted or frozen provider (a test double) is left as it is
+                pass
 
         from brain.soul.review import review_pending_candidates
         from brain.soul.store import SoulStore
 
-        soul_store = SoulStore(str(persona_dir / "crystallizations.db"))
+        soul_store = SoulStore(str(persona_dir / "crystallizations.db"), dry_reads=reads)
         try:
             report = review_pending_candidates(
                 persona_dir,
@@ -2159,7 +2359,7 @@ def _paths_for_persona(persona: str) -> dict[str, Path]:
         "felt_time_state": pd / "felt_time_state.json",
         "d_mode": pd / "d_mode.json",
         "dreams_log": pd / "dreams.log.jsonl",
-        "heartbeats_log": pd / "heartbeats.log.jsonl",
+        "heartbeats_log": pd / dev_constants.HEARTBEAT_LOG_NAME,
         "forgotten_memories": pd / "forgotten_memories.jsonl",
         # #286: the user-writable overlay; overlay_active is the folder current.json
         # names (what the next start loads) or the bare word "none".
@@ -2274,7 +2474,6 @@ def _drain_pass2_at_exit(persona_dir: Path) -> None:
     near-cap backlog with zero feedback). Anything left when the budget
     trips stays in the durable, persisted queue (S64) for the next bridge.
     """
-    from brain import dev_constants
     from brain.chat import pass2_queue
 
     def _print_progress(done: int, total: int) -> None:
@@ -2288,8 +2487,9 @@ def _drain_pass2_at_exit(persona_dir: Path) -> None:
             on_progress=_print_progress,
             time_budget_s=dev_constants.PASS2_NOBRIDGE_DRAIN_BUDGET_S,
         )
-    except ThrottleDeferred as exc:
-        # #473: a refused call ("not now", e.g. an expired login) leaves the rest queued for a later drain.
+    except (ThrottleDeferred, OSError) as exc:  # json-io: ok -- #838 2.3, B72: the queue fault is reported; the exit goes on
+        # #473: a refused call ("not now", e.g. an expired login) leaves the rest queued for a later drain. So does a queue
+        # that cannot be saved: an item that cannot be taken out must not run again here.
         print(f"pass-2: stopped early ({exc}); the rest stays queued")
 
 
@@ -2358,6 +2558,8 @@ def _chat_direct_mode(args: argparse.Namespace) -> int:
             f"Otherwise create {persona_dir} manually to start a fresh persona."
         )
 
+    if (refused := _update_folder_or_refuse(persona_dir, False)) is not None:
+        return refused
     provider_name, _ = _resolve_routing(persona_dir, args)
 
     one_shot = bool(getattr(args, "message", None))
@@ -2938,29 +3140,30 @@ def _model_show_handler(args: argparse.Namespace) -> int:
 
     if (get_home() / LEGACY_FILE_NAME).exists():
         print(
-            f"note: an old {LEGACY_FILE_NAME} is still in the data folder; it is folded into tunables.toml the next time a "
-            "bridge starts or `nell model set`, `set-tier`, `clear-tier` or `init` runs"
+            f"note: an old {LEGACY_FILE_NAME} is still in the data folder. Its settings are moved into tunables.toml the "
+            "next time a kindled's brain starts. Some `nell` commands do it earlier."
         )
     if pending_legacy():
         print(
-            "note: a persona still holds a model from before this setting was shared; it is moved into the "
-            "shared setting (where the setting still equals the shipped default) the next time `nell model set`, "
-            "`set-tier`, `clear-tier` or `init` runs, or that persona's bridge starts"
+            "note: a kindled still holds a model from before this setting was shared. It is moved into the shared "
+            "setting the next time that kindled's brain starts, if the setting is still at its standard value. Some "
+            "`nell` commands do it earlier."
         )
     return 0
 
 
-def _run_model_migration() -> None:
-    """Bring older settings forward before a write command changes anything (each step is a no-op once done): the old
-    JSON settings file, if there is one, is folded into tunables.toml (all-or-nothing from here: this command registers only the keys it
-    imported, so the bridge finishes a fold this command cannot), then a persona's saved model moves into the
-    install-wide setting."""
+def _run_model_migration() -> bool:
+    """Bring older settings forward before anything is changed (each step is a no-op once done). The old JSON settings fold
+    is all-or-nothing from here (this command registers only the keys it imported, so the bridge finishes a fold it
+    cannot). True while the model move's decision is still owed."""
     from brain.model_migration import migrate_persona_models
     from brain.paths import get_home
+    from brain.tunables import sync_file
     from brain.tunables_migration import migrate_legacy_json
 
     migrate_legacy_json(get_home(), complete_registry=False)
-    migrate_persona_models(get_home(), None)
+    sync_file()  # a model setting nobody changed is at today's default when the decision compares it
+    return migrate_persona_models(get_home(), None)
 
 
 def _model_write(updates: dict[str, str | None]) -> dict[str, str] | None:
@@ -3134,7 +3337,7 @@ def _build_parser() -> argparse.ArgumentParser:
         choices=["she/her", "he/him", "they/them"],
         help=(
             "How the Kindled refers to you in its inner life "
-            "(she/her, he/him, they/them). Defaults to she/her until set."
+            "(she/her, he/him, they/them). Defaults to they/them until set."
         ),
     )
     src_group = init_sub.add_mutually_exclusive_group()
@@ -3312,7 +3515,7 @@ def _build_parser() -> argparse.ArgumentParser:
 
     _build_migrate_parser(subparsers)
     from brain.recovery.cli import build_parser as _build_recover_parser
-    _build_recover_parser(subparsers)
+    _build_recover_parser(subparsers, _offers_repair)
 
     dream_sub = subparsers.add_parser(
         "dream",
@@ -3572,6 +3775,13 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     _add_persona_arg(s_rebuild)
     s_rebuild.set_defaults(func=_supervisor_rebuild_handler)
+
+    s_repair = s_actions.add_parser(
+        "repair",
+        help="Used by the app to repair a damaged database. You do not need to run it.",
+    )
+    _add_persona_arg(s_repair)
+    s_repair.set_defaults(func=_supervisor_repair_handler)
 
     s_restart = s_actions.add_parser(
         "restart",
