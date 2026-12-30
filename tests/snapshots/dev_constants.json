@@ -10,6 +10,7 @@
   "ATTUNEMENT_MATURITY_FORMING_MIN": "3",
   "ATTUNEMENT_MATURITY_KNOWN_MIN": "10",
   "ATTUNEMENT_SCHEMA_VERSION": "'0.0.29'",
+  "AUDIT_PLAIN_KEYS": "frozenset({'action', 'auto_link_error', 'capability', 'feed_digest', 'match_type', 'mode', 'monologue', 'monologue_text', 'op', 'order', 'resolved_order', 'status'})",
   "BACKGROUND_CALLS_KEEP_DAYS": "30",
   "BACKGROUND_CALLS_LOCK_WAIT_S": "2.0",
   "BACKUPS_DIRNAME": "'backups'",

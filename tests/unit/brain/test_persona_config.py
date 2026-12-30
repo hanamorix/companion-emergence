@@ -183,4 +183,4 @@ def test_user_pronouns_malformed_falls_back_without_crash(tmp_path: Path) -> Non
     path = tmp_path / "persona_config.json"
     path.write_text(json.dumps({"user_pronouns": "not-a-dict-or-known-key"}))
     loaded = PersonaConfig.load(path)  # must not raise
-    assert resolve(loaded.user_pronouns) == PRESETS["she/her"]
+    assert resolve(loaded.user_pronouns) == PRESETS["they/them"]

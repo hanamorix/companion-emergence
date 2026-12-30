@@ -108,12 +108,12 @@ export function AttunementPanel({ persona }: Props) {
             }}
           >
             <p style={{ margin: "0 0 4px" }}>
-              She sounds{" "}
+              You sound{" "}
               <strong style={{ color: "var(--text)" }}>{current_read.tone_label}</strong> —{" "}
               {current_read.tone_justification}.
             </p>
             <p style={{ margin: "0 0 4px" }}>
-              Her cadence is{" "}
+              Your cadence is{" "}
               <strong style={{ color: "var(--text)" }}>{current_read.cadence_label}</strong> —{" "}
               {current_read.cadence_justification}.
             </p>
@@ -138,7 +138,7 @@ export function AttunementPanel({ persona }: Props) {
               marginBottom: 6,
             }}
           >
-            What she&#39;s come to know
+            What {capitalize(persona)} has come to know
           </div>
           <ul style={{ listStyle: "none", margin: 0, padding: 0 }}>
             {surfaceable.map((p: LearnedPattern) => (

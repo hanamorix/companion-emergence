@@ -2341,7 +2341,7 @@ def build_app(
         Accepts {"preset": "she/her"|"he/him"|"they/them"} or {"set": {full
         PronounSet dict}}. Validated STRICTLY here (unlike the fail-soft
         consumer-side resolve): garbage is a 422 client error, not a silent
-        she/her fallback. Returns {ok: true, pronouns: <stored dict>}.
+        they/them fallback. Returns {ok: true, pronouns: <stored dict>}.
         """
         from dataclasses import replace as dc_replace
 
