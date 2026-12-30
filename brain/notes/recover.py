@@ -74,5 +74,5 @@ def recover_lost_notes(persona_dir: Path) -> None:
             raise failed
     except Exception as exc:  # noqa: BLE001 - this update converts no file, so no later one depends on it
         ours = isinstance(exc, IndependentUpdateError)
-        why = str(exc) if ours else f"{type(exc).__name__}, errno {getattr(exc, 'errno', None)}"
+        why = str(exc) if ours else f"{type(exc).__name__}, errno {getattr(exc.__cause__ or exc, 'errno', None)}"
         raise IndependentUpdateError(why) from exc

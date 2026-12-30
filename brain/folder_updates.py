@@ -78,5 +78,5 @@ def run_due_updates(persona_dir: Path) -> None:
                 config.last_main_number = APP_NUMBER
                 config.save(path)
     except Exception as exc:  # noqa: BLE001 - a failed update, read or write must never stop a start or a command
-        why = "the model migration's decision is still owed" if owed else f"{type(exc).__name__}, errno {getattr(exc, 'errno', None)}"
+        why = "the model migration's decision is still owed" if owed else f"{type(exc).__name__}, errno {getattr(exc.__cause__ or exc, 'errno', None)}"
         warn_throttled(logger, f"folder_updates:{persona_dir}", _NOT_FINISHED, persona_dir, why, exc_message=False)
