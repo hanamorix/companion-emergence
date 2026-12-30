@@ -1,6 +1,7 @@
 """record_monologue dispatch calls capture_monologue and returns monologue_text."""
 from __future__ import annotations
 
+import json
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -496,3 +497,29 @@ def test_dispatch_record_monologue_marks_duplicate_without_monologue_text(tmp_pa
     finally:
         store.close()
         hebbian.close()
+
+
+# ---- #1067: the next field's markup arrived inside the thought ----
+
+_P = '<parameter name="feed_digest">'
+@pytest.mark.parametrize(("thought", "note", "surface", "want"), [  # want: (thought, note, shown) or refusal
+    (f'B.</monologue><parameter name="surface">true{_P}w.\n</invoke>', "", True, ("B.", "w.", True)),
+    ('B.</parameter><feed_digest>w", "surface": false', "", True, ("B.", 'w", "surface": false', False)),
+    (f'B.</parameter name="surface">no</parameter>{_P}w', "", True, ('B.</parameter name="surface">no', "w", False)),
+    pytest.param("<3 surface", "<b>no</b>", True, ("<3 surface", "<b>no</b>", True), marks=pytest.mark.no_base_failure(reason="as main")),
+    ("B <surf", 'n</parameter>\n<parameter name="surface">true', True, ("B <surf", "n", False)),
+    ("B <surface>true, no", "n", True, ("B <surface>true, no", "n", False)),
+    ("B <Surface>false", "n", True, ("B <Surface>false", "n", False)),
+    (f"B.</monologue>{_P}w.", "", "false", ("B.", "w.", False)),
+    ("B.</monologue>", "", True, "feed_digest is missing: send the short note as its own field"),
+], ids="split plain wrong good cut after_true capitals false_text no_note".split())
+def test_leaked_fields_are_taken_apart(tmp_path: Path, thought: str, note: str, surface, want):
+    from brain.memory.hebbian import HebbianMatrix
+    from brain.memory.store import MemoryStore
+    from brain.tools.dispatch import dispatch
+
+    store, hebbian = MemoryStore(tmp_path / "memories.db"), HebbianMatrix(tmp_path / "hebbian.db")
+    args = {"monologue": thought, "surface": surface, **({"feed_digest": note} if note else {})}
+    result = dispatch("record_monologue", args, store=store, hebbian=hebbian, persona_dir=tmp_path)
+    line = json.loads(f.read_text("utf-8")) if (f := tmp_path / "monologue_digest.jsonl").exists() else {}
+    assert (result.get("error") or (result["monologue_text"], line["digest"], line["surfaced"])) == want

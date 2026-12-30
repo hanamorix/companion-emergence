@@ -298,8 +298,8 @@ async fn run_nell(app: &tauri::AppHandle, args: &[&str], timeout_s: u64) -> Resu
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
-/// Append a non-spawn event (bad signature, rollback) to launch-failures.log.
-fn log_event(app: &tauri::AppHandle, command: &str, detail: &str) {
+/// Append a non-spawn event (bad signature, rollback, an app_config.json that cannot be read) to launch-failures.log.
+pub(crate) fn log_event(app: &tauri::AppHandle, command: &str, detail: &str) {
     let Ok(home) = crate::nellbrain_home() else { return };
     let runtime = crate::bundled_nell_path(app).ok().flatten();
     let _ = crate::launch_log::append_failure(

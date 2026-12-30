@@ -163,6 +163,7 @@ def test_apply_horizon_tick_fails_open_on_malformed_ts():
             tick=TickInput(heartbeats=1, chat_turns=1, reflex_firings=0, wall_clock_s_delta=60.0),
             now_ts="not-a-timestamp",
         )
+    w = [x for x in w if issubclass(x.category, UserWarning)]  # a gc run can add other tests' ResourceWarnings
     assert len(w) == 1
     assert "malformed" in str(w[0].message).lower()
     # Buckets returned unchanged (fail open)

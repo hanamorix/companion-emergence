@@ -11,12 +11,17 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from brain.soul.crystallization import Crystallization
 from brain.utils.sqlite_open import open_store_connection
+
+if TYPE_CHECKING:
+    from brain.health.json_io import DryRunReads
 
 
 @dataclass
@@ -71,7 +76,19 @@ class SoulStore:
     if the database is corrupt.
     """
 
-    def __init__(self, db_path: str | Path) -> None:
+    @classmethod
+    def layout_setup(cls, db_path: str | Path) -> Callable[[sqlite3.Connection], None]:
+        """Every table of this store's database, the lazy ones too, made on a connection that is not a store's (#838 S235)."""
+        store = cls.__new__(cls)
+
+        def setup(conn: sqlite3.Connection) -> None:
+            store._finish_open(conn)
+            store._ensure_voice_evolution_table()
+            store._ensure_sources_table()
+
+        return setup
+
+    def __init__(self, db_path: str | Path, *, dry_reads: DryRunReads | None = None) -> None:
         self._db_path = str(db_path)
         # The integrity check is always on (no opt-out). The open sequence
         # (check, WAL, busy_timeout) is shared: see brain.utils.sqlite_open.
@@ -82,6 +99,7 @@ class SoulStore:
             caller="SoulStore",
             integrity_check=True,
             setup=self._finish_open,
+            dry_reads=dry_reads,  # a `--dry-run` command's collector
         )
 
     def _finish_open(self, conn: sqlite3.Connection) -> None:
@@ -204,6 +222,16 @@ class SoulStore:
         anything new. ``CREATE TABLE IF NOT EXISTS`` + ``INSERT OR IGNORE`` make two
         concurrent first-time linkers and a repeated link harmless.
         """
+        self._ensure_sources_table()
+        self._conn.execute(
+            "INSERT OR IGNORE INTO crystallization_sources (crystallization_id, memory_id, linked_at) "
+            "VALUES (?, ?, ?)",
+            (crystallization_id, memory_id, datetime.now(UTC).isoformat()),
+        )
+        self._conn.commit()
+
+    def _ensure_sources_table(self) -> None:
+        """Create the crystallization_sources side table lazily on first use."""
         self._conn.execute(
             """
             CREATE TABLE IF NOT EXISTS crystallization_sources (
@@ -214,12 +242,6 @@ class SoulStore:
             )
             """
         )
-        self._conn.execute(
-            "INSERT OR IGNORE INTO crystallization_sources (crystallization_id, memory_id, linked_at) "
-            "VALUES (?, ?, ?)",
-            (crystallization_id, memory_id, datetime.now(UTC).isoformat()),
-        )
-        self._conn.commit()
 
     def list_active_source_memory_ids(self) -> list[str]:
         """Memory ids linked to a non-revoked crystallization, sorted by id (#371).

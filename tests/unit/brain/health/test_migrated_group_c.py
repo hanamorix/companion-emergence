@@ -346,8 +346,7 @@ def test_group_c_emit_remove_candidate_rewrites_only_the_target_and_not_on_a_fai
     other = tmp_path / "o"
     other.mkdir()
     (other / "initiate_candidates.jsonl").mkdir()
-    with pytest.raises(OSError):
-        remove_candidate(other, "x")
+    assert remove_candidate(other, "x") is False
     assert (other / "initiate_candidates.jsonl").is_dir()
 
 

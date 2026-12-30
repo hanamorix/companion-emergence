@@ -20,7 +20,7 @@ def recover_lost_notes(persona_dir: Path) -> None:
     """Every failure is an ``IndependentUpdateError`` whose words hold no title and no error text."""
     folder = failed = None
     try:
-        config = PersonaConfig.load(persona_dir / "persona_config.json")
+        config = PersonaConfig.load(persona_dir / "persona_config.json", persona_dir=persona_dir)
         if not (config.notes_enabled and config.notes_folder):
             return
         folder = Path(config.notes_folder)
@@ -29,10 +29,10 @@ def recover_lost_notes(persona_dir: Path) -> None:
         with file_lock(log):  # no rotation between the reads
             for part in [*(archive_path(log, n) for n in range(ARCHIVE_KEEP, 0, -1)), log]:
                 try:
-                    rows.extend(iter_jsonl(part, recover=Recovery.RAISE))
-                except OSError as exc:  # what was read before the fault is still written
+                    rows.extend(iter_jsonl(part, recover=Recovery.RAISE, persona_dir=persona_dir))
+                except OSError as exc:  # json-io: ok -- #838 2.3, what was read is still written and the recovery then fails
                     failed = exc
-        audit = iter_jsonl(persona_dir / "notes_audit.jsonl", recover=Recovery.RAISE)
+        audit = iter_jsonl(persona_dir / "notes_audit.jsonl", recover=Recovery.RAISE, persona_dir=persona_dir)
         written = [Path(str(row.get("path"))).name for row in audit if row.get("ok")]
         for row in rows:
             try:

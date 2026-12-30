@@ -16,6 +16,9 @@ from fastapi.testclient import TestClient
 from brain.bridge.server import build_app
 from brain.emotion import vocabulary, vocabulary_access
 from brain.health import json_io
+from tests.home_support import home_is_tmp_path  # noqa: F401  (a fixture, used by name)
+
+pytestmark = pytest.mark.usefixtures("home_is_tmp_path")  # a heal applies 5.1's root order: the test's files are under the data home
 
 FILE = "emotion_vocabulary.json"
 AUTH = {"Authorization": "Bearer secret"}
@@ -118,25 +121,25 @@ def test_add_ignores_any_field_that_is_not_an_entry_field(persona_dir: Path) -> 
 
 
 def test_add_on_a_file_damaged_under_the_running_bridge_heals_it_and_then_writes_the_name(persona_dir: Path) -> None:
-    # The owner's write first follows the file, and the owner's reload repairs a damaged file (the quarantine copy keeps the bad bytes).
+    # The owner's write first follows the file, and the owner's reload repairs a damaged file, keeping it aside.
     with _client(persona_dir) as c:
         (persona_dir / FILE).write_text(json.dumps({"version": 1, "emotions": "not a list"}), encoding="utf-8")
         r = c.post("/vocabulary/add", json={"items": [{"name": "word_a"}]}, headers=AUTH)
     assert r.json()["results"][0]["outcome"] == "used"
     assert [e["name"] for e in _entries(persona_dir)] == ["word_a"]
-    assert list(persona_dir.glob(f"{FILE}.corrupt-*"))
+    assert not list(persona_dir.glob(f"{FILE}.corrupt-*")) and list(persona_dir.glob(f"damaged_files/*/{FILE}"))
 
 
 @pytest.mark.no_base_failure(reason="the pin of the old cannot_write answer on a damaged file, kept for the case where the repair itself fails: on base nothing repaired on an add, so the add was cannot_write as well")
 def test_add_where_the_repair_of_a_damaged_file_is_refused_is_cannot_write_and_leaves_the_file(
     persona_dir: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    def refuse(*_a: object, **_k: object) -> None:
-        raise OSError("no room for the quarantine copy")
+    def refuse(path: object, *_a: object, **_k: object) -> None:
+        raise json_io.JsonFileError(path, "io", "no room for the kept copy")
 
     with _client(persona_dir) as c:
         (persona_dir / FILE).write_text(json.dumps({"version": 1, "emotions": "not a list"}), encoding="utf-8")
-        monkeypatch.setattr(json_io, "_quarantine_copy", refuse)  # the repair cannot start, so the file stays as found
+        monkeypatch.setattr(json_io, "_heal_locked", refuse)  # the repair cannot start, so the file stays as found
         r = c.post("/vocabulary/add", json={"items": [{"name": "word_a"}]}, headers=AUTH)
     assert r.json()["results"][0]["outcome"] == "cannot_write"
     assert json.loads((persona_dir / FILE).read_text(encoding="utf-8"))["emotions"] == "not a list"

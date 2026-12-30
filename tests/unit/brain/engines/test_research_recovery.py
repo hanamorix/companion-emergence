@@ -116,7 +116,7 @@ def store(tmp_path: Path):
 
 
 def _snapshot(persona_dir: Path) -> dict[str, bytes]:
-    return {str(p.relative_to(persona_dir)): p.read_bytes() for p in sorted(persona_dir.rglob("*")) if p.is_file() and p.suffix != ".db"
+    return {p.relative_to(persona_dir).as_posix(): p.read_bytes() for p in sorted(persona_dir.rglob("*")) if p.is_file() and p.suffix != ".db"
             and not p.name.startswith("memories.db")}
 
 
@@ -254,11 +254,11 @@ def test_a_crash_between_the_queue_write_and_the_link_resumes_without_duplicates
     real_save = ResearchLog.save
     state = {"raise": True}
 
-    def flaky_save(self, path):
+    def flaky_save(self, path, **kwargs):
         if state["raise"]:
             state["raise"] = False
             raise OSError("disk went away")
-        return real_save(self, path)
+        return real_save(self, path, **kwargs)
 
     monkeypatch.setattr(ResearchLog, "save", flaky_save)
     with pytest.raises(OSError):
@@ -285,11 +285,11 @@ def test_a_candidate_the_gate_already_promoted_is_linked_not_written_twice(tmp_p
     real_save = ResearchLog.save
     state = {"raise": True}
 
-    def flaky_save(self, path):
+    def flaky_save(self, path, **kwargs):
         if state["raise"]:
             state["raise"] = False
             raise OSError("crash")
-        return real_save(self, path)
+        return real_save(self, path, **kwargs)
 
     monkeypatch.setattr(ResearchLog, "save", flaky_save)
     with pytest.raises(OSError):
@@ -307,11 +307,11 @@ def test_a_candidate_the_gate_dropped_is_not_enqueued_again(tmp_path, store, mon
     real_save = ResearchLog.save
     state = {"raise": True}
 
-    def flaky_save(self, path):
+    def flaky_save(self, path, **kwargs):
         if state["raise"]:
             state["raise"] = False
             raise OSError("crash")
-        return real_save(self, path)
+        return real_save(self, path, **kwargs)
 
     monkeypatch.setattr(ResearchLog, "save", flaky_save)
     with pytest.raises(OSError):
@@ -367,16 +367,17 @@ def test_a_failed_item_is_left_for_the_next_start_and_the_others_carry_on(tmp_pa
 
 def test_notes_interests_and_every_other_log_field_are_left_alone(tmp_path, store):
     fires = _three_interests(tmp_path)
-    (tmp_path / "interests.json").write_text("{ this interests file is corrupt", encoding="utf-8")  # must not be healed
+    (tmp_path / "interests.json").write_text("{ this interests file is corrupt", encoding="utf-8")
     before = _snapshot(tmp_path)
     original_log = (tmp_path / "research_log.json").read_bytes()
     _run_to_the_end(store)
     after = _snapshot(tmp_path)
 
     for name, data in before.items():
-        if name.startswith("research/") or name == "interests.json":
+        if name.startswith("research/"):
             assert after[name] == data, name
-    assert [p for p in after if p.startswith("interests") and p != "interests.json"] == []  # no quarantine copy
+    # the damaged interests file is repaired as by any read of it (#838 3.13): its bytes are kept, whole
+    assert [after[p] for p in after if p.startswith("damaged_files/")] == [before["interests.json"]]
     assert (tmp_path / research_recovery.PRE_RECOVERY_LOG).read_bytes() == original_log
 
     old = {(f.interest_id, f.fired_at): f for f in fires}
@@ -418,7 +419,7 @@ def test_an_empty_log_and_a_missing_interests_file_finish_at_once(tmp_path, stor
     assert research_recovery.has_recovery_work(tmp_path) is False
 
 
-def test_a_notes_file_with_invalid_utf8_is_skipped_and_the_others_are_recovered(tmp_path, store):
+def test_a_notes_file_with_nothing_that_reads_has_no_block_and_the_others_are_recovered(tmp_path, store):
     fires = _build(tmp_path, {"bad": [(_fire("bad", 0), _INLINE)], "good": [(_fire("good", 0), _INLINE)]})
     notes_path(tmp_path, "bad").write_bytes(b"## Session 2026-09-11\n\n\xff\xfe broken \x80\n")
     _run_to_the_end(store)
@@ -426,7 +427,7 @@ def test_a_notes_file_with_invalid_utf8_is_skipped_and_the_others_are_recovered(
     assert links[("bad", fires[0].fired_at)] is None
     assert links[("good", fires[1].fired_at)] is not None
     state = json.loads((tmp_path / research_recovery.STATE_FILE).read_text(encoding="utf-8"))
-    assert state["done"] is True and state["counts"]["unreadable_notes"] == 1
+    assert state["done"] is True and state["counts"]["no_block"] == 1
 
 
 def test_a_fire_whose_interest_is_no_longer_listed_is_still_recovered(tmp_path, store):

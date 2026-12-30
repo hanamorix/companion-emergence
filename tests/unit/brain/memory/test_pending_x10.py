@@ -594,7 +594,7 @@ def test_a_bom_and_crlf_file_is_read_by_the_shared_reader_and_every_entry_is_mul
 def test_a_failed_write_after_the_number_is_2_is_logged_the_other_file_is_rewritten_start_up_goes_on_and_the_entries_are_not_retried(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
-    """Owner S84, X10S step (6): a failed write is logged, start-up continues, that file's entries stay at the old scale and are not retried."""
+    """Owner S84, X10S step (6): a failed write is logged, start-up continues, and this step does not try that file's entries again."""
     queue = PendingQueue(tmp_path)
     _enqueue(tmp_path, _memory("claimed", {"joy": 0.05}))
     queue.claim()
@@ -614,7 +614,7 @@ def test_a_failed_write_after_the_number_is_2_is_logged_the_other_file_is_rewrit
     assert _entries(tmp_path)["queued"]["emotions"] == {"joy": 0.06}  # the failed file stays at the old scale
     assert not list(tmp_path.glob("*.x10tmp"))
     warned = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
-    assert any(QUEUE in line and "old scale" in line and "not be retried" in line and "queued" in line for line in warned)
+    assert any(QUEUE in line and "old scale" in line and "gate claims" in line and "queued" in line for line in warned)
     monkeypatch.undo()
     assert _scale(tmp_path) == 0  # not retried, and never multiplied twice
     assert _entries(tmp_path)["queued"]["emotions"] == {"joy": 0.06}
@@ -665,3 +665,20 @@ def test_the_first_start_runs_the_queue_half_only_when_the_persona_is_known_not_
     assert _entries(tmp_path)["a"]["emotions"] == pytest.approx({"joy": 0.5})
     assert _progress(tmp_path) == dev_constants.NUDGE_SCALE_FIX_PROGRESS_QUEUE_STARTED
     assert _progress(other) == dev_constants.NUDGE_SCALE_FIX_PROGRESS_QUEUE_STARTED  # the one that could not be told ran too
+
+
+def test_an_entry_the_claim_cannot_multiply_is_warned_about_once_however_often_it_is_claimed(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.WARNING)
+    _database(tmp_path)
+    _set_progress(tmp_path, dev_constants.NUDGE_SCALE_FIX_PROGRESS_QUEUE_STARTED)
+    _write_lines(tmp_path / QUEUE, _raw_line("text-at-claim", {"joy": "0.1"}))
+    store = MemoryStore(tmp_path / "memories.db")
+    try:
+        for _ in range(3):  # never settled, so each claim takes it again
+            (entry,) = PendingQueue(tmp_path).claim(store).entries
+            assert entry["emotions"] == {"joy": "0.1"}
+    finally:
+        store.close()
+    assert len([r for r in caplog.records if "text-at-claim" in r.getMessage()]) == 1
