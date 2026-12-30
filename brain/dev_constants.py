@@ -645,5 +645,5 @@ BACKGROUND_CALLS_LOCK_WAIT_S: float = 2.0
 # The build identity (#594, `brain.build_identity`): how long the one `git status` in a checkout may take before the build
 # reads as unknown. An installed build never asks git.
 BUILD_IDENTITY_GIT_TIMEOUT_S: float = 2.0
-# The persona's record of bridge starts and their builds: past this size it moves to one `.1` backup (about 800 starts each).
+# The persona's record of bridge starts and their builds: past this size it moves to one `.1` backup (about 600 starts each).
 BRIDGE_STARTS_MAX_BYTES: int = 128 * 1024

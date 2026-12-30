@@ -7,7 +7,7 @@ this module stays: whenever a persona config in the old format is found, it is b
 seen, and an old file that turns up later (an imported or restored persona) is handled the same way.
 
 ``migrate_persona_models(home, persona_dir)`` runs (a) in the bridge lifespan after the tunables defaults rewrite and
-before ``touch_last_opened``, and (b) at the start of the CLI write commands. It has two steps.
+before ``touch_last_opened``, (b) at the start of the CLI write commands, and (c) in the one-time updates step. It has two steps.
 
 1. DECISION (only while the marker ``<home>/model_migration.done`` is absent). Every persona's config is read
    read-only BEFORE the migration lock is taken (a damaged file is skipped with a log, never healed). Candidates are
@@ -164,8 +164,9 @@ def _marker_considered(marker: Path) -> frozenset[str]:
     return frozenset(n for n in names if isinstance(n, str)) if isinstance(names, list) else frozenset()
 
 
-def _decide(home: Path) -> tuple[bool, frozenset[str]]:
-    """The decision step: (a decision exists now, the personas that decision considered).
+def _decide(home: Path) -> tuple[bool | None, frozenset[str]]:
+    """The decision step: (a decision exists now, the personas that decision considered). The first item is None when
+    there is nothing to decide and False when there is and it was not recorded.
 
     The second item is the marker's ``personas_considered`` list, whether this call wrote the marker or an earlier call
     (or another process) did: a persona the decision considered is never applied late, on this start or any later one
@@ -177,7 +178,7 @@ def _decide(home: Path) -> tuple[bool, frozenset[str]]:
     skipped: list[str] = []
     candidates = _scan_candidates(skipped)  # BEFORE the lock: the hold below stays short by construction
     if not candidates:
-        return False, frozenset()  # nothing to decide; no marker, so a persona imported later is still migrated
+        return None, frozenset()  # nothing to decide; no marker, so a persona imported later is still migrated
     for cand in candidates:
         logger.info(
             "model migration: candidate %s: chat=%r tier_models=%r (%s %s)",
@@ -236,7 +237,7 @@ def _apply_late(name: str, chat: str | None, tiers: dict[str, str]) -> bool:
     return True
 
 
-def _clear_persona(persona_dir: Path, decision_exists: bool, considered: frozenset[str]) -> None:
+def _clear_persona(persona_dir: Path, decision_exists: bool | None, considered: frozenset[str]) -> None:
     """The clearing step for ONE persona's own file: its legacy keys come out, every other key stays exactly as it is
     (the file is edited as parsed JSON, not rebuilt from the dataclass, so nothing else is normalised). A Claude persona
     the decision did not consider (its name is not in the marker's ``personas_considered``) has its valid values applied
@@ -280,14 +281,17 @@ def _clear_persona(persona_dir: Path, decision_exists: bool, considered: frozens
         pass  # best effort: a stale stamp file is harmless
 
 
-def migrate_persona_models(home: Path, persona_dir: Path | None) -> None:
-    """Run the decision step and, for ``persona_dir`` (None for a CLI call), the clearing step. Never raises."""
+def migrate_persona_models(home: Path, persona_dir: Path | None) -> bool:
+    """Run the decision step and, for ``persona_dir`` (None for a CLI call), the clearing step. Never raises.
+    True while a decision is still owed, or the run stopped on an error."""
     try:
         decision_exists, considered = _decide(home)
         if persona_dir is not None:
             _clear_persona(Path(persona_dir), decision_exists, considered)
     except Exception:  # noqa: BLE001 - startup and the CLI must never fail on this
         logger.warning("model migration failed (ignored; retried at the next start)", exc_info=True)
+        return True
+    return decision_exists is False
 
 
 def pending_legacy() -> bool:
