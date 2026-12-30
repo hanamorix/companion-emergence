@@ -13,6 +13,7 @@ from __future__ import annotations
 import logging
 from pathlib import Path
 
+from brain.dev_constants import MONOLOGUE_UNRETRIEVED_TYPES
 from brain.grief import breadcrumb, policy
 from brain.memory.store import MemoryStore
 
@@ -108,7 +109,7 @@ def handle_recall_touch(
 
     for memory_id in touched_ids:
         entry = by_id.get(memory_id)
-        if entry is None:
+        if entry is None or entry.get("memory_type") in MONOLOGUE_UNRETRIEVED_TYPES:
             continue  # active or fading hit — not lost
 
         # Normalise emotion to [0, 1] — graveyard stores raw 0-10 values.

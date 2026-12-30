@@ -367,7 +367,7 @@ def test_a_reranked_turn_without_a_rerank_floor_never_computes_the_bootstrap_on_
     for _ in range(3):
         result = run_semantic_recall(store, tmp_path, _QUERY)
         assert result is not None and result.path == "cosine", "no rerank floor yet: cosine path"
-        assert set(_ids(genuine)) >= set(_ids([*result.full, *result.snippet]))
+        assert set(_ids(genuine)) >= set(_ids(result.standouts))
 
 
 def test_the_first_reranked_turn_with_no_floor_takes_the_cosine_path_flags_it_and_bootstraps_in_the_background(

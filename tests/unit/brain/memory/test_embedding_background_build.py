@@ -106,7 +106,7 @@ def test_recall_falls_back_to_keyword_without_building(
     mems = _seed_pool(store, monkeypatch, [0.99, 0.98, 0.97])
     _write_cosine_floor(store, 0.5)
     ready = run_semantic_recall(store, tmp_path, _QUERY)
-    assert ready is not None and mems[0].id in {m.id for m in [*ready.full, *ready.snippet]}, "the model built: cosine recall"
+    assert ready is not None and mems[0].id in {m.id for m in ready.standouts}, "the model built: cosine recall"
 
     requests: list[str] = []
     monkeypatch.setattr(floor_startup, "_background_build_persona_dir", tmp_path)

@@ -22,7 +22,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from brain.dev_constants import MONOLOGUE_FAMILY_TYPES
+from brain.dev_constants import MONOLOGUE_FAMILY_TYPES, MONOLOGUE_UNRETRIEVED_TYPES
 from brain.memory.known_names import (
     KnownNames,
     load_known_names,
@@ -156,7 +156,9 @@ def rank_memories(
     (default): unchanged.
     """
     exclude = frozenset(exclude_ids)
-    only: dict = {} if only_ids is None else {"only_ids": only_ids}
+    filters: dict = {"exclude_types": MONOLOGUE_UNRETRIEVED_TYPES}
+    if only_ids is not None:
+        filters["only_ids"] = only_ids
 
     if not RELEVANCE_RANKING_ENABLED:
         # Recency-only fallback. None signals "unranked". Exclusion is applied
@@ -176,7 +178,7 @@ def rank_memories(
                     include_fading=include_fading,
                     bump=False,
                     limit=fetch,
-                    **only,
+                    **filters,
                 ):
                     if keep is None or keep(m.content or "", (phrase,)):
                         found.setdefault(m.id, m)
@@ -189,7 +191,7 @@ def rank_memories(
                 include_fading=include_fading,
                 bump=False,
                 limit=fetch,
-                **only,
+                **filters,
             )
             if keep is not None:
                 phrases = (query,) if isinstance(query, str) else tuple(query)
@@ -197,7 +199,7 @@ def rank_memories(
         kept = [(m, None) for m in fallback if m.id not in exclude]
         return kept[:limit] if limit is not None else kept
 
-    fts_kwargs: dict = dict(only)
+    fts_kwargs: dict = dict(filters)
     if keep is not None:
         phrases = (query,) if isinstance(query, str) else tuple(query)
         fts_kwargs["keep"] = lambda text: keep(text or "", phrases)

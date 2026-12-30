@@ -6,7 +6,7 @@ exist (embed-on-write, idle backfill), so nothing is embedded: a memory without 
 
 from __future__ import annotations
 
-from collections.abc import Iterable
+from collections.abc import Collection, Iterable
 
 import numpy as np
 
@@ -24,7 +24,9 @@ def _linkable(memory: Memory | None) -> bool:
     return memory is not None and memory.active and memory.state == "active" and memory.memory_type not in _LEFT_ALONE
 
 
-def most_alike(store: MemoryStore, hebbian: HebbianMatrix, memory_id: str) -> list[Memory]:
+def most_alike(
+    store: MemoryStore, hebbian: HebbianMatrix, memory_id: str, *, exclude_types: Collection[str] = ()
+) -> list[Memory]:
     """The few memories closest in meaning to `memory_id`, closest first; a memory that has its fill of links is passed over.
 
     No similarity floor: a cosine value means something else under each embedding model, so only the order is used.
@@ -37,8 +39,12 @@ def most_alike(store: MemoryStore, hebbian: HebbianMatrix, memory_id: str) -> li
     if memory_id not in ids or wanted <= 0:
         return []
     found: list[Memory] = []
+    # One read of all types: thousands of near rows may be left out, too many to read one by one.
+    types = store.active_state_memory_types(0)[0] if exclude_types else {}
     for i in np.argsort(-(unit @ unit[ids.index(memory_id)])):
-        if ids[i] == memory_id or len(hebbian.neighbors(ids[i])) >= ALIKE_LINK_MAX_PER_MEMORY:
+        if ids[i] == memory_id or types.get(ids[i]) in exclude_types:
+            continue
+        if len(hebbian.neighbors(ids[i])) >= ALIKE_LINK_MAX_PER_MEMORY:
             continue
         memory = store.get(ids[i], bump=False)
         if memory is not None and _linkable(memory):

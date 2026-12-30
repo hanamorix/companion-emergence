@@ -1,8 +1,7 @@
 """Name-recall fix R3 (spec §4; criterion C8, semantic side): the monologue
 family ranks last and never displaces a genuine memory.
 
-The kindled's own generated monologue memories (`monologue`, `monologue_trace`,
-`monologue_emotion`, `monologue_soul_candidate`) rank AFTER genuine memories
+The kindled's own generated `monologue` memories rank AFTER genuine memories
 within each path, and genuine candidates are taken first for rerank slots. No
 score multiplier. Covered here for passive recall (`run_semantic_recall`, and
 once through the rendered block) and the `search_memories` tool, on both the
@@ -46,7 +45,7 @@ _EMBEDDER_ID = "r3-test-embedder"
 _RERANKER_ID = "fake-reranker"
 _QUERY = "r3 monologue last query"
 
-_FAMILY = ("monologue", "monologue_trace", "monologue_emotion", "monologue_soul_candidate")
+_FAMILY = ("monologue",)
 # Explicit, strictly increasing `created_at` for every seeded memory (see `_mem`): an order that follows created_at (the
 # `order="age"` sort) must not depend on whether the clock (Windows' is coarse) separates two consecutive inserts. A moment
 # shortly in the past, fixed at import.
@@ -210,7 +209,7 @@ def test_genuine_first_is_a_stable_partition_not_a_score_change(tmp_path: Path) 
     store = MemoryStore(tmp_path / "memories.db")
     a = Memory.create_new(content="a", memory_type="monologue", domain="d")
     b = Memory.create_new(content="b", memory_type="event", domain="d")
-    c = Memory.create_new(content="c", memory_type="monologue_trace", domain="d")
+    c = Memory.create_new(content="c", memory_type="monologue", domain="d")
     d = Memory.create_new(content="d", memory_type="conversation", domain="d")
     pool = {m.id: (m, np.zeros(1, dtype=np.float32)) for m in (a, b, c, d)}
     del store
@@ -291,9 +290,7 @@ def test_reranked_results_put_every_genuine_memory_above_every_monologue_one(
     result = run_semantic_recall(store, tmp_path, _QUERY)
 
     assert result is not None and result.path == "reranked"
-    order = [*result.full, *result.snippet]
-    assert _ids(order) == _ids(reversed(genuine))[:5] + _ids(reversed(family))[:4]
-    assert _ids(result.full) == _ids(reversed(genuine)), "the five full slots are all genuine"
+    assert _ids(result.standouts) == _ids(reversed(genuine))[:5] + _ids(reversed(family))[:4]
     assert result.scores[family[4].id] == pytest.approx(24.0), "no score multiplier"
     assert result.scores[genuine[4].id] == pytest.approx(7.0)
 
@@ -312,7 +309,7 @@ def test_the_cap_drops_monologue_memories_before_any_floor_clearing_genuine_one(
     result = run_semantic_recall(store, tmp_path, _QUERY)
 
     assert result is not None
-    kept = _ids([*result.full, *result.snippet])
+    kept = _ids(result.standouts)
     assert len(kept) == MAX_STANDOUT_COUNT == 9
     assert set(_ids(genuine)) <= set(kept), "no floor-clearing genuine memory dropped"
     assert kept[6:] == _ids(reversed(family))[:3], "the 3 best monologue memories fill the rest"
@@ -332,7 +329,7 @@ def test_more_genuine_than_the_cap_leaves_no_room_for_monologue_memories(
     result = run_semantic_recall(store, tmp_path, _QUERY)
 
     assert result is not None
-    kept = _ids([*result.full, *result.snippet])
+    kept = _ids(result.standouts)
     assert kept == _ids(reversed(genuine))[:9], "nine best genuine memories, no monologue one"
 
 
@@ -352,7 +349,7 @@ def test_a_pool_of_only_monologue_memories_still_surfaces_them_by_score(
     result = run_semantic_recall(store, tmp_path, _QUERY)
 
     assert result is not None
-    assert _ids([*result.full, *result.snippet]) == _ids(reversed(family))
+    assert _ids(result.standouts) == _ids(reversed(family))
 
 
 def test_the_result_carries_one_ordered_tagged_hit_per_surfaced_memory(
@@ -370,7 +367,7 @@ def test_the_result_carries_one_ordered_tagged_hit_per_surfaced_memory(
 
     assert result is not None
     assert all(isinstance(h, SemanticHit) for h in result.hits)
-    assert _ids(h.memory for h in result.hits) == _ids([*result.full, *result.snippet])
+    assert _ids(h.memory for h in result.hits) == _ids(result.standouts)
     assert [h.monologue_family for h in result.hits] == [False] * 3 + [True] * 3
     assert {h.path for h in result.hits} == {"reranked"}
     assert {h.paragraph for h in result.hits} == {0}
@@ -395,10 +392,9 @@ def test_cosine_path_ranks_genuine_memories_first_even_at_lower_cosine(
     result = run_semantic_recall(store, tmp_path, _QUERY)
 
     assert result is not None and result.path == "cosine"
-    kept = _ids([*result.full, *result.snippet])
+    kept = _ids(result.standouts)
     # genuine by descending cosine (0.90 0.85 0.80 0.75 0.70 0.60), then the 3 best monologue ones
     assert kept == [genuine[i].id for i in (2, 1, 0, 4, 3, 5)] + _ids(family[:3])
-    assert _ids(result.full) == kept[:5]
     assert all(h.path == "cosine" for h in result.hits)
 
 
@@ -438,7 +434,7 @@ def test_cosine_path_cap_drops_monologue_memories_before_genuine_ones(
     result = run_semantic_recall(store, tmp_path, _QUERY)
 
     assert result is not None
-    kept = _ids([*result.full, *result.snippet])
+    kept = _ids(result.standouts)
     assert set(_ids(genuine)) <= set(kept)
     assert len(kept) == 9 and kept[7:] == _ids(family[:2])
 
@@ -531,7 +527,7 @@ def test_the_rendered_block_fills_the_nine_slots_genuine_first(
 
 def _assert_genuine_first_cosine(result, genuine, family) -> None:
     assert result is not None and result.path == "cosine"
-    kept = _ids([*result.full, *result.snippet])
+    kept = _ids(result.standouts)
     assert kept == _ids(sorted(genuine, key=lambda m: -result.scores[m.id])) + _ids(
         sorted(family, key=lambda m: -result.scores[m.id])
     )[: len(kept) - len(genuine)]

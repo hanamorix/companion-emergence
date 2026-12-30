@@ -241,7 +241,7 @@ def test_the_fading_family_goes_after_every_genuine_hit_keeping_each_groups_orde
     items = [
         ("quokka harbour F1 faded away", "monologue", 9.9),
         ("quokka harbour G1 faded away", "conversation", 5.0),
-        ("quokka harbour F2 faded away", "monologue_trace", 9.0),
+        ("quokka harbour F2 faded away", "monologue", 9.0),
         ("quokka harbour G2 faded away", "conversation", 3.0),
     ]
     out = _fading_block(tmp_path, "p", items, "quokka harbour")
@@ -287,7 +287,7 @@ def test_name_hits_follow_the_semantic_results_and_lead_the_keyword_hits(tmp_pat
     w = _world(persona)
     sem = _mem(w.store, "the sunlit dock where the boats moor at low tide")
     _list_names(persona, "Pretzel")
-    semantic = SemanticRecallResult(full=[sem], snippet=[], scores={sem.id: 5.0})
+    semantic = SemanticRecallResult(standouts=[sem], scores={sem.id: 5.0})
     ids = _ids(_render(w, "pretzel zorblax quixotic", persona, semantic=semantic))
     assert ids[0] == sem.id, "semantic results stay first (S42)"
     assert set(ids[1:4]) == {m.id for m in w.pretzel}, "then the name hits (S79), no slot reserved"
@@ -787,7 +787,7 @@ def test_the_same_order_holds_behind_the_semantic_results(tmp_path: Path) -> Non
     w = _will_world(p)
     sem = _mem(w.store, "the sunlit dock where the boats moor at low tide")
     _list_names_direct(p, "al")
-    semantic = SemanticRecallResult(full=[sem], snippet=[], scores={sem.id: 5.0})
+    semantic = SemanticRecallResult(standouts=[sem], scores={sem.id: 5.0})
     ids = _ids(_render(w, "al zorblax quixotic", p, semantic=semantic))
     assert ids == [sem.id, w.a.id, w.b1.id, w.b2.id, w.c.id]
 

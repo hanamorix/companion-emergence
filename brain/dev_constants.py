@@ -352,19 +352,16 @@ RECALL_DIAGNOSTICS_LOG_FILENAME: str = "recall_diagnostics.log.jsonl"
 # `reranker.K_MIN` anchors (k = min(8, real // 2) = 2 at 5 real).
 RERANK_MIN_REAL_CANDIDATES: int = 5
 
-# --- monologue family (name-recall fix R3, S13/S16) -------------------------
-# The memory types the kindled's own generated inner-monologue machinery
-# writes (monologue_emotion rows are no longer written, but existing ones stay
-# in the store and are classified here). In semantic recall they rank AFTER
-# genuine memories within each path and genuine candidates are taken first for
-# rerank slots (spec §4): a structural ordering, never a score multiplier. A
-# fixed dev-level set of the four types the spec names (monologue,
-# monologue_trace, monologue_emotion, monologue_soul_candidate); nothing reads
-# or overrides it at run time. See
+# --- monologue family (name-recall fix R3, S13/S16; #550) --------------------
+# The short version of the kindled's thought. In recall it ranks AFTER genuine
+# memories within each path and genuine candidates are taken first for rerank
+# slots (spec §4): a structural ordering, never a score multiplier. See
 # `brain.memory.semantic_recall.is_monologue_family`.
-MONOLOGUE_FAMILY_TYPES: frozenset[str] = frozenset(
-    {"monologue", "monologue_trace", "monologue_emotion", "monologue_soul_candidate"}
-)
+MONOLOGUE_FAMILY_TYPES: frozenset[str] = frozenset({"monologue"})
+
+# The other memories of a thought (#550): no search, recall section or grief note returns their text; upkeep sees them.
+# Readers leave them out before their own limit, since old stores hold thousands.
+MONOLOGUE_UNRETRIEVED_TYPES: frozenset[str] = frozenset({"monologue_trace", "monologue_soul_candidate", "monologue_emotion"})
 
 # Tool log, `redacted` mode (#1060): besides the worded result fields, text stays readable only under these keys. The chat
 # loop reads `capability` back from the log, the bridge `monologue_text`, scripts/digest_faithfulness.py `monologue` and
@@ -376,9 +373,9 @@ AUDIT_PLAIN_KEYS: frozenset[str] = frozenset(
 
 # --- same-type merges (#619) ---------------------------------------------------
 # The memory types that count as ONE type when the temp gate or the dedup sweep decides whether two memories may merge
-# (owner S10: "a subset of the same category"). Not `MONOLOGUE_FAMILY_TYPES`: that set also holds `monologue_emotion`, which
-# does not merge with these. See `brain.engines.consolidation.merge_type`.
-MONOLOGUE_MERGE_TYPES: frozenset[str] = frozenset({"monologue", "monologue_trace", "monologue_soul_candidate"})
+# (owner S10: "a subset of the same category"). `monologue` is not one of them: its text and theirs never move into each
+# other's rows, which are not retrieved (#550). See `brain.engines.consolidation.merge_type`.
+MONOLOGUE_MERGE_TYPES: frozenset[str] = frozenset({"monologue_trace", "monologue_soul_candidate"})
 
 # --- recall result order (name-recall fix, spec §4, S97, S98) ---------------
 # The order of the six result groups of a recall (passive recall and the
@@ -391,6 +388,12 @@ MONOLOGUE_MERGE_TYPES: frozenset[str] = frozenset({"monologue", "monologue_trace
 # (gated only by the cosine floor: the cosine path and every reranked
 # paragraph's unreranked tail); S97 puts it below the keyword genuine hits.
 RECALL_RESULT_GROUP_ORDER: tuple[str, ...] = ("reranked_genuine", "reranked_family", "cosine_genuine", "keyword_genuine", "cosine_family", "keyword_family")  # fmt: skip
+
+# --- recall budget (#550) ---------------------------------------------------
+# The budget, in multiples of the longest body shown in full. The owner's value, tracked on #645.
+RECALL_BUDGET_LONGEST_MULTIPLE: int = 9
+# The share of the shown memories, from the top, that are in full (the owner's thirds).
+RECALL_FULL_SHARE: float = 2 / 3
 
 # --- cost-series window (name-recall fix S146) ------------------------------
 # Every measured cost series (the rerank, paragraph-embed, recall-setup,

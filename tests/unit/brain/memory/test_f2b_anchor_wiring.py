@@ -256,7 +256,7 @@ def test_ac4_run_semantic_recall_floor_follows_normalized_score(
     result = run_semantic_recall(store, tmp_path, _QUERY)
 
     assert result is not None, "at least one candidate must clear the NORMALIZED floor"
-    surfaced_ids = {m.id for m in result.full + result.snippet}
+    surfaced_ids = {m.id for m in result.standouts}
     assert expected_present.id in surfaced_ids, (
         f"{direction}: the candidate whose NORMALIZED score clears the floor must surface"
     )
@@ -395,10 +395,10 @@ def test_ac2_anchor_never_surfaces_in_run_semantic_recall_even_at_very_high_scor
     result = run_semantic_recall(store, tmp_path, _QUERY)
 
     assert result is not None
-    surfaced_ids = {m.id for m in result.full + result.snippet}
+    surfaced_ids = {m.id for m in result.standouts}
     assert real_a.id in surfaced_ids, "test precondition: something must genuinely surface"
     assert real_b.id not in surfaced_ids
-    returned_contents = {m.content for m in result.full + result.snippet}
+    returned_contents = {m.content for m in result.standouts}
     assert not returned_contents & set(ANCHOR_POOL), "no anchor content may ever appear in the surfaced result"
     seeded_ids = {m.id for m in store.list_active()}
     assert set(result.scores.keys()) <= seeded_ids, (
@@ -468,7 +468,7 @@ def test_ac8_calibration_log_records_normalized_score_and_scored_real_ids(
 
     # Cross-check: this is genuinely the SAME value the floor gate used —
     # real-A (normalized 5.0) surfaced, real-B (normalized -10.0) did not.
-    surfaced_ids = {m.id for m in result.full + result.snippet}
+    surfaced_ids = {m.id for m in result.standouts}
     assert real_a.id in surfaced_ids
     assert real_b.id not in surfaced_ids
 
@@ -508,7 +508,7 @@ def test_normalization_error_takes_the_cosine_path_in_run_semantic_recall(
     result = run_semantic_recall(store, tmp_path, _QUERY)
 
     assert result is not None and result.path == "cosine", "not raised, not demoted to keyword-only"
-    assert [m.id for m in result.full] == [real_a.id, real_b.id]
+    assert [m.id for m in result.standouts] == [real_a.id, real_b.id]
 
 
 def test_normalization_error_with_no_clearing_cosine_floor_is_the_lexical_fallback(

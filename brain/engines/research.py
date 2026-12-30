@@ -19,6 +19,7 @@ from brain import dev_constants, prompt_strings
 from brain.bridge.model_tier import TIER_BACKGROUND_CLASSIFIER, build_tier_provider
 from brain.bridge.provider import LLMProvider
 from brain.chat.voice import read_own_voice
+from brain.dev_constants import MONOLOGUE_UNRETRIEVED_TYPES
 from brain.engines._interests import (
     Interest,
     InterestSet,
@@ -681,13 +682,17 @@ class ResearchEngine:
         once its research session has run.
         """
         if not interest.related_keywords:
-            mems = self.store.search_text(interest.topic, active_only=True, limit=5, bump=False)
+            mems = self.store.search_text(
+                interest.topic, active_only=True, limit=5, bump=False, exclude_types=MONOLOGUE_UNRETRIEVED_TYPES
+            )
         else:
             seed_ids: set[str] = set()
             for kw in interest.related_keywords[:5]:
                 # The store's search is a substring one: "art" also finds "party". Keep the newest three that mention the
                 # keyword by the heartbeat bump's rule (#887 review), out of enough rows that others don't crowd them out.
-                hits = self.store.search_text(kw, active_only=True, limit=_KEYWORD_SEARCH_LIMIT, bump=False)
+                hits = self.store.search_text(
+                    kw, active_only=True, limit=_KEYWORD_SEARCH_LIMIT, bump=False, exclude_types=MONOLOGUE_UNRETRIEVED_TYPES
+                )
                 mentions = [m.id for m in hits if keyword_in_words(kw, text_words(m.content))]
                 seed_ids.update(mentions[:3])
             mems = []
