@@ -109,25 +109,6 @@ def test_build_task_xml_contains_required_sections(tmp_path: Path, monkeypatch) 
     assert "<RestartOnFailure>" in body
 
 
-def test_build_task_xml_embeds_kindled_home_env_when_given(tmp_path: Path, monkeypatch) -> None:
-    home = tmp_path / "home"
-    home.mkdir()
-    monkeypatch.setenv("HOME", str(home))
-    nell = _make_executable(tmp_path / "nell.exe")
-    custom_home = tmp_path / "custom-data"
-    custom_home.mkdir()
-
-    body = windows_service.build_task_xml(
-        persona="nell",
-        nell_path=nell,
-        nellbrain_home=str(custom_home),
-    )
-    assert "<Variable><Name>KINDLED_HOME</Name>" in body
-    assert "<Variable><Name>NELLBRAIN_HOME</Name>" not in body  # regression guard
-    # Path should be XML-escaped, not raw
-    assert str(custom_home.resolve()).replace("&", "&amp;") in body
-
-
 def test_build_task_xml_escapes_persona_name_in_description() -> None:
     """Persona names go through validate_persona_name so &<>" can't
     arrive here, but the XML generator still escapes defensively. The

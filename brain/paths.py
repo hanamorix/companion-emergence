@@ -78,6 +78,12 @@ def _resolve_home_override() -> str | None:
     return _override_from(os.environ, warn=True)
 
 
+def home_override() -> str | None:
+    """The custom home this process was given in its environment, as written there, or None for the platform default.
+    For handing it on to another process (#1091). Never warns: :func:`get_home` already does."""
+    return _override_from(os.environ, warn=False)
+
+
 def home_for_env(
     env: Mapping[str, str], platform: str | None = None, *, current: bool = False
 ) -> Path | None:
