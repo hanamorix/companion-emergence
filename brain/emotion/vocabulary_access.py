@@ -37,6 +37,7 @@ from brain.emotion import vocabulary, vocabulary_file
 from brain.emotion.vocabulary import Emotion
 from brain.emotion.vocabulary_file import NameResult
 from brain.health.json_io import DryRunReads, dry_kwargs
+from brain.utils.llm_output import whole_text
 from brain.utils.log_throttle import warn_throttled
 
 logger = logging.getLogger(__name__)
@@ -113,7 +114,7 @@ def found_to_wire(raw: str, found: Found | None) -> dict[str, Any]:
         "name": raw,
         "spelling": found.spelling,
         "category": found.category,
-        "description": found.description,
+        "description": whole_text(found.description),  # one saved with half an emoji earlier can't be sent (#1008)
         "half_life_days": found.half_life_days,
     }
 

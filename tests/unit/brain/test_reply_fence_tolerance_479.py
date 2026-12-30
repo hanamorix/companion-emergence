@@ -18,6 +18,7 @@ import brain as brain_package
 from brain.attunement.detector import _parse_output
 from brain.chat.extractor import ExtractorOutput, extract_from_thinking
 from brain.health.parse_failures import PARSE_FAILURE_LOG
+from brain.utils.llm_output import loads_whole
 
 _EX = {"memory_writes": [{"episode": "noticed the gap", "salience": 0.3}]}
 _DET = {"current_read": {"tone_label": "warm", "mood_valence": 0.5}, "pattern_candidates": []}
@@ -167,7 +168,8 @@ def test_an_empty_object_with_chatter_is_not_a_parse_failure_for_the_detector(tm
 
 
 def test_the_readers_of_model_replies_accept_a_real_line_break():
-    """#1058: 15 readers in these files; one made strict again fails here."""
+    """#1058: 15 readers in these files; one made strict again fails here. Those that use ``loads_whole`` get it from there."""
+    assert loads_whole('{"text": "one\ntwo"}') == {"text": "one\ntwo"}
     readers = {
         "bridge/chat": 1, "engines/consolidation": 2, "engines/interest_sweep": 1, "engines/research": 2,
         "growth/crystallizers/creative_dna": 1, "growth/crystallizers/reflex": 1, "health/vocab_repair": 1,
@@ -177,4 +179,4 @@ def test_the_readers_of_model_replies_accept_a_real_line_break():
     brain = Path(brain_package.__file__).parent
     for module, count in readers.items():
         source = (brain / f"{module}.py").read_text(encoding="utf-8")
-        assert len(re.findall(r"json\.loads\(.*strict=False\)", source)) == count, module
+        assert len(re.findall(r"json\.loads\(.*strict=False\)|= loads_whole\(", source)) == count, module
