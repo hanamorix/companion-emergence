@@ -19,7 +19,7 @@ vi.mock("./appConfig", () => ({
   revertBrain: vi.fn(async () => undefined),
   rollbackBrain: vi.fn(async (): Promise<string | null> => null),
 }));
-vi.mock("./bridge", () => ({ fetchHealth: vi.fn() }));
+vi.mock("./bridge", () => ({ fetchHealth: vi.fn(), bridgeStatus: vi.fn(async () => ({ alive: "gone" })) }));
 vi.mock("./bridgeVersionCheck", () => ({ ensureBridgeCurrent: vi.fn(async () => "ok") }));
 vi.mock("./hooks/useRestartBridge", () => ({
   restartBridge: vi.fn(async () => true),
@@ -97,6 +97,15 @@ describe("launchBrain (#335)", () => {
     vi.mocked(restartModule.endEngineProgress).mockImplementationOnce(() => void order.push("end"));
     expect((await launchBrain(P)).kind).toBe("ready");
     expect(order).toEqual(["clear", "start with the display", "end"]);
+  });
+
+  it("(#838) a start that ended for a database repair takes nothing back from an unconfirmed update", async () => {
+    status({ active_commit: NEW, confirmed: false, undo: "rollback" });
+    starts(false);
+    vi.mocked(bridge.bridgeStatus).mockResolvedValueOnce({ alive: "gone", repair_pending: true });
+    expect(await launchBrain(P)).toMatchObject({ kind: "error", canUseReleaseBrain: false });
+    expect(appConfig.rollbackBrain).not.toHaveBeenCalled();
+    expect(appConfig.revertBrain).not.toHaveBeenCalled();
   });
 
   it("(HR5) the display is ended when the launch's start fails too", async () => {

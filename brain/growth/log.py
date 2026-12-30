@@ -68,14 +68,14 @@ def append_growth_event(path: Path, event: GrowthLogEvent) -> None:
     append_jsonl(path, _event_to_dict(event), fsync=True)
 
 
-def read_growth_log(path: Path, *, limit: int | None = None) -> list[GrowthLogEvent]:
+def read_growth_log(path: Path, *, limit: int | None = None, persona_dir: Path | None = None) -> list[GrowthLogEvent]:
     """Read events oldest-first. `limit=N` returns the N most-recent events.
 
     Corrupt lines (partial write, hand-edit) are skipped with a warning via
     `iter_jsonl`; well-formed lines around them still parse.
     """
     events: list[GrowthLogEvent] = []
-    for data in iter_jsonl(path, recover=Recovery.RAISE):
+    for data in iter_jsonl(path, recover=Recovery.RAISE, persona_dir=persona_dir):
         try:
             events.append(_event_from_dict(data))
         except (KeyError, TypeError, ValueError) as exc:

@@ -10,7 +10,7 @@ from __future__ import annotations
 import logging
 import string
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal
@@ -19,7 +19,16 @@ from brain.bridge.provider import LLMProvider
 from brain.emotion import engine
 from brain.emotion.vocabulary import canonical_name, pool_by_canonical_name
 from brain.emotion.vocabulary import get as registered_emotion
-from brain.health.json_io import Recovery, read_json, read_json_result, write_json
+from brain.health.entries import Items, Parts
+from brain.health.json_io import (
+    DryRunReads,
+    JsonRead,
+    Recovery,
+    dry_kwargs,
+    read_json,
+    read_json_result,
+    write_json,
+)
 from brain.memory.store import Memory, MemoryStore
 from brain.utils.emotion import format_emotion_summary
 from brain.utils.memory import days_since_human
@@ -29,6 +38,10 @@ if TYPE_CHECKING:
     from brain.health.anomaly import BrainAnomaly
 
 logger = logging.getLogger(__name__)
+
+# The reflex arcs file shipped with the package: a persona with none starts from it, and a reset of a damaged one writes it. The
+# health walker passes it to `ReflexArcSet.load_with_anomaly` (#838 step 8; the older spellings of this path are not moved).
+DEFAULT_ARCS_PATH = Path(__file__).parent / "default_reflex_arcs.json"
 
 _ALLOWED_CREATED_BY = ("og_migration", "brain_emergence", "user_authored")
 
@@ -54,6 +67,8 @@ class ReflexArc:
     prompt_template: str
     created_by: Literal["og_migration", "brain_emergence", "user_authored"] = "og_migration"
     created_at: datetime = field(default_factory=lambda: datetime(1970, 1, 1, tzinfo=UTC))
+
+    # No `extra` for unknown member names: nothing saves a loaded arc, so the file itself keeps them.
 
     @classmethod
     def from_dict(cls, data: dict) -> ReflexArc:
@@ -130,9 +145,11 @@ class ArcFire:
     fired_at: datetime  # tz-aware UTC
     trigger_state: Mapping[str, float]
     output_memory_id: str | None  # None for dry_run
+    extra: tuple[tuple[str, object], ...] = ()  # members this app does not know, written back as read (#838 3.13)
 
     def to_dict(self) -> dict:
         return {
+            **dict(self.extra),
             "arc": self.arc_name,
             "fired_at": iso_utc(self.fired_at),
             "trigger_state": dict(self.trigger_state),
@@ -146,7 +163,31 @@ class ArcFire:
             fired_at=parse_iso_utc(data["fired_at"]),
             trigger_state={str(k): float(v) for k, v in data.get("trigger_state", {}).items()},
             output_memory_id=data.get("output_memory_id"),
+            extra=tuple((k, v) for k, v in data.items() if k not in ("arc", "fired_at", "trigger_state", "output_memory_id")),
         )
+
+
+# The entries of reflex_arcs.json and reflex_log.json (#838 3.13, 3.16). An arc is named by its name, a fire by arc and time.
+_ARC_ENTRIES = Parts({"arcs": Items(ReflexArc.from_dict, name=lambda raw: raw["name"])})
+_FIRE_ENTRIES = Parts({"fires": Items(ArcFire.from_dict, name=lambda raw: (raw["arc"], raw["fired_at"]))})
+
+
+def read_reflex_arcs(
+    path: Path,
+    *,
+    default_path: Path,
+    dry_reads: DryRunReads | None = None,
+    persona_dir: Path | None = None,
+) -> JsonRead:
+    """The one read of a persona's reflex_arcs.json: a damaged one is repaired arc by arc; a reset writes the bundled default."""
+
+    def _default_factory() -> dict:
+        # The bundled default: an absent or corrupt package file is an install bug, so it raises.
+        return read_json(default_path, recover=Recovery.RAISE)  # json-io: ok -- 3.12 (bundled default)
+
+    return read_json_result(
+        path, default=_default_factory, recover=Recovery.HEAL, entries=_ARC_ENTRIES, dry_reads=dry_reads, persona_dir=persona_dir
+    )
 
 
 @dataclass(frozen=True)
@@ -173,7 +214,9 @@ class ReflexResult:
 # ---------- Storage ----------
 
 
-def _arcs_with_known_names(arcs: list[ReflexArc], persona_dir: Path) -> tuple[ReflexArc, ...]:
+def _arcs_with_known_names(
+    arcs: list[ReflexArc], persona_dir: Path, dry_reads: DryRunReads | None = None
+) -> tuple[ReflexArc, ...]:
     """The arcs whose trigger names her vocabulary can hold (spec section 6: trigger names are checked when read), in one batch.
 
     A name her vocabulary has passes; reading a trigger adds no name (`names_known`: a default arc names a feeling a persona may
@@ -183,7 +226,9 @@ def _arcs_with_known_names(arcs: list[ReflexArc], persona_dir: Path) -> tuple[Re
     """
     from brain.emotion import vocabulary_access
 
-    used = vocabulary_access.names_known(persona_dir, [name for arc in arcs for name in arc.trigger])
+    used = vocabulary_access.names_known(
+        persona_dir, [name for arc in arcs for name in arc.trigger], **dry_kwargs(dry_reads)
+    )
     kept: list[ReflexArc] = []
     for arc in arcs:
         refused = sorted(name for name in arc.trigger if used.get(name) is None)
@@ -202,54 +247,37 @@ class ReflexArcSet:
 
     @classmethod
     def load_with_anomaly(
-        cls, path: Path, *, default_path: Path
+        cls, path: Path, *, default_path: Path, dry_reads: DryRunReads | None = None, persona_dir: Path | None = None
     ) -> tuple[ReflexArcSet, BrainAnomaly | None]:
         """Load arcs with self-healing from .bak rotation if corrupt.
 
+        With ``dry_reads`` (a ``--dry-run`` command's collector) nothing is healed (the anomaly is None), a damaged file is recorded in
+        the collector, and the reads of ``bridge.json`` and her vocabulary file the trigger names need are read without repair.
+
         Returns (instance, anomaly_or_None).
           - Missing file → load from default_path, no anomaly.
-          - Corrupt file → quarantine, restore from .bak1/.bak2/.bak3 or
-            reset to default_path content.
-          - Per-arc validation failures skip that arc, log warning, keep others.
+          - Damaged file (a bad arc included) → repaired arc by arc (``read_reflex_arcs``), the damaged one kept under
+            damaged_files/ of ``persona_dir``.
         """
-        def _default_factory() -> dict:
-            # The bundled default: an absent or corrupt package file is an install bug, so it raises.
-            return read_json(default_path, recover=Recovery.RAISE)
-
-        def _schema_validator(data: object) -> None:
-            if (
-                not isinstance(data, dict)
-                or "arcs" not in data
-                or not isinstance(data["arcs"], list)
-            ):
-                raise ValueError("reflex arcs schema invalid: missing 'arcs' list")
-
         if not path.exists():
             logger.info(
                 "reflex arcs file %s not found, using defaults (created automatically as the persona evolves)",
                 path,
             )
-            data = _default_factory()
-            anomaly = None
-        else:
-            _res = read_json_result(
-                path, default=_default_factory, recover=Recovery.HEAL, validate=_schema_validator
-            )
-            data, anomaly = _res.data, _res.anomaly
+        res = read_reflex_arcs(path, default_path=default_path, dry_reads=dry_reads, persona_dir=persona_dir)
+        data, anomaly = res.data, res.anomaly
 
-        arcs: list[ReflexArc] = []
-        for raw in data.get("arcs", []):
-            try:
-                arcs.append(ReflexArc.from_dict(raw))
-            except (KeyError, ValueError, TypeError) as exc:
-                logger.warning("reflex arc %r failed to load: %s", raw.get("name"), exc)
-                continue
-        return cls(arcs=_arcs_with_known_names(arcs, path.parent)), anomaly
+        arcs = [ReflexArc.from_dict(raw) for raw in data["arcs"]]
+        return cls(arcs=_arcs_with_known_names(arcs, path.parent, dry_reads)), anomaly
 
     @classmethod
-    def load(cls, path: Path, *, default_path: Path) -> ReflexArcSet:
-        """Load arcs from path; on corrupt file, quarantine + heal, log WARNING."""
-        instance, anomaly = cls.load_with_anomaly(path, default_path=default_path)
+    def load(
+        cls, path: Path, *, default_path: Path, dry_reads: DryRunReads | None = None, persona_dir: Path | None = None
+    ) -> ReflexArcSet:
+        """Load arcs from path; on corrupt file, heal (restore or reset), log WARNING. ``dry_reads``: see ``load_with_anomaly``."""
+        instance, anomaly = cls.load_with_anomaly(
+            path, default_path=default_path, dry_reads=dry_reads, persona_dir=persona_dir
+        )
         if anomaly is not None:
             logger.warning(
                 "ReflexArcSet anomaly detected: %s action=%s file=%s",
@@ -271,18 +299,23 @@ class ReflexLog:
     """
 
     fires: tuple[ArcFire, ...] = field(default_factory=tuple)
+    extra: tuple[tuple[str, object], ...] = ()  # the file's members this app does not know, written back as read
 
     @classmethod
-    def load(cls, path: Path) -> ReflexLog:
-        """Load the log; heal from .bak rotation if corrupt, log WARNING."""
+    def load(cls, path: Path, *, dry_reads: DryRunReads | None = None, persona_dir: Path | None = None) -> ReflexLog:
+        """Load the log; a damaged one is repaired fire by fire, log WARNING. With ``dry_reads`` (a ``--dry-run`` command's collector)
+        nothing is written or healed: a damaged file is read from its backups and recorded in the collector."""
         def _default_factory() -> dict:
             return {"version": 1, "fires": []}
 
-        def _schema_validator(data: object) -> None:
-            if not isinstance(data, dict) or not isinstance(data.get("fires"), list):
-                raise ValueError("reflex log schema invalid: missing 'fires' list")
-
-        _res = read_json_result(path, default=_default_factory, recover=Recovery.HEAL, validate=_schema_validator)
+        _res = read_json_result(
+            path,
+            default=_default_factory,
+            recover=Recovery.HEAL,
+            entries=_FIRE_ENTRIES,
+            dry_reads=dry_reads,
+            persona_dir=persona_dir,
+        )
         data, anomaly = _res.data, _res.anomaly
         if anomaly is not None:
             logger.warning(
@@ -291,19 +324,19 @@ class ReflexLog:
                 anomaly.action,
                 anomaly.file,
             )
-        fires_raw = data.get("fires", [])
-        fires = tuple(ArcFire.from_dict(f) for f in fires_raw if isinstance(f, dict))
-        return cls(fires=fires)
+        fires = tuple(ArcFire.from_dict(f) for f in data["fires"])
+        return cls(fires=fires, extra=tuple((k, v) for k, v in data.items() if k not in ("version", "fires")))
 
-    def save(self, path: Path) -> None:
+    def save(self, path: Path, *, persona_dir: Path | None = None) -> None:
         """Atomic save via .bak rotation (write_json)."""
         from brain.health.adaptive import compute_treatment
         payload = {
+            **dict(self.extra),
             "version": 1,
             "fires": [f.to_dict() for f in self.fires],
         }
         treatment = compute_treatment(path.parent, path.name)
-        write_json(path, payload, backups=treatment.backup_count)
+        write_json(path, payload, backups=treatment.backup_count, persona_dir=persona_dir)
 
     def last_fire_for_arc(self, arc_name: str) -> datetime | None:
         """Return the most recent fired_at for the given arc, or None."""
@@ -317,7 +350,7 @@ class ReflexLog:
 
     def appended(self, fire: ArcFire) -> ReflexLog:
         """Return a new ReflexLog with `fire` appended."""
-        return ReflexLog(fires=self.fires + (fire,))
+        return replace(self, fires=self.fires + (fire,))
 
 
 # ---------- Engine ----------
@@ -335,12 +368,18 @@ class ReflexEngine:
     log_path: Path
     default_arcs_path: Path
 
-    def run_tick(self, *, trigger: str = "manual", dry_run: bool = False) -> ReflexResult:
-        """Evaluate arcs against current state, fire at most one per tick."""
+    def run_tick(
+        self, *, trigger: str = "manual", dry_run: bool = False, dry_reads: DryRunReads | None = None
+    ) -> ReflexResult:
+        """Evaluate arcs against current state, fire at most one per tick. A dry run reads without repairing (#838 S99):
+        ``dry_reads`` is the command's collector (a dry run called without one makes its own)."""
         now = datetime.now(UTC)
+        reads = DryRunReads.of(dry_run, dry_reads, self.log_path.parent)
 
-        arc_set = ReflexArcSet.load(self.arcs_path, default_path=self.default_arcs_path)
-        log = ReflexLog.load(self.log_path)
+        arc_set = ReflexArcSet.load(
+            self.arcs_path, default_path=self.default_arcs_path, persona_dir=self.arcs_path.parent, **dry_kwargs(reads)
+        )
+        log = ReflexLog.load(self.log_path, persona_dir=self.log_path.parent, **dry_kwargs(reads))
 
         if not arc_set.arcs:
             return ReflexResult(
@@ -359,7 +398,7 @@ class ReflexEngine:
         # persona dir — same pattern used at line 450 below for prompt
         # composition. days_since_human reads the user's last turn from the
         # conversation files under it (the later of the active buffers and the archive).
-        days_since = days_since_human(now, persona_dir=self.log_path.parent)
+        days_since = days_since_human(now, persona_dir=self.log_path.parent, read_only=dry_run)
 
         eligible, skipped = self._evaluate(
             arc_set.arcs,
@@ -410,7 +449,7 @@ class ReflexEngine:
             recent_memories = self.store.list_active(limit=_MEMORY_SUMMARY_COUNT)
             fire = self._fire(winner, emotions, days_since, recent_memories, now)
             new_log = log.appended(fire)
-            new_log.save(self.log_path)
+            new_log.save(self.log_path, persona_dir=self.log_path.parent)
 
             return ReflexResult(
                 arcs_fired=(fire,),

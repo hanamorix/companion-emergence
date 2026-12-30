@@ -32,7 +32,7 @@ import threading
 from dataclasses import dataclass
 from pathlib import Path
 
-from brain.health.json_io import read_json, write_json
+from brain.health.json_io import Recovery, read_json, write_json
 from brain.paths import presence_state_path
 
 log = logging.getLogger(__name__)
@@ -82,9 +82,14 @@ def _state_path(persona_dir: Path) -> Path:
 
 def load_presence_state(persona_dir: Path) -> PresenceState:
     """Load the persisted presence state; fail-open to the cold sentinel on
-    any missing/corrupt/malformed file."""
-    raw = read_json(_state_path(persona_dir), default=lambda: None, expect=dict)
-    if raw is None:
+    any missing/corrupt/malformed file.
+
+    A file that cannot be read raises ``OSError``, so that no mutator saves over
+    it (#838 B72): accepted, the one event met meanwhile is dropped."""
+    raw = read_json(
+        _state_path(persona_dir), default=dict, recover=Recovery.CONTENT, expect=dict, persona_dir=persona_dir
+    )
+    if not raw:
         return _SENTINEL
     try:
         hour_counts_raw = raw.get("hour_counts")

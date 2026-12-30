@@ -32,5 +32,11 @@ def mark(key: str, *, now: float | None = None) -> None:
     _seen[key] = now
 
 
+def forget(path_key: str) -> None:
+    """Drop the keys of one path (a whole read and its ranges), for a read that returned nothing of a file that can now be read."""
+    for key in [k for k in _seen if k.startswith(path_key)]:
+        del _seen[key]
+
+
 def reset() -> None:
     _seen.clear()

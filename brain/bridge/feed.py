@@ -22,7 +22,7 @@ from typing import Literal
 
 from brain import prompt_strings
 from brain.health.json_io import iter_jsonl, read_jsonl
-from brain.health.log_rotation import year_archives
+from brain.health.log_rotation import archive_rows, year_archives
 from brain.maker.privacy import is_auto_surfaceable
 from brain.utils.llm_output import whole_text
 
@@ -100,7 +100,7 @@ def build_dream_entries(persona_dir: Path, *, limit: int) -> list[FeedEntry]:
 
     try:
         store = MemoryStore(db_path, integrity_check=False)
-    except Exception:
+    except Exception:  # json-io: ok -- #838 6.4, the shared open reports a refusal
         logger.exception("feed: opening MemoryStore for dream source failed")
         return []
 
@@ -136,7 +136,7 @@ def build_file_write_entries(persona_dir: Path, *, limit: int) -> list[FeedEntry
 
     try:
         store = MemoryStore(db_path, integrity_check=False)
-    except Exception:
+    except Exception:  # json-io: ok -- #838 6.4, the shared open reports a refusal
         logger.exception("feed: opening MemoryStore for file_write source failed")
         return []
 
@@ -179,7 +179,7 @@ def build_note_entries(persona_dir: Path, *, limit: int) -> list[FeedEntry]:
 
     try:
         store = MemoryStore(db_path, integrity_check=False)
-    except Exception:
+    except Exception:  # json-io: ok -- #838 6.4, the shared open reports a refusal
         logger.exception("feed: opening MemoryStore for note source failed")
         return []
 
@@ -253,7 +253,7 @@ def build_research_entries(persona_dir: Path, *, limit: int) -> list[FeedEntry]:
 
     try:
         store = MemoryStore(db_path, integrity_check=False)
-    except Exception:
+    except Exception:  # json-io: ok -- #838 6.4, the shared open reports a refusal
         logger.exception("feed: opening MemoryStore for research source failed")
         return []
 
@@ -289,11 +289,12 @@ def build_soul_entries(persona_dir: Path, *, limit: int) -> list[FeedEntry]:
     path = persona_dir / "soul_audit.jsonl"
     crystallized: list[dict] = []
     # The live log, then the year archives, newest first, until there are enough (#975).
-    for log in (path, *reversed(year_archives(path))):
+    for log in (path, *reversed(year_archives(persona_dir, "soul_audit"))):
         if len(crystallized) >= limit:
             break
         have = [r["crystallization_id"] for r in crystallized]  # both hold a row while a rotation is unfinished
-        crystallized += [r for r in read_jsonl(log) if r.get("crystallization_id") and r["crystallization_id"] not in have]
+        rows = read_jsonl(log, persona_dir=persona_dir) if log == path else archive_rows(log, persona_dir)
+        crystallized += [r for r in rows if r.get("crystallization_id") and r["crystallization_id"] not in have]
     crystallized.sort(key=lambda r: r.get("ts") or "", reverse=True)
     crystallized = crystallized[:limit]
 
@@ -316,7 +317,7 @@ def build_soul_entries(persona_dir: Path, *, limit: int) -> list[FeedEntry]:
 
 def _read_initiate_audit(persona_dir: Path) -> list[dict]:
     """Shared helper — load initiate_audit.jsonl, fault-isolated."""
-    return read_jsonl(persona_dir / "initiate_audit.jsonl")
+    return read_jsonl(persona_dir / "initiate_audit.jsonl", persona_dir=persona_dir)
 
 
 def _is_delivered(row: dict) -> bool:
@@ -383,7 +384,7 @@ def build_monologue_entries(persona_dir: Path, *, limit: int) -> list[FeedEntry]
     Malformed lines are skipped.
     """
     entries: list[FeedEntry] = []
-    for obj in iter_jsonl(persona_dir / "monologue_digest.jsonl"):
+    for obj in iter_jsonl(persona_dir / "monologue_digest.jsonl", persona_dir=persona_dir):
         try:
             digest = str(obj["digest"])
             ts = str(obj["ts"])

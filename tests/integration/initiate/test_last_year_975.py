@@ -103,7 +103,7 @@ def test_only_the_year_archives_of_that_log_are_listed_oldest_first(tmp_path: Pa
 
     for name in ("a.2027.jsonl.gz", "a.2026.jsonl.gz", "a.jsonl", "a.1.gz", "a.2026.jsonl.gz.tmp", "a.2026 2.jsonl.gz", "ab.2025.jsonl.gz"):
         (tmp_path / name).write_bytes(b"")
-    assert [p.name for p in year_archives(tmp_path / "a.jsonl")] == ["a.2026.jsonl.gz", "a.2027.jsonl.gz"]
+    assert [p.name for p in year_archives(tmp_path, "a")] == ["a.2026.jsonl.gz", "a.2027.jsonl.gz"]
 
 
 def _sent(audit_id: str, state: str, ts: str) -> dict[str, Any]:

@@ -45,6 +45,8 @@ Run these commands locally — same shape as CI runs on every PR (`uv`
   notice is `app/sqlite3-NOTICE.txt`, and zlib on Windows. Look for new ones when you bump.
 - Review `docs/roadmap.md` and confirm known stubs/incomplete surfaces are documented.
 - Build the wheel/sdist only after tests and lint pass.
+- Tag the release on the `main number N` commit that the `main-number` job puts on top of the merge (#594). A tag on
+  the merge itself carries the previous number, which is safe.
 - **Run `bash scripts/smoke_test_wheel.sh`** — builds the wheel + sdist,
   installs into a fresh `uv venv`, exercises `nell --version` /
   `nell init` / `nell status` against a temp `NELLBRAIN_HOME` to
@@ -72,9 +74,9 @@ release means producing platform-specific bundles for distribution.
   downloads `python-build-standalone` for the host arch and installs
   the brain wheel into the bundled site-packages. Bundle output:
   `app/src-tauri/target/release/bundle/<platform>/`.
-  The build's "verify" step prints `build: <version>+g<commit>`. A
+  The build's "verify" step prints `build: <version>+g<commit> (main N)`. A
   `.modified` there means `brain/` or a packaging file had uncommitted
-  changes; `unknown` means the wheel was not built from a git checkout.
+  changes; `+unknown` means the wheel was not built from a git checkout.
 - Linux arm64: the build script branches for `aarch64-unknown-linux-gnu`
   and the Rust path resolution in `lib.rs` works on it, but the
   `release.yml` CI matrix does NOT include a Linux arm64 runner

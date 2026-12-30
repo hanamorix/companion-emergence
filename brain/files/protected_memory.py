@@ -16,16 +16,14 @@ import logging
 import os
 import stat
 from collections.abc import Iterable
-from datetime import UTC, datetime
 from pathlib import Path
 from typing import NamedTuple
 
 from brain import dev_constants
-from brain.health.attempt_heal import _filename_safe_timestamp
-from brain.health.json_io import Recovery, read_json_result, write_json
+from brain.health.entries import Members
+from brain.health.json_io import DryRunReads, Recovery, read_json, write_json
 from brain.paths import get_home, home_for_env
 from brain.utils.file_lock import LockTimeoutError, locked_within
-from brain.utils.file_ops import replace_file
 from brain.utils.log_throttle import count_throttled
 
 logger = logging.getLogger(__name__)
@@ -162,34 +160,29 @@ def _pair(x: object) -> bool:
     return isinstance(x, list) and len(x) == 2 and all(type(n) is int for n in x)  # not bool, which is an int
 
 
-def _valid(data: object) -> Identities:
-    """The well-shaped entries: a path key to a list of ``[dev, ino]`` integer pairs. A bad entry is dropped on its own."""
-    out: Identities = {}
-    if not isinstance(data, dict):
-        return out
-    for k, v in data.items():
-        if isinstance(k, str) and isinstance(v, list) and all(_pair(x) for x in v):
-            out[k] = frozenset((d, i) for d, i in v)
-    return out
+def _check_pairs(value: object) -> None:
+    if not (isinstance(value, list) and all(_pair(x) for x in value)):
+        raise ValueError("an entry is a list of [dev, ino] integer pairs")
 
 
-def load() -> Identities:
-    """The check's read: never takes the lock, never waits or writes, never raises (S17)."""
+# The file's entries (#838 3.13, 3.16): one per path key, so a damaged one costs only itself. It belongs to no persona and has
+# no backup: a repair keeps no copy and is reported in the app's log only.
+_ENTRIES = Members(_check_pairs)
+
+
+def _identities(data: dict) -> Identities:
+    return {k: frozenset((d, i) for d, i in v) for k, v in data.items()}
+
+
+def load(reads: DryRunReads | None = None) -> Identities:
+    """The check's read: never takes the lock, never waits or writes, never raises (S17). A damaged file gives its good
+    entries; ``reads`` (the caller's collector) then records that it was damaged."""
     try:
-        return _valid(read_json_result(identities_path(), default=dict, expect=dict, recover=Recovery.DEFAULT).data)
+        path = identities_path()
+        reads = DryRunReads(path.parent) if reads is None else reads
+        return _identities(read_json(path, default=dict, entries=_ENTRIES, dry_reads=reads))
     except Exception:  # noqa: BLE001 - the guard must decide as today, whatever this file holds
         return {}
-
-
-def _read_for_update(path: Path) -> Identities:
-    """The re-read under the lock. Bad content (not JSON, not a mapping) is set aside as a corrupt copy beside the file
-    and remembering starts fresh, with no backups restored (S8, S17, S19)."""
-    got = read_json_result(path, default=dict, expect=dict, recover=Recovery.CONTENT)
-    if got.outcome == "defaulted":
-        stamp = _filename_safe_timestamp(datetime.now(UTC))
-        replace_file(path, path.with_name(f"{path.name}.corrupt-{stamp}"))  # atomic-write: ok -- moves a corrupt file aside (#704 S8), not a write
-        return {}
-    return _valid(got.data)
 
 
 def remember(paths: Iterable[Path]) -> tuple[Identities, set[str]]:
@@ -223,9 +216,11 @@ def remember(paths: Iterable[Path]) -> tuple[Identities, set[str]]:
             fident = None
         if fident is not None:
             files.update(dict.fromkeys(fk, fident))
-    data = load()
+    reads = DryRunReads(path.parent)
+    data = load(reads)
     new_folder = any(ident not in data.get(k, frozenset()) for k, ident in seen.items())
-    if not new_folder and all(data.get(k) == frozenset({fi}) for k, fi in files.items()):
+    # A damaged file is repaired even with nothing new to remember, else a lost entry of a folder that was moved away stays lost.
+    if not reads.damaged and not new_folder and all(data.get(k) == frozenset({fi}) for k, fi in files.items()):
         return data, ks
     # a first sight (a new folder, or a file at a path that holds none yet) waits like #704's; a replacement only
     # tries once, and a busy lock skips it until the next check (S16, S19)
@@ -233,7 +228,7 @@ def remember(paths: Iterable[Path]) -> tuple[Identities, set[str]]:
     wait = dev_constants.PROTECTED_IDENTITIES_LOCK_WAIT_S if first else 0
     try:
         with locked_within(path, wait):
-            merged = dict(_read_for_update(path))
+            merged = _identities(read_json(path, default=dict, entries=_ENTRIES, recover=Recovery.HEAL))
             for k, ident in seen.items():
                 merged[k] = merged.get(k, frozenset()) | {ident}
             for k, fi in files.items():

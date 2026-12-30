@@ -19,7 +19,7 @@ import pytest
 from brain.chat import compaction_migration as mig
 from brain.chat.compaction import CompactionResult, compact_conversation
 from brain.chat.compaction_migration import _marker_path, run_backlog_migration
-from brain.ingest.buffer import read_archive, read_session, write_cursor
+from brain.ingest.buffer import append_archive, read_archive, read_session, write_cursor
 from tests.thread_support import finish_threads
 
 FIXTURE_SID = "30cd3047-3d47-45b9-a48f-e27f9f2a9bee"
@@ -782,6 +782,7 @@ def test_lockrace_c2_barrier_interleave_no_fold_clobber(tmp_path: Path, monkeypa
         # the fold lands strictly inside migration's read→write window.
         migration_has_read.wait()
         try:
+            append_archive(tmp_path, sid, _raw(real_read(tmp_path, sid)))  # a fold archives what it drops
             rewrite_session_atomic(tmp_path, sid, [fold_row])
         finally:
             fold_committed.set()  # even if the write raised: migration holds on this, and the test fails on the missing fold

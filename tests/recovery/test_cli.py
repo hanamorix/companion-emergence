@@ -63,7 +63,7 @@ def test_build_parser_registers_recover_subcommand():
     from brain.recovery.cli import build_parser
     parser = argparse.ArgumentParser()
     subparsers = parser.add_subparsers(dest="command")
-    build_parser(subparsers)
+    build_parser(subparsers, lambda handler: handler)
     args = parser.parse_args(["recover", "--persona", "X", "--dry-run", "--json"])
     assert args.persona == "X"
     assert args.dry_run is True

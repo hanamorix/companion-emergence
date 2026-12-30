@@ -993,7 +993,7 @@ def test_build_recent_journal_block_uses_user_name_not_hana(tmp_path: Path) -> N
     store = MemoryStore(":memory:")
     block = _build_recent_journal_block(store, user_name="Henryk")
     assert "hana" not in block.lower()
-    assert "Henryk" in block
+    assert "Henryk may read the files too" in block
     store.close()
 
 

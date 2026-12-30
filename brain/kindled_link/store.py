@@ -8,12 +8,13 @@ from __future__ import annotations
 import math
 import secrets
 import sqlite3
+from collections.abc import Callable
 from datetime import datetime, timedelta
 from pathlib import Path
 
 from brain import dev_constants
 from brain.utils.sqlite_open import open_store_connection
-from brain.utils.time import lenient_utc
+from brain.utils.time import iso_utc, lenient_utc
 
 
 def kindled_db_path(persona_dir) -> Path:
@@ -170,7 +171,16 @@ class ConsentTransitionError(ValueError):
     """An illegal consent transition or a re-consumed invite."""
 
 
+# The columns of ``peers`` that an older file lacks until the store opens it (the salvage reads them too, #838 S235).
+ADDED_PEER_COLUMNS = ("relay_mailbox", "previous_identity_pub")
+
+
 class KindledLinkStore:
+    @classmethod
+    def layout_setup(cls, db_path: str | Path) -> Callable[[sqlite3.Connection], None]:
+        """This store's own layout step, as the ``setup`` of an open that is not a store (#838 spec 8.7, 8.11)."""
+        return cls.__new__(cls)._finish_open
+
     def __init__(self, db_path: str | Path, *, integrity_check: bool = True) -> None:
         # The open sequence (integrity check, WAL, busy_timeout) is shared: see
         # brain.utils.sqlite_open.
@@ -191,15 +201,10 @@ class KindledLinkStore:
         """Additive column migrations for DBs created before a column existed
         (CREATE TABLE IF NOT EXISTS won't add a column to an existing table)."""
         cols = {r["name"] for r in self._conn.execute("PRAGMA table_info(peers)")}
-        if "relay_mailbox" not in cols:
-            self._conn.execute("ALTER TABLE peers ADD COLUMN relay_mailbox TEXT")
-            self._conn.commit()
-        cols = {r["name"] for r in self._conn.execute("PRAGMA table_info(peers)")}
-        if "previous_identity_pub" not in cols:
-            self._conn.execute(
-                "ALTER TABLE peers ADD COLUMN previous_identity_pub TEXT"
-            )
-            self._conn.commit()
+        for column in ADDED_PEER_COLUMNS:
+            if column not in cols:
+                self._conn.execute(f"ALTER TABLE peers ADD COLUMN {column} TEXT")
+                self._conn.commit()
 
     def upsert_peer(
         self,
@@ -495,9 +500,11 @@ class KindledLinkStore:
         self._conn.commit()
 
     def recent_transcript(self, peer_id: str, *, limit: int = 10) -> list[dict]:
+        # ``seq`` starts again in each session, so newest is by our own clock; one poll shares a time and ``rowid`` keeps the
+        # arrival order. Accepted (P4): rows from before our clock was set back sort as the newer ones until the time passes.
         rows = self._conn.execute(
             "SELECT * FROM transcript WHERE peer_id = ? "
-            "ORDER BY seq DESC LIMIT ?",
+            "ORDER BY ts DESC, rowid DESC LIMIT ?",
             (peer_id, limit),
         ).fetchall()
         return [dict(r) for r in rows]
@@ -656,6 +663,49 @@ class KindledLinkStore:
         self._conn.commit()
         return mbx
 
+    # --- a copy or a salvage that is about to be put back (#838 B103) ---
+    def hold_links(self, now: datetime) -> int:
+        """Cut every link of this database off until the user resumes it, and return how many it holds. For the repair, on the
+        file it is about to put in place: a block made since may be missing in it, and its session keys come with sequence
+        numbers that may be used up. In one transaction: the session keys, unended sessions, half-done handshakes and pending
+        drafts go; a paired peer is paused, and any other that is not paused, revoked or blocked is revoked. The time stays,
+        so that a handshake signed before it opens no session (`session.on_session_open`).
+
+        Accepted edges (#838 B103, P4); those of the new session that follows are at `session.renew_sessions`:
+        - a handshake from before, from a peer whose clock is ahead by more than its age here, gets in when a relay serves it
+          again: what we send is lost until the peer writes on that session, which may not happen by itself; no key or number
+          is used again, nothing is disclosed;
+        - a peer whose clock is behind has its openings refused for that long, and with our clock ahead now, every peer's until
+          that time; ours still work;
+        - a link has to be made again when the peer's notice of its new key came while it was paused, when our key changes
+          while it is paused, or when a queued notice of ours runs out (7 days)."""
+        with self._conn as conn:
+            conn.execute("DELETE FROM session_keys")
+            conn.execute("DELETE FROM pending_handshakes")
+            conn.execute("DELETE FROM sessions WHERE state <> 'ended'")
+            conn.execute("DELETE FROM outbound_drafts WHERE status = 'pending'")
+            conn.execute(
+                "UPDATE peers SET updated_at = ?, "
+                "consent_state = CASE consent_state WHEN 'paired' THEN 'paused' ELSE 'revoked' END "
+                "WHERE consent_state NOT IN ('paused', 'revoked', 'blocked')",
+                (now.isoformat(),),
+            )
+            conn.execute(
+                "INSERT OR REPLACE INTO local_identity (key, value) VALUES ('links_held_at', ?)", (iso_utc(now),)
+            )
+        return self._conn.execute("SELECT COUNT(*) FROM peers").fetchone()[0]
+
+    def links_held_at(self) -> str | None:
+        """When a repair last held the links (:meth:`hold_links`), or None."""
+        row = self._conn.execute("SELECT value FROM local_identity WHERE key = 'links_held_at'").fetchone()
+        return row["value"] if row else None
+
+    def awaits_first_session(self, peer_id: str) -> bool:
+        """True when a repair has held the links, which deletes every session key, and none came for this peer since."""
+        if self.links_held_at() is None:
+            return False
+        return self._conn.execute("SELECT 1 FROM session_keys WHERE peer_id = ? LIMIT 1", (peer_id,)).fetchone() is None
+
     # --- pending_handshakes (Phase 7a T2.5 — 3-leg session handshake) ---
 
     def save_pending_handshake(
@@ -750,6 +800,13 @@ class KindledLinkStore:
             "peer_role": int(row["peer_role"]),
             "established_at": row["established_at"],
         }
+
+    def knows_session(self, session_id: str) -> bool:
+        """True if a session key or a waiting handshake of any peer has this id."""
+        return self._conn.execute(
+            "SELECT 1 FROM session_keys WHERE session_id = ? UNION ALL SELECT 1 FROM pending_handshakes WHERE session_id = ?",
+            (session_id, session_id),
+        ).fetchone() is not None
 
     def next_outbound_sequence(self, peer_id: str, session_id: str) -> int:
         """Return the next strictly-increasing per-(peer, session) sequence number.
