@@ -89,7 +89,7 @@ from pathlib import Path
 import numpy as np
 
 from brain import dev_constants
-from brain.utils.sqlite_open import PrivateTextConnection
+from brain.utils.sqlite_open import PrivateTextConnection, look_before_connect
 
 logger = logging.getLogger(__name__)
 
@@ -265,14 +265,17 @@ class EmbeddingMatrix:
         `EmbeddingMatrix.put()` is the backstop against a genuinely wrong-dim
         vector reaching `_vectors` (see that method).
         """
-        # This connection opens memories.db in normal read-write mode, and the code below only
-        # reads from it. SQLite read-only mode is deliberately not used, because it can behave
-        # differently while another process is writing. So nothing here enforces read-only.
+        if not look_before_connect(self._db_path, "embedding matrix"):
+            return {}
+        # This only reads: a mode=ro open, outside the shared open and its refusal (#838 spec 8.5).
         # memdb-single-writer reader exception: this only SELECTs id and embedding from
         # memories.db (plus PRAGMA busy_timeout). It stays outside MemoryStore for now (owner
         # ruling); the scanner is tests/unit/test_memories_db_single_writer.py.
         conn = sqlite3.connect(
-            str(self._db_path), timeout=dev_constants.MEMORIES_DB_BUSY_TIMEOUT_S, factory=PrivateTextConnection
+            f"{Path(self._db_path).absolute().as_uri()}?mode=ro",
+            uri=True,
+            timeout=dev_constants.MEMORIES_DB_BUSY_TIMEOUT_S,
+            factory=PrivateTextConnection,
         )
         try:
             # Mirror MemoryStore's busy_timeout (WAL is already on the DB)

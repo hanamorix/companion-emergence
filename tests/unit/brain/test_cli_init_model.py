@@ -49,8 +49,7 @@ def test_a_full_id_is_written_verbatim(monkeypatch, tmp_path: Path, capsys, mode
 
 def test_the_word_for_the_default_writes_nothing_when_the_value_already_is_the_default(monkeypatch, tmp_path: Path):
     assert _init(monkeypatch, tmp_path, "sonnet") == 0
-    assert tunables.get_raw(_KEY) is None  # no entry yet: the boot pass creates it with the default
-    assert not (tmp_path / "tunables.toml").exists()
+    assert tunables.get_raw(_KEY) == "claude-sonnet-5"  # the settings sync's entry: the default
 
 
 def test_a_full_id_equal_to_the_default_writes_nothing_and_the_chat_runs_it(monkeypatch, tmp_path: Path, capsys):
@@ -58,7 +57,7 @@ def test_a_full_id_equal_to_the_default_writes_nothing_and_the_chat_runs_it(monk
 
     assert _init(monkeypatch, tmp_path, "claude-sonnet-5") == 0
     assert model_for_tier(TIER_INTERACTIVE_CHAT) == "claude-sonnet-5"
-    assert not (tmp_path / "tunables.toml").exists()  # equal to the default: nothing to write, it follows the default
+    assert tunables.get_raw(_KEY) == "claude-sonnet-5"  # the settings sync's entry: it follows the default
     assert "claude-sonnet-5" in capsys.readouterr().out
 
 
@@ -81,6 +80,7 @@ def test_the_persona_file_has_exactly_the_keys_it_had_without_a_model(monkeypatc
     assert set(_cfg(tmp_path)) == {
         "provider", "searcher", "mcp_audit_log_level", "user_name", "last_opened_at",
         "user_pronouns", "notes_enabled", "notes_folder", "kindled_link_enabled", "kindled_relay_url",
+        "last_main_number",
     }
 
 
@@ -101,7 +101,7 @@ def test_omitted_blank_or_eof_writes_nothing(monkeypatch, tmp_path: Path):
     it = iter(answers)
     monkeypatch.setattr("builtins.input", lambda *a, **kw: next(it))
     assert cli.main(["init"]) == 0
-    assert tunables.get_raw(_KEY) is None and not (tmp_path / "tunables.toml").exists()
+    assert tunables.get_raw(_KEY) == "claude-sonnet-5"  # only the settings sync's default entry
 
 
 def test_the_interactive_prompt_shows_the_current_effective_chat_id(monkeypatch, tmp_path: Path):

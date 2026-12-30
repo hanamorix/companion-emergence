@@ -16,6 +16,9 @@ from brain.engines.research_notes import read_notes_tail
 from brain.memory.pending import PendingQueue
 from brain.memory.store import Memory, MemoryStore
 from brain.search.base import NoopWebSearcher
+from tests.home_support import home_is_tmp_path  # noqa: F401  (a fixture, used by name)
+
+pytestmark = pytest.mark.usefixtures("home_is_tmp_path")  # a heal applies 5.1's root order: the test's files are under the data home
 
 # memory-consolidation migration: the "research" memory_type is GATED, so the
 # engine's route_write enqueues a candidate instead of writing to memories.db.
@@ -373,6 +376,24 @@ def test_run_tick_fire_appends_to_log(tmp_path: Path):
         store.close()
 
 
+def test_run_tick_keeps_aside_a_log_damaged_during_the_model_call(tmp_path: Path):
+    """The append reads the log again after the model call (#604): damage found by that read is kept aside and repaired."""
+    _write_interests(tmp_path / "interests.json", [_interest_dict()])
+    store = MemoryStore(":memory:")
+
+    class DamagingProvider(FakeProvider):
+        def generate(self, prompt, *, system=None):
+            (tmp_path / "research_log.json").write_bytes(b"{not json")
+            return super().generate(prompt, system=system)
+
+    try:
+        _build_engine(tmp_path, store, provider=DamagingProvider()).run_tick(days_since_human_override=5.0)
+    finally:
+        store.close()
+    assert [p.read_bytes() for p in tmp_path.glob("damaged_files/*/research_log.json")] == [b"{not json"]
+    assert len(json.loads((tmp_path / "research_log.json").read_text(encoding="utf-8"))["fires"]) == 1
+
+
 def test_run_tick_internal_scope_skips_searcher(tmp_path: Path):
     _write_interests(tmp_path / "interests.json", [_interest_dict(scope="internal")])
     store = MemoryStore(":memory:")
@@ -663,8 +684,8 @@ def test_research_log_load_corrupt_quarantines_and_warns(tmp_path: Path, caplog)
     path.write_text("{{{not json", encoding="utf-8")
     log = ResearchLog.load(path)
     assert log.fires == ()  # healed to an empty log
-    corrupt_files = list(tmp_path.glob("research_log.json.corrupt-*"))
-    assert len(corrupt_files) == 1
+    # no persona folder is passed yet (#838 5.1): nothing is kept aside, and nothing beside the file
+    assert not list(tmp_path.glob("research_log.json.corrupt-*")) and not (tmp_path / "damaged_files").exists()
     warn_msgs = [r.getMessage() for r in caplog.records if "ResearchLog anomaly" in r.getMessage()]
     assert len(warn_msgs) == 1
 

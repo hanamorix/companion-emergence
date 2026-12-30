@@ -71,10 +71,11 @@ When a memory's text in the database is damaged (not valid UTF-8), SQLite would 
 
 ## Which build is running, and which one was?
 
-The release version (`0.0.42`) stays the same for every build made between two releases. The build identity adds the commit: `0.0.42+g1a2b3c4d5e6f (built 2026-12-24T01:02:03Z)`.
+The release version (`0.0.42`) stays the same for every build made between two releases. The build identity adds the commit: `0.0.42+g1a2b3c4d5e6f (main 12) (built 2026-12-24T01:02:03Z)`.
 
 - `.modified` after the commit means the brain's files differed from that commit when it was built, or, in a checkout, when the process started.
 - `+unknown` means the commit could not be found: a build made outside a git checkout, or a checkout where git is missing or took too long.
+- `(main 12)` is main's number: the copy with the higher number is newer. `side branch` means that the copy was made from another branch than main. `main unknown` means that the number could not be read.
 - A brain that runs straight from a checkout has no build date.
 
 Where to see it:
@@ -83,6 +84,27 @@ Where to see it:
 - **On a given day:** find the last line in `<persona>/bridge_starts.jsonl` before that time. `nell status` prints the last three. When the file passes 128 KB it becomes `bridge_starts.jsonl.1`, replacing the older one, and a new file starts. The bridge's runtime log says the same in its `bridge starting:` line. Starts from before this record existed are not in it.
 
 It holds no path, user name or computer name, so it is safe to paste into a bug report.
+
+## Going back to an older backup of a database
+
+The app keeps two backups of each database in the kindled's folder, beside the database. `<database>.bak1` is made about once an hour. `<database>.bak2` is taken from it about once a day. The date on a `.bak2` file is when it was taken. What is in it is older: about an hour of use, or longer if the app was off. The app never puts a `.bak2` back by itself. When the disk is nearly full, the app takes no new `.bak2`. If there is no room for a new `.bak1`, and deleting the `.bak2` would make enough, the app deletes it and says so in the damage report. So a `.bak2` can be much older, or not there at all.
+
+Do not copy a `.bak2` back for `kindled_link.db`. The app does not notice that the file is old, so a link you have since blocked can work again, and a message number can be used twice.
+
+1. Check that the `.bak2` files are there. For memories and links you need both `memories.db.bak2` and `hebbian.db.bak2`.
+2. Quit the app and stop the background service: `nell supervisor stop --persona <name>`
+3. Move these out of the folder and keep them. If `database_damage.json` is there, move it first.
+   - For memories and links, always all of these: `memories.db`, `hebbian.db`, every file whose name begins with `memories.db-` or `hebbian.db-`, `memories.db.bak1`, `hebbian.db.bak1`, `db_pair_copy.json` and the folder `change_log`.
+   - For another database: `<database>`, every file whose name begins with `<database>-`, and `<database>.bak1`.
+
+**Warning:** do step 4 before you start the app. If the app starts without these copies, it makes an empty database, and within a day it can write that over the backups that are still in the folder. Then only the files you moved out are left.
+
+4. Copy (do not rename) each `.bak2` to the database's own name. For example, copy `memories.db.bak2` to `memories.db`.
+5. Start the app. If it does not start, a repair that failed may still be waiting to try again. Wait 10 minutes and start it again.
+
+After putting back memories and links, the health report (`nell health show`) has a line for each of the two change logs, marked `alarmed_unrecoverable`. That is expected.
+
+What was saved since the older backup is only in the files you moved out. If `db_pair_copy.json`, `change_log` and the `.bak1` files stay where they are, the app takes the older file for damaged and puts the newer backup back over it.
 
 ## Memories forgotten before the #362 fix
 

@@ -1,23 +1,28 @@
-"""#781: the writers that opened their file in append mode themselves now go through the shared durable appenders.
+"""#781: the writers that opened their file in append mode themselves now go through the shared durable writers.
 
-Each test appends, then simulates an unclean machine stop (#618): every byte past the last fsync becomes NUL. A writer
-that skips the fsync loses its record; one that goes through ``append_jsonl`` or ``append_text`` keeps it.
+Each test writes, then simulates an unclean machine stop (#618): every byte past the last fsync becomes NUL. A writer
+that skips the fsync loses its record; one that goes through ``append_jsonl``, ``append_text`` or, for the draft space,
+the shared text writer keeps it.
 """
 
 from __future__ import annotations
 
 import os
+import stat
 from collections.abc import Callable
 from pathlib import Path
 
 
 def _crash_after(monkeypatch, path: Path) -> Callable[[], None]:
-    """Record the file size at every fsync; ``crash()`` NULs every byte past the largest synced size."""
+    """Record the file size at every fsync of a file (a folder's size says nothing); ``crash()`` NULs every byte past the
+    largest synced size."""
     real_fsync = os.fsync
     synced = [0]
 
     def spy(fd: int) -> None:
-        synced[0] = max(synced[0], os.fstat(fd).st_size)
+        found = os.fstat(fd)
+        if stat.S_ISREG(found.st_mode):
+            synced[0] = max(synced[0], found.st_size)
         real_fsync(fd)
 
     monkeypatch.setattr(os, "fsync", spy)
@@ -89,39 +94,6 @@ def test_a_draft_fragment_survives_an_unclean_stop(tmp_path: Path, monkeypatch) 
     append_draft_fragment(tmp_path, timestamp="2026-11-27T12:00:00+00:00", source="dream", body="a fragment")
     crash()
     assert p.read_text(encoding="utf-8") == "\n\n## 2026-11-27 12:00 (dream)\n\na fragment\n"
-
-
-def test_a_draft_fragments_duplicate_check_runs_under_the_files_lock(tmp_path: Path, monkeypatch) -> None:
-    """Two writers with the same header must not both pass the check and both append: the file is read under its lock."""
-    import contextlib
-
-    import brain.initiate.draft as draft
-
-    held = [False]
-    reads: list[bool] = []
-
-    @contextlib.contextmanager
-    def lock(path, blocking=True):
-        held[0] = True
-        try:
-            yield True
-        finally:
-            held[0] = False
-
-    real_read = Path.read_text
-
-    def read(self, *a, **k):
-        if self.name == "draft_space.md":
-            reads.append(held[0])
-        return real_read(self, *a, **k)
-
-    monkeypatch.setattr(draft, "file_lock", lock, raising=False)
-    monkeypatch.setattr(Path, "read_text", read)
-    kw = {"timestamp": "2026-11-27T12:00:00+00:00", "source": "dream", "body": "a fragment"}
-    draft.append_draft_fragment(tmp_path, **kw)
-    draft.append_draft_fragment(tmp_path, **kw)
-    assert reads == [True]  # the second call reads the file, under the lock, and finds the header
-    assert real_read(tmp_path / "draft_space.md", encoding="utf-8").count("## 2026-11-27 12:00 (dream)") == 1
 
 
 def test_a_demoted_candidate_survives_an_unclean_stop(tmp_path: Path, monkeypatch) -> None:

@@ -1,5 +1,6 @@
 from datetime import UTC, datetime, timedelta
 
+from brain.bridge import cli_throttle
 from brain.kindled_link.session_engine import SessionEngine
 from brain.kindled_link.store import KindledLinkStore
 
@@ -71,6 +72,20 @@ def test_can_start_session_suppressed_by_recent_interactive_use(tmp_path):
     now = datetime(2026, 6, 20, 12, 0, tzinfo=UTC)
     _paired(store, now)
     assert eng.can_start_session("kid_a", now) is False
+
+
+def test_first_opening_after_a_repair_waits_for_a_reply_but_not_for_a_quiet_chat(tmp_path):
+    eng, store = _engine(tmp_path, throttle=cli_throttle)
+    now = datetime(2026, 6, 20, 12, 0, tzinfo=UTC)
+    _paired(store, now)
+    store.hold_links(now)
+    store.set_consent("kid_a", "paired", now)
+    cli_throttle.note_user_message()
+    assert eng.can_start_session("kid_a", now) is False  # a reply is being written
+    cli_throttle.note_reply_end()
+    assert eng.can_start_session("kid_a", now) is True
+    store.save_session_key(peer_id="kid_a", session_id="s1", session_key=b"k", my_role=0, peer_role=1, now=now)
+    assert eng.can_start_session("kid_a", now) is False  # a session since the repair
 
 
 def test_can_start_session_blocked_by_cooldown(tmp_path):
