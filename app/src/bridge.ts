@@ -150,7 +150,7 @@ export interface PersonaState {
     model_choice?: string | null;
     last_heartbeat_at: string | null;
     /** Preset key from backend preset_key_for — "she/her" | "he/him" | "they/them" | null.
-     *  Null means unset (defaults to she/her in the UI). */
+     *  Null means unset (defaults to they/them in the UI). */
     user_pronouns?: string | null;
     /** True iff the persona is authorized to leave autonomous notes.
      *  Optional so older bridge builds without the field degrade to off. */

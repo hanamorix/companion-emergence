@@ -262,8 +262,9 @@ Storage is UTC everywhere; local time is for display only.
 
 | function | where (path:line) | what it is for |
 |---|---|---|
-| `current` | brain/build_identity.py:84 | The one answer to "which build is running": version, commit, modified, build date; `str()` of it is what logs and commands show. Worked out once per process; `+unknown` when the commit can't be told. |
-| `recent_starts` | brain/build_identity.py:99 | The last n bridge starts of a persona with the build of each, from `bridge_starts.jsonl`. |
+| `read_main_number` | brain/build_identity.py:85 | The one reader of `main_number.txt`: main's number of the `brain` package in a folder, None when unknown (missing, unreadable, not a whole number above 0). |
+| `current` | brain/build_identity.py:105 | The one answer to "which build is running": version, commit, modified, build date, main's number, side-branch mark; `str()` of it is what logs and commands show. Worked out once per process; `+unknown` when the commit can't be told. |
+| `recent_starts` | brain/build_identity.py:120 | The last n bridge starts of a persona with the build of each, from `bridge_starts.jsonl`. |
 
 ### `brain/process_identity.py`
 

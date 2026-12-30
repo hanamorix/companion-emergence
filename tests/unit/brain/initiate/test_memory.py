@@ -33,7 +33,7 @@ def test_render_memory_for_state_delivered_not_read() -> None:
         message="the dream from this morning landed somewhere",
         state="delivered",
     )
-    assert "hasn't seen it yet" in text or "not seen" in text
+    assert "haven't seen it yet" in text or "not seen" in text
 
 
 def test_render_memory_for_state_read() -> None:
@@ -53,7 +53,7 @@ def test_render_memory_for_state_acknowledged_unclear() -> None:
 
 def test_render_memory_for_state_unanswered() -> None:
     text = render_memory_for_state(subject="the dream", message="x", state="unanswered")
-    assert "hasn't said anything" in text or "no answer" in text
+    assert "haven't said anything" in text or "no answer" in text
 
 
 def test_render_memory_for_state_dismissed() -> None:
@@ -142,7 +142,7 @@ def test_write_then_update_against_real_store(tmp_path) -> None:
         rows = store.list_by_type("initiate_outbound")
         assert len(rows) == 1
         original_id = rows[0].id
-        assert "hasn't seen it yet" in rows[0].content
+        assert "haven't seen it yet" in rows[0].content
 
         update_initiate_memory_for_state(
             store,
@@ -223,9 +223,9 @@ def test_render_memory_they_them_agreement():
     assert "They've seen it. They haven't said anything about it." in text
 
 
-def test_render_memory_defaults_she_her():
+def test_render_memory_defaults_they_them():
     text = render_memory_for_state(subject="s", message="m", state="delivered", user_name="Alex")
-    assert "She hasn't seen it yet." in text
+    assert "They haven't seen it yet." in text
 
 
 def test_render_memory_he_him():

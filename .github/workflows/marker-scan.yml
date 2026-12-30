@@ -48,3 +48,15 @@ jobs:
             ARGS+=(--fingerprints /tmp/leak-fingerprints.json)
           fi
           python3 hooks/leak_guard.py "${ARGS[@]}"
+
+      # #594. `...` compares with the merge base, so main's own numbers are not counted against a branch.
+      - name: Main's number is the job's alone
+        env:
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          edited="$(git diff --name-only --no-renames --diff-filter=a "origin/main...$HEAD_SHA" -- brain/main_number.txt)"
+          numbered="$(git diff "origin/main...$HEAD_SHA" -- brain/folder_updates.py | grep -E '^\+    \([0-9]+, \w+\),$' || true)"
+          if [ -n "$edited$numbered" ]; then
+            echo "::error::A pull request does not edit brain/main_number.txt and adds update lines only with None (CONTRIBUTING.md)."
+            exit 1
+          fi

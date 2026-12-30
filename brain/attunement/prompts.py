@@ -49,7 +49,7 @@ def build_detector_system_prompt(
     if companion_name:
         from brain.pronouns import resolve
 
-        pr = resolve(user_pronouns or "they/them")  # unset: neutral in what gets stored (#854)
+        pr = resolve(user_pronouns)
         prompt += _IDENTITY_TEMPLATE.format(
             companion_name=companion_name,
             user_label=user_name or "the user",

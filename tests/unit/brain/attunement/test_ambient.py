@@ -115,12 +115,12 @@ def test_attunement_header_marks_private_read(tmp_path: Path):
     _append_pattern(tmp_path, _make_pattern("p1", "known", description="she softens about the dog"))
     block = build_attunement_block(tmp_path)
     assert (
-        "# What you've come to know about her "
-        "(your private read — when you speak to her, that's 'you')"
+        "# What you've come to know about them "
+        "(your private read — when you speak to them, that's 'you')"
     ) in block
 
 
-def test_forming_patterns_describe_her_not_you(tmp_path: Path):
+def test_forming_patterns_describe_them_not_you(tmp_path: Path):
     """A forming pattern's line has no pronoun of its own, so never a 'you'."""
     write_current_read(tmp_path, _make_read())
     _append_pattern(tmp_path, _make_pattern("p1", "forming", description="goes terse when tired"))
@@ -167,10 +167,10 @@ def test_ambient_renders_they_them_verb_agreement(tmp_path: Path):
     assert "- A hunch so far: circles back to the dog" in block
 
 
-def test_ambient_defaults_she_her_when_unset(tmp_path: Path):
+def test_ambient_defaults_they_them_when_unset(tmp_path: Path):
     write_current_read(tmp_path, _make_read())
     _append_pattern(tmp_path, _make_pattern("p1", "forming", description="softens about the dog"))
     block = build_attunement_block(tmp_path)
-    assert "She sounds" in block
-    assert "# What you sense about her right now" in block
+    assert "They sound " in block
+    assert "# What you sense about them right now" in block
     assert "- A hunch so far: softens about the dog" in block

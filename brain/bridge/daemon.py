@@ -36,6 +36,7 @@ from types import SimpleNamespace
 
 import httpx
 
+from brain import folder_updates
 from brain.bridge import respawn_guard, start_backoff, state_file
 from brain.bridge.shutdown import REASON_USER_STOP
 from brain.health.log_rotation import rotate_rolling_size
@@ -407,12 +408,12 @@ def _rebuild_progress_line(record: dict | None) -> str | None:
 @contextmanager
 def _runtime_log(persona_dir: Path) -> Iterator[None]:
     """Let the log lines written inside the ``with`` reach the runtime log (HS4, HS5 of #633, B59 HQD (iii)): the one place a start
-    attaches and detaches the transient handler. Used by the rebuild step, the need check's failure line and the failed-stop line.
+    attaches and detaches the transient handler.
 
     The transient handler (no file held open) is attached only when no persistent handler for the log is attached, and removed
-    again on the way out, an exception included. ``runner`` is imported here, not at module level, so a start with no rebuild never
-    loads the bridge stack. The lines are best effort: when the import (or the attach) fails nothing is attached, the lines go
-    unlogged and the body runs as if the log were not there.
+    again on the way out, an exception included. ``runner`` is imported here, not at module level, so a start with nothing to
+    rebuild or update never loads the bridge stack. The lines are best effort: when the import (or the attach) fails
+    nothing is attached, the lines go unlogged and the body runs as if the log were not there.
     """
     try:
         from brain.bridge import runner
@@ -696,7 +697,7 @@ def run_rebuild_step(persona_dir: Path) -> int | None:
         return None
     fd = acquire_lock(persona_dir)
     if fd is None:
-        _say("A start or an update of your memories is under way. Try again when it has finished.")
+        _say(_UNDER_WAY_MSG)
         return 2
     try:
         if not _rebuild_needed(persona_dir, False):
@@ -704,6 +705,46 @@ def run_rebuild_step(persona_dir: Path) -> int | None:
         return _rebuild_under_lock(persona_dir)
     finally:
         release_lock(persona_dir, fd)
+
+
+_UNDER_WAY_MSG = "A start or an update of your memories is under way. Try again when it has finished."
+
+
+def _update_needed(persona_dir: Path) -> bool:
+    try:
+        return folder_updates.step_needed(persona_dir)
+    except Exception:  # noqa: BLE001 - a failed read never stops a start or a command
+        with _runtime_log(persona_dir):
+            logger.warning("could not read the number of %s; no one-time update was run", persona_dir.name, exc_info=True)
+        return False
+
+
+def _run_folder_updates(persona_dir: Path) -> None:
+    """Run the due one-time updates; the start lock must be held. Never raises."""
+    if _update_needed(persona_dir):
+        with _runtime_log(persona_dir):
+            folder_updates.run_due_updates(persona_dir)
+
+
+def run_update_step(persona_dir: Path) -> int | None:
+    """The updates step for commands that run without the brain (#594): None to go on, 2 when the start lock is held.
+
+    Accepted limits: a running brain reads main's number only at its next start, so these commands run the new files before
+    it does; a command typed while a brain is starting can be refused and is typed again, and a start can find a command's
+    lock held in the same way. Until #388, other typed commands, and a brain start's running-brain and rebuild checks, run
+    before the updates.
+    """
+    if state_file.is_running(persona_dir) or not _update_needed(persona_dir):
+        return None
+    fd = acquire_lock(persona_dir)
+    if fd is None:
+        _say(_UNDER_WAY_MSG)
+        return 2
+    try:
+        _run_folder_updates(persona_dir)
+    finally:
+        release_lock(persona_dir, fd)
+    return None
 
 
 # S57: cmd_start's refusal paths keep their existing wording, byte-identical.
@@ -787,6 +828,7 @@ def cmd_start(args, *, out: dict | None = None) -> int:
     # the hand-off to the child runner (the spawn and the service start come after it). release_lock is not idempotent: no other
     # release exists in this function.
     try:
+        _run_folder_updates(persona_dir)
         # The need is asked again under the lock (HQD (4), as cmd_run does): another starter's rebuild may have finished while this
         # one reached the lock, and a step for nothing would end other commands (a nell chat --no-bridge session) first.
         if needed and _rebuild_needed(persona_dir, False):
@@ -1087,6 +1129,7 @@ def cmd_run(args) -> int:
             print("not starting: the running bridge was stopped on request", file=sys.stderr)
             logger.info("not starting: the bridge this run waited for was stopped on request")
             return 0
+        _run_folder_updates(persona_dir)  # after both refusals, so a run told not to start writes nothing (#594)
         if _rebuild_needed(persona_dir, False):
             # The rebuild step (S107, HS6 (b)), the one a service start makes because it does not pass through cmd_start. A failed
             # step counts as a start the back-off must see: start_backoff counts only noted starts, and without this systemd's

@@ -526,7 +526,7 @@ def _apply_sync(doc: toml_io.TomlDocument, registry: dict[str, Any], description
 def sync_file() -> None:
     """The boot pass: create ``tunables.toml`` with every registered key, add new keys, move untouched values onto new defaults.
 
-    Called once at bridge boot. Fail-open: any error is logged and swallowed, boot must not break. The whole
+    Called at bridge boot and by ``brain.cli``. Fail-open: any error is logged and swallowed, boot must not break. The whole
     read-modify-write runs under the file's cross-process lock (the same one ``set_values`` takes), waiting at most
     ``dev_constants.SETTINGS_FILE_LOCK_WAIT_S``; if another process holds it that long the pass is skipped with a log line
     (nothing is written) and happens at the next start.
