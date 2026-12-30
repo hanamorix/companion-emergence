@@ -11,6 +11,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 from brain.felt_time.state import Anchor, HorizonBucket, PressureCounters
+from brain.utils.time import too_far_ahead
 
 
 @dataclass(frozen=True)
@@ -95,6 +96,11 @@ def apply_horizon_tick(
                         ),
                         period_start_ts=now_ts,
                     )
+                elif too_far_ahead(start, now):
+                    # Begun while the clock ran ahead: it would stay open until that date (#1025). It begins again now;
+                    # what was counted since then covers no known length of time, so it isn't kept as a finished period.
+                    # A clock that is behind now looks the same from here, and costs the counts of the running period.
+                    bucket = HorizonBucket(prev_counters=bucket.prev_counters, period_start_ts=now_ts)
             except ValueError:
                 warnings.warn(
                     f"apply_horizon_tick: malformed period_start_ts for {key!r}, resetting",

@@ -61,9 +61,12 @@ def test_a_pruned_growth_row_never_becomes_the_growth_anchor(tmp_path):
     assert [a.label for a in extract_all(tmp_path) if a.type == "growth"] == ["tenderness"]
 
 
-def _soul(persona_dir: Path, *, cid: object, dry_run: object = False, text: str = "the kitchen light") -> None:
+def _soul(
+    persona_dir: Path, *, cid: object, dry_run: object = False, text: str = "the kitchen light", at: str | None = None
+) -> None:
     """One row written by the real soul audit writer; `dry_run=...` (Ellipsis) drops the key,
-    as a hand-written legacy row would."""
+    as a hand-written legacy row would. `at` replaces the writer's stamp (the current time),
+    which a tick at a fixed earlier time would take for a clock that ran ahead (#1025)."""
     import json
 
     from brain.soul.audit import append_audit_entry
@@ -78,10 +81,12 @@ def _soul(persona_dir: Path, *, cid: object, dry_run: object = False, text: str 
         crystallization_id=cid,  # type: ignore[arg-type]
         dry_run=bool(dry_run) if dry_run is not ... else False,
     )
-    if dry_run is ...:
+    if dry_run is ... or at is not None:
         path = persona_dir / "soul_audit.jsonl"
         rows = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
-        rows[-1].pop("dry_run")
+        if dry_run is ...:
+            rows[-1].pop("dry_run")
+        rows[-1]["ts"] = at or rows[-1]["ts"]
         path.write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
 
 
@@ -284,8 +289,8 @@ def test_a_row_stamped_just_before_the_last_tick_is_taken_without_a_restart(tmp_
 
 def test_new_moments_after_the_last_tick_restart_the_stretch_once_and_only_on_that_tick(tmp_path):
     """C8a, C8b, C8d (D11, D12): a dream, growth and soul row stamped after the last tick
-    restart the stretch, once. The soul row comes from the real writer, stamped now, i.e.
-    after this tick's own now_iso (a row read in the now_iso-to-read window); it must not
+    restart the stretch, once. The soul row is stamped just after this tick's own now_iso
+    (a row read in the now_iso-to-read window); it must not
     restart the stretch again on the next tick. Mutants: no restart; restart on any row
     after the last tick."""
     from brain.felt_time import FeltTime
@@ -293,7 +298,7 @@ def test_new_moments_after_the_last_tick_restart_the_stretch_once_and_only_on_th
     _saved(tmp_path, anchors={"growth": _old_growth_anchor()})
     _dream_row(tmp_path, "2026-10-01T10:05:00Z")
     _growth(tmp_path, "emotion_added", "tenderness", datetime(2026, 10, 1, 10, 6, tzinfo=UTC))
-    _soul(tmp_path, cid="cr-1")
+    _soul(tmp_path, cid="cr-1", at="2026-10-01T10:15:01+00:00")
 
     ft = FeltTime(persona_dir=tmp_path)
     ft.tick(_ctx("2026-10-01T10:15:00+00:00"))
@@ -591,7 +596,7 @@ def test_with_no_state_file_real_dream_rows_rebuild_instead_of_cold_starting(tmp
     mid = _dream_memory(tmp_path)
     _dream_row(tmp_path, "2026-09-25T03:00:00Z", dream_id=mid)
     _growth(tmp_path, "emotion_added", "tenderness", datetime(2026, 9, 20, 8, tzinfo=UTC))
-    _soul(tmp_path, cid="cr-1")
+    _soul(tmp_path, cid="cr-1", at="2026-09-28T09:00:00+00:00")
     import brain.memory.store as store_mod
 
     real_init = store_mod.MemoryStore.__init__
