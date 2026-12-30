@@ -2,13 +2,17 @@
 
 from __future__ import annotations
 
-import json
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
 
-from brain.engines.daemon_state import DaemonFireEntry, DaemonState, get_residue_context
+from brain.engines.daemon_state import (
+    DaemonFireEntry,
+    DaemonState,
+    get_residue_context,
+    save_daemon_state,
+)
 from brain.felt_time import FeltTime, IntensityDrivers, TickContext
 from brain.felt_time.pressure import TickInput, apply_horizon_tick
 from brain.felt_time.prompt import render_prompt_context
@@ -80,8 +84,8 @@ def test_a_dream_from_the_future_is_not_her_newest(tmp_path: Path) -> None:
 def test_the_real_dream_does_not_get_the_text_of_the_one_from_the_future(tmp_path: Path) -> None:
     """The heartbeat's record of its last dream is still the one from the future until she dreams again."""
     append_jsonl(tmp_path / "dreams.log.jsonl", {"timestamp": (NOW - 10 * HOUR).isoformat(), "dream_id": "real"})
-    last = {"timestamp": (NOW + YEAR).isoformat(), "summary": "the lake"}
-    (tmp_path / "daemon_state.json").write_text(json.dumps({"last_dream": last}), encoding="utf-8")
+    last = DaemonFireEntry(timestamp=NOW + YEAR, dominant_emotion="calm", intensity=3, theme="t", summary="the lake")
+    save_daemon_state(tmp_path, DaemonState(last_dream=last))
     assert _tick(FeltTime(persona_dir=tmp_path), NOW).anchors["dream"].label == ""
 
 
