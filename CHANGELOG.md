@@ -33,6 +33,7 @@ what each release has to clear.
 - **One engine for her feelings.** Her mood is now built from everything she felt, each feeling fading at its own pace, and not from the strongest value among recent memories. "High" means high for her, compared with her own recent range.
 - **Energy carries over.** It is a level that talking uses up, her feelings change and time restores. It is no longer worked out again from the length of the session.
 - **Importance protects memories for longer.** A new memory can't fade for its first 30 days. From importance 2 up that is now longer: about 6 months at 5, 22 months at 8 and 4.4 years at 10.
+- **She sees more memories with each message.** Before, it was 9 at most. Now it depends on how long the memories are: in a test chat it was about 16, and at most 49. The best matches come whole, the rest as short snippets.
 - **Her last thoughts carry over whole.** With your next message she has what she thought during her last reply in full, and not only a summary.
 - **Dreams, growth and soul moments open story arcs.** Until now no arc ever opened. An arc that closes after losing something can leave her grieving.
 - **Messages she sends on her own are weighed properly.** The check that decides which impulses become a message had never worked, and let everything through. She also notices when you saw a message and passed it over for a day.
