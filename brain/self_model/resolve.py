@@ -37,7 +37,9 @@ from __future__ import annotations
 import logging
 from pathlib import Path
 
-from brain.health.json_io import read_json, write_json
+from brain import dev_constants
+from brain.health.entries import Parts, Value
+from brain.health.json_io import JsonFileError, Recovery, read_json, write_json
 from brain.self_model.gap import Gap
 from brain.utils.file_lock import LockTimeoutError, locked_within
 from brain.utils.log_throttle import warn_throttled
@@ -65,20 +67,36 @@ def _audit_path(persona_dir: Path) -> Path:
     return persona_dir / _AUDIT_FILENAME
 
 
+_COUNTER_NAMES = ("gaps_surfaced", "reconciles_called")
+# One entry per counter (#838 3.13, 3.16), so a damaged one keeps the other.
+_ENTRIES = Parts({name: Value(int, written=(int,), default=int) for name in _COUNTER_NAMES})
+
+
 def load_audit(persona_dir: Path) -> dict:
-    """Return {gaps_surfaced, reconciles_called}.  Missing file → zeros (fail-open)."""
-    raw = read_json(_audit_path(persona_dir), default=dict, expect=dict)
-    try:
-        return {
-            "gaps_surfaced": int(raw.get("gaps_surfaced", 0)),
-            "reconciles_called": int(raw.get("reconciles_called", 0)),
-        }
-    except (TypeError, ValueError):
-        return {"gaps_surfaced": 0, "reconciles_called": 0}
+    """Return {gaps_surfaced, reconciles_called}, with any name the app does not know.  Missing file → zeros (fail-open).
+    One that cannot be read raises ``OSError`` (#838 B72)."""
+    raw = read_json(
+        _audit_path(persona_dir),
+        default=lambda: dict.fromkeys(_COUNTER_NAMES, 0),
+        recover=Recovery.CONTENT,
+        entries=_ENTRIES,
+        persona_dir=persona_dir,
+    )
+    return {**raw, **{name: int(raw.get(name, 0)) for name in _COUNTER_NAMES}}
 
 
 def _save_audit(persona_dir: Path, audit: dict) -> None:
-    write_json(_audit_path(persona_dir), audit, indent=None, fsync=False, on_error="log")
+    # The chain (#838 7.7) makes this save take the file's heal lock, which waits without a bound. Accepted: only a save
+    # or a heal of this one file takes it, and the saves already take turns under the counter's own (bounded) lock.
+    write_json(
+        _audit_path(persona_dir),
+        audit,
+        indent=None,
+        fsync=False,
+        on_error="log",
+        backups=dev_constants.BACKUP_COPIES,
+        persona_dir=persona_dir,
+    )
 
 
 def _increment(persona_dir: Path, key: str) -> None:
@@ -89,8 +107,6 @@ def _increment(persona_dir: Path, key: str) -> None:
     here) never nests one lock path inside itself. The wait is bounded like the state's (``SELF_MODEL_LOCK_WAIT_S``):
     a counter must never hang a chat turn, so a lock that does not come drops this one count, with a throttled warning.
     """
-    from brain import dev_constants
-
     try:
         with locked_within(_audit_path(persona_dir), dev_constants.SELF_MODEL_LOCK_WAIT_S):
             audit = load_audit(persona_dir)
@@ -98,6 +114,8 @@ def _increment(persona_dir: Path, key: str) -> None:
             _save_audit(persona_dir, audit)
     except LockTimeoutError as exc:
         warn_throttled(logger, f"self-model-audit:lock:{persona_dir}", "self_model audit: %s; %s not counted", exc, key)
+    except JsonFileError:  # json-io: ok -- #838 B72: the read reported it; nothing is saved over the counters
+        pass
 
 
 def increment_gaps_surfaced(persona_dir: Path) -> None:
@@ -171,7 +189,7 @@ def _emit_resolution(
             memory_id = route_write(store, mem, source="self_model_resolved")
         finally:
             store.close()
-    except Exception as exc:  # noqa: BLE001
+    except Exception as exc:  # noqa: BLE001  # json-io: ok -- #838 6.4, the shared open reports a refusal
         logger.warning("self_model: resolve memory write failed: %s", exc)
 
     if memory_id is None:

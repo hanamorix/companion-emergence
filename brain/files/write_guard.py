@@ -13,7 +13,10 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from brain.files import protected_memory
-from brain.files.path_identity import stat_or_none, under_any, unusable
+from brain.files.path_identity import (
+    is_within_authorized as is_within_authorized,  # lives in path_identity; its users import it from here
+)
+from brain.files.path_identity import real_path, stat_or_none, under_any, unusable
 
 _MAX_WRITE_BYTES = 1 * 1024 * 1024          # 1 MB per proposal
 _MAX_RESULT_FILE_BYTES = 25 * 1024 * 1024   # 25 MB resulting-file ceiling (append)
@@ -36,13 +39,6 @@ class GuardResult:
     error: str | None = None
     # an append's target as the guard judged it (one link): commit must open this exact file (#694)
     stat: os.stat_result | None = None
-
-
-def _real(p: Path) -> Path | None:
-    try:
-        return Path(os.path.realpath(p))
-    except (OSError, ValueError):
-        return None
 
 
 def _is_windows() -> bool:
@@ -79,7 +75,7 @@ def _is_within(child: Path, parent: Path) -> bool:
     this is a plain identity check. On a case-sensitive volume the folding also
     refuses a differently-cased sibling of a missing directory, the safe side for
     a deny list."""
-    c, p = _real(child), _real(parent)
+    c, p = real_path(child), real_path(parent)
     if c is None or p is None:
         return False
     st, tail = _split_at_existing(p)
@@ -91,19 +87,6 @@ def _is_within(child: Path, parent: Path) -> bool:
             rest = c.parts[len(anc.parts):len(anc.parts) + len(tail)]
             return len(rest) == len(tail) and all(_fold(a) == _fold(b) for a, b in zip(rest, tail, strict=True))
     return False
-
-
-def is_within_authorized(resolved: Path, folder: Path | None) -> bool:
-    """True only if `resolved`'s real path is inside `folder`, by file identity
-    (#607), so the folder may be given in any case the volume accepts. Escape-proof
-    (realpath collapses .. and symlinks before the ancestors are compared). No
-    spelling fallback: this is an allow-list, and a folder that does not exist
-    authorizes nothing. None folder → always False (notes disabled = nothing
-    authorized)."""
-    if folder is None:
-        return False
-    c, st = _real(resolved), stat_or_none(folder)
-    return c is not None and st is not None and under_any(c, [st])
 
 
 def _protected(persona_dir: Path) -> list[Path]:

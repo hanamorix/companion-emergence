@@ -52,10 +52,10 @@ def verify_envelope_signature(outer: dict, sender_pub: bytes) -> bool:
     if not isinstance(sig_hex, str):
         return False
     try:
-        sig = bytes.fromhex(sig_hex)
-    except ValueError:
+        sig, data = bytes.fromhex(sig_hex), sig_input_bytes(outer)
+    except ValueError:  # no hex, or text that cannot be encoded (a lone surrogate)
         return False
-    return verify(sender_pub, sig, sig_input_bytes(outer))
+    return verify(sender_pub, sig, data)
 
 
 def generate_ephemeral() -> X25519PrivateKey:
@@ -175,7 +175,9 @@ def verify_and_open(
         return None, RejectReason.WRONG_RECIPIENT
     try:
         sequence = int(envelope["sequence"])
-    except (KeyError, TypeError, ValueError):
+        if sequence >= 1 << 63:  # more than the database can hold
+            raise ValueError
+    except (KeyError, TypeError, ValueError, OverflowError):
         return None, RejectReason.AEAD_FAILURE
     if sequence <= seq_high_water:
         return None, RejectReason.REPLAY
@@ -189,6 +191,10 @@ def verify_and_open(
         )
     except Exception:
         return None, RejectReason.AEAD_FAILURE
+    try:
+        payload.get("text", "").encode()
+    except (AttributeError, ValueError):  # no object, or its text cannot be stored: raising later would stop the poll
+        return None, RejectReason.PROTOCOL_MISMATCH
     return payload, None
 
 
@@ -201,7 +207,7 @@ def _expired(envelope: dict, now: datetime) -> bool:
         exp = datetime.strptime(envelope["expires_at"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=UTC)
     except (KeyError, ValueError, TypeError):
         return True
-    return now > exp + _SKEW
+    return now - _SKEW > exp  # not exp + _SKEW: the year 9999 has no room for it
 
 
 def build_session_open(
@@ -242,7 +248,7 @@ def build_session_open(
 def parse_session_open(
     envelope: dict, *, sender_pub: bytes, now: datetime
 ) -> tuple[dict | None, RejectReason | None]:
-    """Verify a session_open envelope's signature + protocol + expiry. Returns
+    """Verify a session_open envelope's signature + protocol + expiry, and that its parts can be used. Returns
     ({ephemeral_pub, bootstrap_nonce} hex, None) or (None, RejectReason)."""
     if envelope.get("protocol") != SUPPORTED_PROTOCOL:
         return None, RejectReason.PROTOCOL_MISMATCH
@@ -251,7 +257,13 @@ def parse_session_open(
     if _expired(envelope, now):
         return None, RejectReason.EXPIRED
     body = envelope.get("session_open")
-    if not isinstance(body, dict):
+    try:  # refused here: raising would stop this poll, and every later one, because the envelope is never acked
+        bytes.fromhex(body["bootstrap_nonce"])
+        envelope["session_id"].encode()
+        (envelope.get("sender_mailbox") or "").encode()
+        # A throwaway key finds a wrong length, and a point that gives no secret.
+        generate_ephemeral().exchange(X25519PublicKey.from_public_bytes(bytes.fromhex(body["ephemeral_pub"])))
+    except (AttributeError, KeyError, TypeError, ValueError):
         return None, RejectReason.AEAD_FAILURE
     # Surface the signed outer sender_mailbox alongside the handshake body so the
     # responder can address its reply leg (decoupled-mailbox scheme, Phase 7a).

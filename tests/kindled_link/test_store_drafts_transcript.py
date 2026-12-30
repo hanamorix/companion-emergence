@@ -46,6 +46,9 @@ def test_count_holds_for_peer(tmp_path):
 def test_transcript_provenance_and_order(tmp_path):
     s = _store(tmp_path)
     now = datetime(2026, 6, 20, 12, 0, tzinfo=UTC)
+    # an earlier session's high number is not newer (#838 E1: ``seq`` starts again in each session)
+    s.append_transcript(peer_id="kid_a", session_id="sess0", seq=9, direction="inbound", text="before",
+                        now=now.replace(hour=11), provenance="peer")
     s.append_transcript(peer_id="kid_a", session_id="sess1", seq=1,
                         direction="inbound", text="peer said hi", now=now,
                         provenance="peer")

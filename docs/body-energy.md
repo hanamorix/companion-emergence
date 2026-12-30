@@ -162,7 +162,7 @@ The read-failure case: if the emotion engine answers with nothing (its `read()` 
 
 ## What reads energy
 
-Everything reads the saved level, not a recomputation. `read_energy_level` in `brain/felt_time/state.py` returns it through the shared JSON reader walk (main file, then `.bak1` to `.bak3`), and returns 6.5 if the file, the field or the read fails.
+Everything reads the saved level, not a recomputation. `read_energy_level` in `brain/felt_time/state.py` returns it through felt time's one read of the state file (a damaged file is repaired entry by entry, a missing one comes back from `.bak1` to `.bak3`), and returns 6.5 if the field is absent or nothing of the file can be read.
 
 - Her prompt line (`brain/chat/prompt.py`) prints `energy: <level to 1 decimal>/10`.
 - The `get_body_state` tool returns it rounded to 1 decimal.

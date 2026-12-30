@@ -2,6 +2,7 @@ import { useEffect, useRef, useState, type ReactNode } from "react";
 import { ensureBridgeRunning } from "../../appConfig";
 import { fetchPersonaState } from "../../bridge";
 import { Divider, WButton, WizardShell } from "../components";
+import { DamageNotice } from "../../components/DamageNotice";
 import { errString } from "../../lib/errString";
 
 interface Props {
@@ -66,7 +67,6 @@ export function StepReady({ step, totalSteps, persona, onDone, avatar, cliNotice
 
   useEffect(() => {
     cancelledRef.current = false;
-    const startedAt = Date.now();
     let timeoutId: ReturnType<typeof setTimeout> | null = null;
 
     async function run() {
@@ -87,6 +87,8 @@ export function StepReady({ step, totalSteps, persona, onDone, avatar, cliNotice
       // warm-up signal, not a readiness gate: a fresh persona may not have a
       // heartbeat-derived aggregate for several minutes.
       update("state", { status: "running" });
+      // Counted from here: the bridge's own start has its own waits, which have no limit during a database repair (#838).
+      const startedAt = Date.now();
       while (!cancelledRef.current) {
         if (Date.now() - startedAt > READY_TIMEOUT_MS) {
           update("state", { status: "error", detail: "Timed out waiting for state." });
@@ -162,6 +164,9 @@ export function StepReady({ step, totalSteps, persona, onDone, avatar, cliNotice
       {stages.map((s, i) => (
         <Row key={s.key} stage={s} last={i === stages.length - 1} />
       ))}
+
+      {/* #838: the start waits while a damaged database is repaired */}
+      <DamageNotice persona={persona} />
 
       {cliNotice !== null && (
         <>

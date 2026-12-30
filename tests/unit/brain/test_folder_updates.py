@@ -29,7 +29,7 @@ def test_run_due_updates(tmp_path, monkeypatch, caplog, app, config, updates, ra
     if config == "unreadable":
         path.mkdir()
     elif config != "absent":
-        path.write_text(json.dumps({"last_main_number": config}))
+        path.write_text(json.dumps({"provider": "fake", "searcher": "noop", "last_main_number": config}))
     before = path.read_bytes() if path.is_file() else None
     seen = []
 
@@ -69,7 +69,7 @@ def test_the_model_migration_decides_before_the_step_writes(monkeypatch, caplog,
     def persona(name, **config):
         persona_dir = paths.get_persona_dir(name)
         persona_dir.mkdir(parents=True)
-        (persona_dir / "persona_config.json").write_text(json.dumps({"provider": "claude-cli", **config}))
+        (persona_dir / "persona_config.json").write_text(json.dumps({"provider": "claude-cli", "searcher": "ddgs", **config}))
         return persona_dir
 
     persona("started", model="claude-sonnet-4-6", last_opened_at="2026-01-01T00:00:00Z")

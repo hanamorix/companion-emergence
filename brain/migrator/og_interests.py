@@ -17,18 +17,20 @@ from brain.utils.time import iso_utc, parse_iso_utc
 
 
 def extract_interests_from_og(
-    og_interests_path: Path, *, soul_names: set[str]
+    og_interests_path: Path, *, soul_names: set[str], dropped: list[str] | None = None
 ) -> list[dict[str, Any]]:
     """Return new-schema interest dicts extracted from OG nell_interests.json.
 
     Raises FileNotFoundError if the path doesn't exist, ValueError if it
     can't be parsed. soul_names is lowercased for case-insensitive match.
+    An item that cannot be used is left out, its reason added to ``dropped``.
     """
+    dropped = [] if dropped is None else dropped
     if not og_interests_path.exists():
         raise FileNotFoundError(f"OG interests file not found: {og_interests_path}")
 
     try:
-        data = read_json(og_interests_path, recover=Recovery.RAISE, expect=dict)
+        data = read_json(og_interests_path, recover=Recovery.RAISE, expect=dict)  # json-io: ok -- 3.12 (migration source)
     except JsonFileError as exc:
         if exc.kind == "io":
             raise  # an unreadable file propagated before; it still does
@@ -43,16 +45,19 @@ def extract_interests_from_og(
     result: list[dict[str, Any]] = []
     for item in og_items:
         if not isinstance(item, dict):
+            dropped.append("an interest in the wrong form")
             continue
         transformed = _transform_interest(item, soul_lower)
-        if transformed is not None:
-            result.append(transformed)
+        if transformed is None:
+            dropped.append("an interest with a part missing")
+            continue
+        result.append(transformed)
     return result
 
 
 def extract_soul_names_best_effort(og_dir: Path) -> set[str]:
     """Read soul names from NellBrain/data/nell_soul.json. Best-effort; returns
-    empty set if file missing/corrupt.
+    empty set if the file is missing; a damaged one raises.
     """
     candidates = [
         og_dir / "nell_soul.json",
@@ -61,13 +66,12 @@ def extract_soul_names_best_effort(og_dir: Path) -> set[str]:
     ]
     for path in candidates:
         if path.exists():
-            # CONTENT: corrupt content is an empty set (best-effort); an unreadable file still raises.
-            data = read_json(path, default=lambda: None, recover=Recovery.CONTENT, expect=dict)
-            if data is None:
-                return set()
+            # RAISE: a damaged or unreadable source raises; it is another install's file and is left as it is.
+            data = read_json(path, default=dict, recover=Recovery.RAISE, expect=dict)  # json-io: ok -- 3.12 (migration source)
             names: set[str] = set()
-            for c in data.get("crystallizations", []):
-                who = c.get("who_or_what", "")
+            crystals = data.get("crystallizations")
+            for c in crystals if isinstance(crystals, list) else []:
+                who = c.get("who_or_what", "") if isinstance(c, dict) else ""
                 if isinstance(who, str) and who:
                     names.update(w.lower() for w in who.split() if len(w) > 2)
             return names

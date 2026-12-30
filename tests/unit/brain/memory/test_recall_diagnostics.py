@@ -20,7 +20,11 @@ import pytest
 
 from brain import dev_constants
 from brain.memory import recall_diagnostics as rd
+from tests import deep_nesting
+from tests.deep_nesting import DEEP_MARKER
 from tests.thread_support import finish_threads
+
+deep_is_unloadable = deep_nesting.deep_is_unloadable  # the shared fixture, taken by name
 
 NOW = datetime(2026, 9, 29, 12, 0, 0, tzinfo=UTC)
 
@@ -326,16 +330,19 @@ def test_prune_removes_lines_it_cannot_age_and_leaves_no_temp_file(tmp_path):
     assert not (tmp_path / "recall_diagnostics.log.jsonl.tmp").exists()
 
 
-def test_prune_removes_lines_whose_ts_or_json_breaks_the_parser_with_an_unexpected_error(tmp_path):
+@pytest.mark.no_base_failure(reason="test-only change: one new case (the shared deep marker and fixture, tests/deep_nesting.py); the product code is the same")
+@pytest.mark.parametrize("nested", ["[" * 100_000, DEEP_MARKER], ids=["deep-nesting", "too-deep-to-load"])
+def test_prune_removes_lines_whose_ts_or_json_breaks_the_parser_with_an_unexpected_error(tmp_path, nested, deep_is_unloadable):
     """An out-of-range but well-formed ts raises OverflowError inside the astimezone
-    conversion and deeply nested JSON raises RecursionError; neither may wedge the prune."""
+    conversion and deeply nested JSON raises RecursionError (an unclosed run raises it on a small stack and a JSONDecodeError on a
+    large one; the marker raises it on every stack, tests/deep_nesting.py); neither may wedge the prune."""
     path = rd.diagnostics_path(tmp_path)
     _write(
         path,
         [
             '{"ts": "0001-01-01T00:00:00+05:00"}',
             '{"ts": "9999-12-31T23:59:59-05:00"}',
-            "[" * 100_000,
+            nested,
             _rec_line(NOW - timedelta(hours=1), 5),
         ],
     )

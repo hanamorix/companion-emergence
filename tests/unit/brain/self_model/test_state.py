@@ -116,10 +116,8 @@ def test_recovering_from_a_bad_state_file_is_logged(tmp_path, monkeypatch, caplo
         with caplog.at_level(logging.WARNING):
             _state, recovered = load_or_recover(tmp_path)
         assert recovered is True
-        # An unreadable or non-object file is reported by brain.health.json_io; a malformed gap by this module.
-        assert any(
-            "self-model state" in r.getMessage() or "unusable" in r.getMessage() for r in caplog.records
-        ), bad
+        # reported by the read itself, brain.health.json_io, naming the file
+        assert any("self_model_state.json" in r.getMessage() for r in caplog.records), bad
 
 
 def test_a_missing_state_file_is_not_logged(tmp_path, caplog):
@@ -199,11 +197,16 @@ def test_a_pre_field_gap_history_item_still_loads(tmp_path):
 
     from brain.self_model.gap import UNSET
 
-    old_item = {
+    old_item = {  # the nine fields every version has written; no `directions`, no `reset_seen`
         "per_channel": {"calm": 2.0},
         "magnitude": 2.0,
         "unnamed_pressure": 0.0,
+        "note": None,
         "status": "resolved",
+        "first_seen_ts": "2026-07-01T00:00:00+00:00",
+        "last_seen_ts": "2026-07-01T00:00:00+00:00",
+        "sustained_ticks": 1,
+        "channel_cooldowns": {},
     }
     (tmp_path / "self_model_state.json").write_text(
         json.dumps({"current_gap": None, "gap_history": [old_item]}), encoding="utf-8"
@@ -217,7 +220,7 @@ def test_a_pre_field_gap_history_item_still_loads(tmp_path):
 def test_a_malformed_directions_value_loads_as_empty(tmp_path):
     import json
 
-    item = {"per_channel": {"joy": 1.0}, "magnitude": 1.0, "unnamed_pressure": 0.0, "directions": "up"}
+    item = {**_gap_dict("now", status="open"), "directions": "up"}
     (tmp_path / "self_model_state.json").write_text(
         json.dumps({"current_gap": item, "gap_history": []}), encoding="utf-8"
     )
@@ -259,14 +262,14 @@ def test_a_malformed_history_entry_drops_only_that_entry_and_says_so(tmp_path, m
             "gap_history": [_gap_dict("first"), {"magnitude": "lots"}, "not a gap", _gap_dict("second")],
         },
     )
-    with caplog.at_level(logging.WARNING, logger="brain.self_model.state"):
+    with caplog.at_level(logging.WARNING):
         state, recovered = load_or_recover(tmp_path)
 
     assert [g.note for g in state.gap_history] == ["first", "second"]
     assert state.current_gap is not None and state.current_gap.note == "now"
     assert recovered is True
     messages = [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING]
-    assert any("dropped 2 of 4 gap_history entries" in m for m in messages), messages
+    assert any("self_model_state.json" in m and "entries_left_out" in m for m in messages), messages
 
 
 def test_a_malformed_current_gap_keeps_the_history(tmp_path, monkeypatch, caplog):
@@ -277,7 +280,7 @@ def test_a_malformed_current_gap_keeps_the_history(tmp_path, monkeypatch, caplog
 
     monkeypatch.setattr(log_throttle, "_last", {})
     _write_raw_state(tmp_path, {"current_gap": {"magnitude": "lots"}, "gap_history": [_gap_dict("kept")]})
-    with caplog.at_level(logging.WARNING, logger="brain.self_model.state"):
+    with caplog.at_level(logging.WARNING):
         state, recovered = load_or_recover(tmp_path)
 
     assert state.current_gap is None

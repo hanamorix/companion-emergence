@@ -15,6 +15,8 @@ All functions take an explicit `now` datetime (no internal clock).
 """
 from __future__ import annotations
 
+import hashlib
+import logging
 import secrets
 from datetime import datetime, timedelta
 
@@ -24,15 +26,61 @@ from brain.kindled_link.identity import KindledIdentity
 from brain.kindled_link.protocol import (
     ROLE_INITIATOR,
     ROLE_RESPONDER,
+    _expired,
     build_session_open,
     derive_session_key,
     generate_ephemeral,
     parse_session_open,
+    verify_envelope_signature,
 )
 from brain.kindled_link.store import KindledLinkStore
+from brain.utils.time import lenient_utc
+
+logger = logging.getLogger(__name__)
 
 # Default TTL for session_open envelopes (7 days, matching the spec examples).
 _SESSION_OPEN_TTL = timedelta(days=7)
+
+# The cases that `renew_sessions` has dealt with since the app started, as hashes: a peer chooses the session id's length.
+_renewed_for: set[int] = set()
+
+
+def _opening_nonce(identity: KindledIdentity, session_id: str) -> bytes:
+    """The nonce of our own opening for ``session_id``. Only our key can make it, so an answer to an opening that a repair
+    has made us forget is known as ours. The signature stays in here: whoever had it could make the nonce. Everything else
+    that this key signs is a JSON object and starts with "{"; this label does not."""
+    return hashlib.sha256(identity.sign(b"kindled-link/1 opening nonce|" + session_id.encode())).digest()[:16]
+
+
+def renew_sessions(store: KindledLinkStore, identity: KindledIdentity, *, envelope: dict, cause: str, now: datetime) -> None:
+    """End every open session with the paired peer that sent ``envelope``, which we cannot use, so that our tick opens a new
+    one (#838 B113). Only on a database that a repair put back, only for what is addressed to us, unexpired and signed by
+    that peer, and once per cause and session id while the app runs. The keys stay, for late messages.
+
+    Accepted limits (P4):
+    - an opening sent by the version before this one is not known as ours: the peer's next message on it renews the session,
+      but if the two never talked before, it may stay silent;
+    - while sending is off nothing is opened: what the peer writes on a session from before the repair is lost, as is what it
+      writes there before the new one is open;
+    - after a restart, an envelope that a relay serves again renews once more;
+    - a waiting time from the privacy check still holds the new opening back;
+    - never repaired: our own opening is refused but nothing is ended, so a released peer's messages on it stay unread;
+    - a paired peer that sends ever new session ids gets a new session at every tick: openings have no daily cap (the caps
+      count our messages and model calls). One that gives a friend's mailbox as its own costs messages with that friend,
+      until it stops or the friend has this version too."""
+    peer_id = envelope.get("sender_key_id")
+    case = hash((identity.key_id, peer_id, cause, envelope.get("session_id")))
+    peer = store.get_peer(peer_id)
+    if case in _renewed_for or store.links_held_at() is None or peer is None or peer["consent_state"] != "paired":
+        return
+    if envelope.get("recipient_key_id") != identity.key_id or _expired(envelope, now):
+        return
+    if not verify_envelope_signature(envelope, bytes.fromhex(peer["identity_pub"])):
+        return
+    while (session := store.get_active_session(peer_id)) is not None:
+        store.end_session(peer_id, session["session_id"], now=now, cooldown_until=now)
+    _renewed_for.add(case)
+    logger.info("kindled link: sessions with %s ended for a new one (%s)", peer_id, cause)
 
 
 def open_session(
@@ -60,7 +108,7 @@ def open_session(
 
     eph = generate_ephemeral()
     eph_pub_raw = eph.public_key().public_bytes_raw()
-    bootstrap_nonce = secrets.token_bytes(16)
+    bootstrap_nonce = _opening_nonce(identity, session_id)
 
     store.save_pending_handshake(
         peer_id=peer_id,
@@ -100,10 +148,13 @@ def on_session_open(
 
     Verify the initiator's leg-1 envelope, derive the session key, persist it,
     create the sessions row, and return the leg-2 reply envelope.
-    Returns None on any reject (unknown peer, bad signature, already established).
+    Returns None on any reject (not addressed to us, unknown peer, bad signature, no readable time or one before the last
+    repair, an answer to an opening of our own, already established).
     """
     initiator_peer_id = envelope.get("sender_key_id")
     session_id = envelope.get("session_id")
+    if envelope.get("recipient_key_id") != identity.key_id:
+        return None
 
     # Look up initiator's public key from our peer store.
     peer = store.get_peer(initiator_peer_id) if initiator_peer_id else None
@@ -114,6 +165,19 @@ def on_session_open(
     parsed, reason = parse_session_open(envelope, sender_pub=sender_pub, now=now)
     if reason is not None:
         return None  # Reject (bad sig / expired / malformed)
+
+    # Refused: no readable signed time; from before a repair put this database back (#838 B103); or an answer to our own
+    # opening, which comes here when the repair deleted its pending handshake, or when we had sent the opening to another.
+    signed, held = lenient_utc(envelope.get("created_at")), lenient_utc(store.links_held_at())
+    if signed is None:
+        return None
+    own = bytes.fromhex(parsed["bootstrap_nonce"]) == _opening_nonce(identity, session_id)
+    if own or (held is not None and signed < held):
+        # An id we know, under any peer, tells of no lost session: an answer served twice, or our opening to a third kindled
+        # that has given this peer's mailbox as its own, and would have our good session here ended again and again.
+        if not store.knows_session(session_id):
+            renew_sessions(store, identity, envelope=envelope, cause="own" if own else "old", now=now)
+        return None
 
     # Clobber guard: if already established, return None (idempotent ignore).
     if store.get_session_key(initiator_peer_id, session_id) is not None:
@@ -189,6 +253,8 @@ def complete_session(
     """
     responder_peer_id = reply_envelope.get("sender_key_id")
     session_id = reply_envelope.get("session_id")
+    if reply_envelope.get("recipient_key_id") != identity.key_id:
+        return  # Not addressed to us
 
     peer = store.get_peer(responder_peer_id) if responder_peer_id else None
     if peer is None:

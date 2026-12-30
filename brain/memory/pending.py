@@ -26,13 +26,18 @@ dedup needs immediate DB visibility) bypass the gate and commit directly.
 The gate takes its batch with ``claim`` (not ``drain``): the batch is kept in
 ``pending_candidates.processing.jsonl`` until each item is settled (recorded in
 ``pending_candidates.settled.jsonl``), so a kill or an exception mid-run loses nothing; the next
-claim recovers what is left. A damaged line found in either file is kept aside in
-``pending_candidates.damaged.jsonl`` (raw bytes, with evidence), never skipped and rewritten away.
+claim recovers what is left. A damaged line found in either file is kept aside (raw bytes, with evidence) by
+``json_io.read_keeping_damaged`` in ``damaged_files/<stamp>/pending_candidates.damaged.jsonl`` of the persona folder (#838 4.1),
+never skipped and rewritten away.
+
+A queue file that cannot be read (#838 2.3) must not stop the work that goes through it: the write or the gate run that meets the
+fault moves it straight into ``damaged_files/``, under its own name with the date behind it
+(``brain.health.unreadable.move_queue_aside``; the processing and settled files always under one date), and goes on with a
+fresh one. Each claim takes in every such file it can read and deletes it only once its entries are in the processing file.
 """
 
 from __future__ import annotations
 
-import base64
 import logging
 import uuid
 from datetime import UTC, datetime
@@ -45,9 +50,12 @@ from brain.health.json_io import (
     encode_jsonl,
     iter_jsonl_raw,
     read_jsonl,
+    read_keeping_damaged,
     write_jsonl,
     write_jsonl_bytes,
 )
+from brain.health.report import report_io_fault
+from brain.health.unreadable import move_queue_aside, queue_leftovers, read_fault
 from brain.memory.store import (
     Memory,
     MemoryStore,
@@ -56,15 +64,39 @@ from brain.memory.store import (
     times_if_finite,
 )
 from brain.utils import file_ops
+from brain.utils.damaged_files import move_aside, queue_file_of
 from brain.utils.file_lock import file_lock
 from brain.utils.finite import clamp_nonfinite
 
 logger = logging.getLogger(__name__)
 
-_QUEUE_FILENAME = "pending_candidates.jsonl"
-_PROCESSING_FILENAME = "pending_candidates.processing.jsonl"
-_SETTLED_FILENAME = "pending_candidates.settled.jsonl"
+
+def _set_aside_date(path: Path) -> str:
+    """The date of a set-aside queue file (``queue_leftovers`` gives only names that have one)."""
+    queued = queue_file_of(path.name)
+    assert queued is not None
+    return queued[1]
+
+
+def _unsettled(entries: list[dict], marks: list[dict]) -> list[dict]:
+    """The entries whose claim id no mark names. Ids are compared as text: an id of the wrong type in either file must not
+    stop the gate run."""
+    done = {str(mark.get("id")) for mark in marks}
+    return [entry for entry in entries if str(entry.get("_claim_id")) not in done]
+
+# The name of the file a damaged line is kept aside in, inside ``damaged_files/<stamp>/`` (#838 4.1): both queue files share it, the
+# record's ``from`` field names the source. It is also the name of the older file at the persona ROOT that earlier versions wrote,
+# which the alarm still reads (6.3, a literal in alarm.py) and the JSONL pass skips; nothing writes the root file any more
+# ([#838 s13 E6]: neither read nor moved here).
 _DAMAGED_FILENAME = "pending_candidates.damaged.jsonl"
+# The queue's files at the persona root, as one list: the JSONL pass (#838 4.4) skips each of them, because the queue repairs its own
+# damaged lines on every claim and drain (the older root damaged file is among them: it is never read or moved).
+QUEUE_FILE_NAMES = (
+    dev_constants.PENDING_QUEUE_FILENAME,
+    dev_constants.PENDING_PROCESSING_FILENAME,
+    dev_constants.PENDING_SETTLED_FILENAME,
+    _DAMAGED_FILENAME,
+)
 
 # Types that BYPASS the gate and are written straight to memories.db. Everything
 # else produced at an automatic write site is enqueued. Denylist (not allowlist)
@@ -97,13 +129,53 @@ SALIENCE_ELIGIBLE_TYPES: frozenset[str] = frozenset(
 # The one type of the x10 fix (`dev_constants.NUDGE_SCALE_FIX_MEMORY_TYPES`) that waits in this queue: `initiate_outbound` is a
 # gate-bypass type and `kindled_peer` rows are written straight to the database, so only a `making` can be a candidate.
 _X10_QUEUED_TYPE = "making"
+# Waiting entries `claim` asked `_scaled_candidate` about and got no scaled entry back for: not asked again in this process, so
+# its warning does not come back at every run.
+_REFUSED_AT_CLAIM: set[str] = set()
+
+
+def _queue_limit() -> float:
+    """A waiting `making` whose largest feeling is below this is still on the old scale: the smallest value the maker gives,
+    multiplied by the fix's factor. One already multiplied, or made on the 0-10 scale, is never below it."""
+    from brain.maker.wiring import smallest_making_value
+
+    return smallest_making_value() * dev_constants.NUDGE_SCALE_FIX_FACTOR
+
+
+def _scale_at_claim(entries: list[dict]) -> tuple[list[dict], set[str]]:
+    """`entries` with every `making` still on the old scale multiplied, and the claim ids of those.
+
+    For the makings the start-up step could not reach (a file it could not read or rewrite, one in ``damaged_files/`` then). It goes
+    with the other leftovers of the change of scale (issue 388). An entry whose feelings the multiply does not change (none, or
+    all zero) is left as it was, so its score is not multiplied again at each claim.
+
+    Accepted edge (P4): a largest feeling above 0 and below a tenth of `_queue_limit` would be multiplied again at the next
+    claim. No code writes one.
+    """
+    factor = dev_constants.NUDGE_SCALE_FIX_FACTOR
+    limit = _queue_limit()
+    out: list[dict] = []
+    multiplied: set[str] = set()
+    for entry in entries:
+        emotions = entry.get("emotions", {})
+        if entry.get("memory_type") == _X10_QUEUED_TYPE and not has_feeling_at_or_above(emotions, limit):
+            seen = repr((entry.get("id"), emotions, entry.get("score"), entry.get("metadata")))
+            if seen not in _REFUSED_AT_CLAIM:
+                scaled = _scaled_candidate(entry, factor, limit)
+                if scaled is None:
+                    _REFUSED_AT_CLAIM.add(seen)
+                elif scaled["emotions"] != emotions:
+                    entry = scaled
+                    multiplied.add(entry["_claim_id"])
+        out.append(entry)
+    return out, multiplied
 
 
 def _scaled_candidate(entry: dict, factor: float, threshold: float) -> dict | None:
     """The queue entry `entry` with its feelings (negatives held to 0.0 first) and its score multiplied (`scale_up_small_making_candidates`), or None to leave it.
 
     None, without a log line, for an entry that is not selected: not a `making`, or a feeling at or above the threshold (the
-    largest value is not below it). An entry with no feelings is selected (peak 0) and its score multiplied, like a database row
+    largest value is not below it; both callers, the start-up step and `claim`, give `_queue_limit`, not the rows' "below 1"). An entry with no feelings is selected (peak 0) and its score multiplied, like a database row
     with no feelings (Planning B27 Q15); the multiply is the shared one (`store.scaled_small_emotions`), not a branch here. None
     WITH a warning naming the entry's id (never content) for an entry that cannot be multiplied safely (P4: left unchanged,
     nothing is lost): feelings that cannot be multiplied (not a mapping of numbers, NaN, a product that is not finite), a `score`
@@ -138,10 +210,10 @@ class PendingQueue:
     """Append-only JSONL queue of pending candidates for one persona."""
 
     def __init__(self, persona_dir: str | Path) -> None:
-        self.path = Path(persona_dir) / _QUEUE_FILENAME
-        self.processing_path = Path(persona_dir) / _PROCESSING_FILENAME
-        self.settled_path = Path(persona_dir) / _SETTLED_FILENAME
-        self.damaged_path = Path(persona_dir) / _DAMAGED_FILENAME
+        self.persona_dir = Path(persona_dir)
+        self.path = self.persona_dir / dev_constants.PENDING_QUEUE_FILENAME
+        self.processing_path = self.persona_dir / dev_constants.PENDING_PROCESSING_FILENAME
+        self.settled_path = self.persona_dir / dev_constants.PENDING_SETTLED_FILENAME
 
     def enqueue(self, mem: Memory, *, source: str) -> None:
         """Append a candidate (the Memory serialised + provenance) under lock."""
@@ -157,7 +229,27 @@ class PendingQueue:
             },
             where=f"pending candidate {mem.id}",
         )
-        append_jsonl(self.path, entry)
+        self._append(entry)
+
+    def _append(self, records: dict | list[dict]) -> None:
+        """Append to the queue file. A write that fails is tried once more under the queue's lock, after moving the file
+        into ``damaged_files/`` if it cannot be read; if that fails too, or the move does, the first error is raised.
+
+        Accepted edge (#838 2.3, P4): while the file can neither be read nor moved, a write in a reply waits for the move's
+        retries before it is refused."""
+        try:
+            append_jsonl(self.path, records)
+            return
+        except OSError as first:
+            try:
+                with file_lock(self.path):
+                    # Also the second process to meet one fault: the file under the name reads now, so nothing is moved.
+                    if move_queue_aside(self.persona_dir, [self.path]):
+                        append_jsonl(self.path, records, lock="held")
+                        return
+            except OSError as again:
+                logger.warning("pending queue: the second try to append failed too (%s: %s)", type(again).__name__, again)
+            raise first
 
     def read_recent(self, memory_type: str, *, limit: int) -> list[Memory]:
         """Return up to `limit` most-recent candidates of `memory_type`.
@@ -172,7 +264,7 @@ class PendingQueue:
             return []
         # Candidates the gate has CLAIMED but not yet settled (they wait in the processing file, for a whole login outage
         # when the classifier is deferred) are older than anything in the queue and must not become invisible.
-        rows = [*self._unsettled_processing(), *read_jsonl(self.path, recover=Recovery.RAISE)]
+        rows = [*self._unsettled_processing(), *read_jsonl(self.path, recover=Recovery.RAISE, persona_dir=self.persona_dir)]
         out: list[Memory] = []
         seen: set[str] = set()
         for entry in reversed(rows):
@@ -194,48 +286,8 @@ class PendingQueue:
         """The entries of the processing file that the settled file does not list. A lock-free read that never raises."""
         if not self.processing_path.exists():
             return []
-        settled = {r.get("id") for r in read_jsonl(self.settled_path)} if self.settled_path.exists() else set()
-        return [e for e in read_jsonl(self.processing_path) if e.get("_claim_id") not in settled]
-
-    def _read_keeping_damaged(self, path: Path) -> tuple[list[dict], bool]:
-        """Read a queue-shaped JSONL file; an I/O fault raises. A damaged line is KEPT ASIDE, not skipped.
-
-        A plain read skips a damaged line, and the caller then rewrites the file without it: the line, the only copy of a
-        claimed entry, would be gone. Here each damaged line is appended to ``pending_candidates.damaged.jsonl`` (its raw bytes
-        base64-encoded, plus the file it came from, its position among the non-blank lines and a timestamp) BEFORE the
-        caller changes anything; if that append fails the read raises and nothing has changed. Returns the good entries and
-        whether any line was damaged: a file whose only content was damaged lines must still be emptied by the caller once
-        they are kept aside, or every tick would keep the same lines aside again.
-        """
-        entries: list[dict] = []
-        damaged: list[tuple[int, str]] = []
-        for position, (text, record) in enumerate(
-            iter_jsonl_raw(path, recover=Recovery.RAISE, bad_lines=True), start=1
-        ):
-            if record is None:
-                damaged.append((position, text))
-            else:
-                entries.append(record)
-        if damaged:
-            now = datetime.now(UTC).isoformat()
-            records = []
-            for position, text in damaged:
-                raw = text.encode("utf-8", "surrogateescape")
-                records.append(
-                    {
-                        "kept_at": now,
-                        "from": path.name,
-                        "line": position,
-                        "raw": raw.decode("utf-8", "replace"),
-                        "raw_b64": base64.b64encode(raw).decode("ascii"),
-                    }
-                )
-            append_jsonl(self.damaged_path, records, nonfinite="null")
-            logger.warning(
-                "pending queue: %d damaged line(s) in %s kept aside in %s (positions %s)",
-                len(records), path.name, self.damaged_path.name, ", ".join(str(r["line"]) for r in records),
-            )
-        return entries, bool(damaged)
+        marks = read_jsonl(self.settled_path, persona_dir=self.persona_dir) if self.settled_path.exists() else []
+        return _unsettled(read_jsonl(self.processing_path, persona_dir=self.persona_dir), marks)
 
     def enqueue_reappraisal(self, memory_id: str, *, source: str) -> None:
         """Enqueue an existing-memory importance re-appraise request (P3
@@ -293,7 +345,7 @@ class PendingQueue:
             }
             for memory_id in memory_ids
         ]
-        append_jsonl(self.path, items)  # one write for the whole batch
+        self._append(items)  # one write for the whole batch
         return len(items)
 
     def drain(self) -> list[dict]:
@@ -310,12 +362,12 @@ class PendingQueue:
             return []
         with file_lock(self.path):
             # RAISE: the file is emptied right after this read, so a failed read must raise, not drain nothing.
-            rows, _ = self._read_keeping_damaged(self.path)
+            rows, _ = read_keeping_damaged(self.path, self.persona_dir, damaged_name=_DAMAGED_FILENAME)
             write_jsonl(self.path, [], fsync=False)  # empty the data file (the lock sidecar is separate)
         return rows
 
 
-    def claim(self) -> ClaimedBatch:
+    def claim(self, store: MemoryStore | None = None) -> ClaimedBatch:
         """Take the whole queue for processing, crash-safely (#459).
 
         ``drain`` empties the queue BEFORE any item is processed, so a kill, or an exception, during the slow per-item work
@@ -328,46 +380,153 @@ class PendingQueue:
            the first write leaves the entries in both files (the next claim sees them twice; the gate drops an exact repeat),
            never in neither.
 
-        Leftovers come first, then the queue. A processing file left over with the queue file absent is recovered too (unlike
-        ``drain``, which returns ``[]`` when the queue file is missing). Raises on a read fault, before changing anything.
+        Oldest first: the files moved into ``damaged_files/`` (#838 2.3), then the unsettled entries of the processing file, then
+        the queue. A processing file left over with the queue file absent is recovered too (unlike ``drain``, which returns ``[]``
+        when the queue file is missing).
+
+        A queue file that cannot be read is moved there first. If the processing and settled pair cannot be moved, this raises
+        before changing either (a returned batch with nothing in it would be closed, which deletes both). If only the queue file
+        cannot be moved, it is left untouched and the run goes on with the rest. A moved file that reads is taken in and deleted
+        after the processing file holds its entries.
+
+        Once the x10 fix's start-up step has begun its queue part, a `making` still on the old small scale is multiplied here,
+        before the processing file is written (`_scale_at_claim`); `store` is the persona's open `MemoryStore`, which holds
+        that progress. With no `store` nothing is multiplied: the gate passes its own.
+
+        Accepted edge (#838 2.3, P4): an entry of a moved file that was already promoted before is caught only by the exact
+        text check and the judge; a row with the same id does not stop the run (the gate's saved-row check).
         """
         with file_lock(self.path):
+            self._finish_pairs()
+            pair = [self.processing_path, self.settled_path]
+            if not move_queue_aside(self.persona_dir, pair):
+                raise OSError(f"{self.processing_path.name} or its marks cannot be read and could not be moved")
+            queue_usable = move_queue_aside(self.persona_dir, [self.path])
             leftovers: list[dict] = []
             had_files = self.processing_path.exists() or self.settled_path.exists()
             if self.processing_path.exists():
-                settled = (
-                    {r.get("id") for r in read_jsonl(self.settled_path, recover=Recovery.RAISE)}
+                marks = (
+                    read_jsonl(self.settled_path, recover=Recovery.RAISE, persona_dir=self.persona_dir)
                     if self.settled_path.exists()
-                    else set()
+                    else []
                 )
-                kept, _ = self._read_keeping_damaged(self.processing_path)
-                leftovers = [e for e in kept if e.get("_claim_id") not in settled]
-            queued, queue_damaged = self._read_keeping_damaged(self.path) if self.path.exists() else ([], False)
+                kept, _ = read_keeping_damaged(self.processing_path, self.persona_dir, damaged_name=_DAMAGED_FILENAME)
+                leftovers = [e for e in _unsettled(kept, marks) if not self._still_aside(e)]
+            queued, queue_damaged = (
+                read_keeping_damaged(self.path, self.persona_dir, damaged_name=_DAMAGED_FILENAME)
+                if queue_usable and self.path.exists()
+                else ([], False)
+            )
+            aside = self._read_leftovers()
             # One re-appraise item per memory id, here and nowhere else (the hot-path enqueue only appends): an outage piles
             # them up (every recall enqueues them) and each tick would otherwise re-stamp and rewrite the whole pile. A
             # duplicate is dropped from the processing file this claim rewrites and from the queue file it empties, so it is
-            # in neither file afterwards and can hold nothing open.
+            # in neither file afterwards and can hold nothing open. The live files are looked at first, so a moved file
+            # that stays takes no live item with it.
             seen_ids: set = set()
-            combined = []
-            for e in [*leftovers, *queued]:
-                if e.get("_route") == "reappraise_importance":
-                    if e.get("memory_id") in seen_ids:
-                        continue
-                    seen_ids.add(e.get("memory_id"))
-                combined.append(e)
-            entries = [{**e, "_claim_id": uuid.uuid4().hex} for e in combined]
+
+            def stamped(rows: list[dict]) -> list[dict]:
+                kept_rows = []
+                for e in rows:
+                    if e.get("_route") == "reappraise_importance":
+                        if e.get("memory_id") in seen_ids:
+                            continue
+                        seen_ids.add(e.get("memory_id"))
+                    kept_rows.append({**e, "_claim_id": uuid.uuid4().hex})
+                return kept_rows
+
+            live = stamped([*leftovers, *queued])
+            aside = [(files, stamped(rows)) for files, rows in aside]
+            entries = [*(e for _, rows in aside for e in rows), *live]
             if not entries:
                 if had_files:  # everything in them was settled: clear the stale files
                     self.processing_path.unlink(missing_ok=True)
                     self.settled_path.unlink(missing_ok=True)
                 if queue_damaged:  # only damaged lines: kept aside above, so empty the file or the next tick keeps them again
                     write_jsonl(self.path, [], fsync=False)
+                self._delete_leftovers([files for files, _ in aside])
                 return ClaimedBatch(self, [])
+            multiplied: set[str] = set()
+            if store is not None and any(e.get("memory_type") == _X10_QUEUED_TYPE for e in entries):
+                from brain.emotion.write_scale import writes_engine_scale
+
+                # Asked inside the lock: the start-up step records its progress under it. A claim before that would hand a
+                # multiplied entry to a database whose rows the fix has still to multiply.
+                if writes_engine_scale(self.persona_dir, store, cut=dev_constants.NUDGE_SCALE_FIX_PROGRESS_QUEUE_STARTED):
+                    entries, multiplied = _scale_at_claim(entries)  # goes with issue 388
             write_jsonl(self.processing_path, entries, nonfinite="null")  # durable BEFORE the queue is emptied
             write_jsonl(self.settled_path, [], fsync=False)
             if queued or queue_damaged:
                 write_jsonl(self.path, [], fsync=False)  # empty the data file (the lock sidecar is separate)
+            self._delete_leftovers([files for files, _ in aside])  # only now: their entries are in the processing file
+            here = [e for e in entries if not self._still_aside(e)]
+            if len(here) < len(entries):
+                entries = here
+                write_jsonl(self.processing_path, entries, nonfinite="null")
+        ids = [str(e.get("id")) for e in entries if e["_claim_id"] in multiplied]
+        if ids:
+            logger.info(
+                "pending queue: multiplied by %s the feelings of %d claimed candidate(s) still on the old scale (ids: %s)",
+                dev_constants.NUDGE_SCALE_FIX_FACTOR, len(ids), ", ".join(ids),
+            )
         return ClaimedBatch(self, entries)
+
+    def _finish_pairs(self) -> None:
+        """Finish a pair of moves a stop left half done, before anything writes either file (the caller holds the lock). The
+        processing file moves first, so the half left behind is its marks: live marks with no live processing file are moved
+        under the newest date that has a set-aside processing file and no marks. A move that fails raises."""
+        if file_ops.stat_path(self.settled_path) is None or file_ops.stat_path(self.processing_path) is not None:
+            return
+        marked = {_set_aside_date(path) for path in queue_leftovers(self.settled_path)}
+        lone = [date for path in queue_leftovers(self.processing_path) if (date := _set_aside_date(path)) not in marked]
+        if lone:
+            try:
+                move_aside(self.settled_path, self.persona_dir, lone[-1], flat=True)
+            except OSError as exc:
+                report_io_fault(self.persona_dir, self.settled_path, exc)
+                raise
+
+    def _read_leftovers(self) -> list[tuple[list[Path], list[dict]]]:
+        """``(files, entries)`` of each moved file that reads, oldest first (the caller holds the lock). A processing file
+        is filtered by the marks of the same date. One that cannot be read is reported and stays."""
+        marks = queue_leftovers(self.settled_path)
+        processing = queue_leftovers(self.processing_path)
+        found = [(path, [m for m in marks if _set_aside_date(m) == _set_aside_date(path)]) for path in processing]
+        found += [(path, []) for path in queue_leftovers(self.path)]
+        taken: list[tuple[list[Path], list[dict]]] = []
+        for path, its_marks in sorted(found, key=lambda item: _set_aside_date(item[0])):
+            try:
+                done = [
+                    r for mark in its_marks for r in read_jsonl(mark, recover=Recovery.RAISE, persona_dir=self.persona_dir)
+                ]
+                rows, _ = read_keeping_damaged(path, self.persona_dir, damaged_name=_DAMAGED_FILENAME)
+            except OSError as exc:  # json-io: ok -- 2.3: reported; the file stays and is read again at the next claim
+                report_io_fault(self.persona_dir, getattr(exc, "path", path), exc)
+                continue
+            name = path.relative_to(self.persona_dir).as_posix()
+            unsettled = [{**e, "_leftover": name} for e in _unsettled(rows, done)]
+            taken.append(([path, *its_marks], unsettled))
+        return taken
+
+    def _still_aside(self, entry: dict) -> bool:
+        """Whether ``entry`` came from a moved file that is still there. It is worked on only once that file is gone:
+        worked on before, it would be worked on again each time the file is taken in. The file keeps it meanwhile."""
+        name = entry.get("_leftover")
+        return bool(name) and file_ops.stat_path(self.persona_dir / name) is not None
+
+    def _delete_leftovers(self, taken: list[list[Path]]) -> None:
+        """Delete moved queue files whose entries are safe (in each list the entries file first, then its marks). A failure is
+        reported and leaves the rest of that list.
+
+        Accepted edge (#838 2.3, P4): a file that reads but that can never be emptied or deleted stays (the clean-up leaves a
+        readable one), and what waits on it waits with it: its memories are not made permanent."""
+        for files in taken:
+            for path in files:
+                try:
+                    file_ops.delete_file(path)
+                except OSError as exc:
+                    report_io_fault(self.persona_dir, path, exc)
+                    break
 
     def scale_up_small_making_candidates(self, store: MemoryStore) -> int:
         """The x10 fix of small feelings for the candidates still waiting here: returns how many entries it multiplied in the files it rewrote.
@@ -379,9 +538,10 @@ class PendingQueue:
         (the one `enqueue` and `claim` take), so the queue keeps one writer. `store` is the persona's open `MemoryStore`: the
         fix's progress note lives in its database (`MemoryStore.x10_progress`, read and written only through its methods).
 
-        An entry is selected when its type is `making` and the largest of its emotion values is below the threshold (the peak is
-        not carried in an entry, so it is computed here; an empty or absent emotions mapping counts as 0 and is selected, as is a
-        database row with no feelings). The whole entry's emotions are held to 0.0 or more and multiplied, and its `score` if it
+        An entry is selected when its type is `making` and the largest of its emotion values is below `_queue_limit`, not below
+        1 as for the rows: `claim` tests again (for what this step could not reach), and an entry of one small feeling is still
+        below 1 once multiplied. The peak is not carried in an entry, so it is computed here; an empty or absent emotions mapping
+        counts as 0 and is selected, as is a database row with no feelings. The whole entry's emotions are held to 0.0 or more and multiplied, and its `score` if it
         carries one, as stored (`store.scaled_small_emotions` and `store.times_if_finite`: the shared rule of the database half). No marker is written (the owner
         ruled out per-entry markers, S77). An entry that cannot be multiplied safely (feelings or metadata that are not a
         mapping of numbers, a score that is not a number, NaN) is left unchanged and logged by its id; a line that cannot be
@@ -397,25 +557,25 @@ class PendingQueue:
         2. The queue's `file_lock` is taken.
         3. `store.x10_progress()` is read INSIDE the lock; when it already says started, the lock is released and the step stops,
            so a bridge and a command that start together cannot both multiply.
-        4. Both files are read with `iter_jsonl_raw` and each file's new content is built in memory. A read fault raises: a
-           start-up failure with nothing changed, retried at the next start.
+        4. Both files are read with `iter_jsonl_raw` and each file's new content is built in memory. A file that cannot be read
+           is reported and left alone: nothing is moved here (the next claim does that), so it does not stop the start-up.
+           Its makings are multiplied when `claim` takes them; in a file that never reads again they stay as they are. A read
+           fault met any other way raises: a start-up failure with nothing changed, retried at the next start.
         5. The number is set to started (`MemoryStore.set_x10_progress`). A failure raises with nothing written.
         6. Each file with at least one selected entry is rewritten once with `write_jsonl_bytes` (the shared writer's atomic
            replace; a line that could not be parsed is kept byte for byte). A file that is missing, empty or has nothing selected
            is not created or rewritten. A failed write is logged (P9b) and start-up goes on.
         7. The lock is released.
 
-        The number is set before any file is rewritten, so 2 means "queue step started", not "queue done". Accepted edges (P4):
-        a crash or a failed write after the number is set leaves that file's selected entries at the old, faint scale, never
-        multiplied twice (the alternative order, rewrite first and record after, would multiply a rewritten file again at the
-        retry); and, as for the database half (owner S77), an entry or row written by something else while the app is down
-        between the steps of a start-up is missed.
+        The number is set before any file is rewritten, so 2 means "queue step started", not "queue done". This step is not
+        run again: what a crash or a failed write after the number is set leaves at the old scale, and a `making` queued by
+        something else after the files were read, is multiplied when `claim` takes it.
 
         The lock (`file_lock`) waits without a timeout, so a stuck holder delays start-up: existing behaviour of every queue
         writer, unchanged here.
         """
         factor = dev_constants.NUDGE_SCALE_FIX_FACTOR
-        threshold = dev_constants.NUDGE_SCALE_FIX_THRESHOLD
+        threshold = _queue_limit()
         started = dev_constants.NUDGE_SCALE_FIX_PROGRESS_QUEUE_STARTED
         files = (self.path, self.processing_path)
         if all(file_ops.stat_path(p) is None for p in files):
@@ -426,7 +586,15 @@ class PendingQueue:
         with file_lock(self.path):
             if store.x10_progress() >= started:
                 return 0  # another starter did the queue step while this one waited for the lock
-            prepared = [(path, *self._scaled_x10_content(path, factor, threshold)) for path in files]
+            readable = []
+            for path in files:
+                fault = read_fault(path)
+                if fault is None:
+                    readable.append(path)
+                else:
+                    report_io_fault(self.persona_dir, path, fault)
+                    logger.warning("x10 fix: %s cannot be read; its candidates are multiplied when the gate claims them", path.name)
+            prepared = [(path, *self._scaled_x10_content(path, factor, threshold)) for path in readable]
             store.set_x10_progress(started)  # raises before any file is written
             for path, data, ids in prepared:
                 if not ids:
@@ -435,7 +603,7 @@ class PendingQueue:
                     write_jsonl_bytes(path, data)  # atomic and durable: the file is the old one or the new one
                 except OSError as exc:  # the writer's one failure (its other error, a missing final newline, cannot happen: every line ends with one)
                     logger.warning(
-                        "x10 fix: could not rewrite %s (%s: %s); its %d selected candidate(s) stay at the old scale and will not be retried (ids: %s)",
+                        "x10 fix: could not rewrite %s (%s: %s); its %d selected candidate(s) stay at the old scale until the gate claims them (ids: %s)",
                         path.name, type(exc).__name__, exc, len(ids), ", ".join(ids),
                     )
                     continue
@@ -458,7 +626,7 @@ class PendingQueue:
         lines: list[bytes] = []
         multiplied: list[str] = []
         # RAISE: a file that cannot be read must stop the start-up, not be skipped and rewritten without its lines.
-        for text, entry in iter_jsonl_raw(path, recover=Recovery.RAISE, bad_lines=True):
+        for text, entry in iter_jsonl_raw(path, recover=Recovery.RAISE, bad_lines=True, persona_dir=self.persona_dir):
             scaled = None if entry is None else _scaled_candidate(entry, factor, threshold)
             encoded = None
             if scaled is not None:

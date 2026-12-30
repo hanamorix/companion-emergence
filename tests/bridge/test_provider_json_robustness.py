@@ -1,6 +1,7 @@
 """#400: the provider's JSON line readers must survive a hostile line, not just a malformed one.
 
-`json.loads` raises `RecursionError` on a line nested beyond the recursion limit (about 5000 levels) and a
+`json.loads` raises `RecursionError` on a line nested beyond the parser's limit (a fixed C-level limit near 10,000 levels on
+CPython 3.12 and 3.13, the calling thread's C stack on 3.14; never `sys.getrecursionlimit()`) and a
 plain `ValueError` (not `JSONDecodeError`) on a 5000-digit run. Every reader caught only `JSONDecodeError`, so
 one such line escaped `chat()`, `generate()` or the stream generator. Position matters per site (the scanners
 read in a particular order and stop at the result frame), so each test puts the hostile line where the
@@ -20,10 +21,22 @@ from brain.bridge.provider import (
     _last_result_line,
     _scan_blocking_stream_stdout,
 )
+from tests import deep_nesting
+from tests.deep_nesting import DEEP_MARKER
 
-_DEEP = "[" * 200_000
+_DEEP = "[" * 200_000  # unclosed: a RecursionError on a small stack, a JSONDecodeError (a ValueError) on a large one; the outcome is the same
 _DIGITS = "1" * 5000
-_HOSTILE = pytest.mark.parametrize("hostile", [_DEEP, _DIGITS], ids=["deep-nesting", "digit-run"])
+pytestmark = pytest.mark.usefixtures("deep_is_unloadable")  # the marker case below; no other text is touched
+
+deep_is_unloadable = deep_nesting.deep_is_unloadable  # the shared fixture, taken by name
+
+
+def _HOSTILE(test):  # used as a decorator, like the mark it replaces
+    """Each hostile line: the real deep one, the marker (a RecursionError on every interpreter, tests/deep_nesting.py) and the digit run."""
+    marked = pytest.mark.no_base_failure(reason="test-only change: one new case (the shared deep marker and fixture); the product code is the same")(test)
+    return pytest.mark.parametrize("hostile", [_DEEP, DEEP_MARKER, _DIGITS], ids=["deep-nesting", "too-deep-to-load", "digit-run"])(marked)
+
+
 _RESULT = json.dumps({"type": "result", "subtype": "success", "is_error": False, "result": "the reply"})
 _INIT = json.dumps({"type": "system", "subtype": "init"})
 

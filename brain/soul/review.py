@@ -18,11 +18,13 @@ import json
 import logging
 import re
 import uuid
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from brain import dev_constants
 from brain.health.json_io import Recovery, read_jsonl, write_jsonl
 from brain.health.parse_failures import record_parse_failure
 from brain.utils.llm_output import find_json_object_block
@@ -264,15 +266,28 @@ def parse_decision(raw: str, candidate_id: str) -> Decision:
 # ── Candidate file I/O ────────────────────────────────────────────────────────
 
 
-def _load_soul_candidates(persona_dir: Path) -> list[dict]:
-    """Read soul_candidates.jsonl, skipping corrupt lines."""
+def _load_soul_candidates(persona_dir: Path, *, read_only: bool = False) -> list[dict]:
+    """Read soul_candidates.jsonl, skipping corrupt lines. ``read_only`` (a dry run) writes no alarm-log row."""
     # RAISE: _save_soul_candidates rewrites the file from this read, so a failed read must not look like a short file.
-    return read_jsonl(persona_dir / "soul_candidates.jsonl", recover=Recovery.RAISE)
+    return read_jsonl(
+        persona_dir / "soul_candidates.jsonl", recover=Recovery.RAISE, persona_dir=None if read_only else persona_dir
+    )
 
 
 def _save_soul_candidates(persona_dir: Path, records: list[dict]) -> None:
-    """Write soul_candidates.jsonl atomically via temp file + rename."""
-    write_jsonl(persona_dir / "soul_candidates.jsonl", records, fsync=False, nonfinite="null")
+    """Write soul_candidates.jsonl atomically via temp file + rename, with the file's shared backup chain (#838 spec 7.2).
+
+    [#838 E4] A restore from the chain returns the file as it was before the last review rewrite: the candidates queued
+    since are lost and the last pass's decisions are undone, so a review can be judged again (accepting is idempotent).
+    """
+    write_jsonl(
+        persona_dir / "soul_candidates.jsonl",
+        records,
+        fsync=False,
+        nonfinite="null",
+        backups=dev_constants.BACKUP_COPIES,
+        persona_dir=persona_dir,
+    )
 
 
 def _mark_candidate(record: dict, status: str, **extra: object) -> None:
@@ -506,8 +521,9 @@ def review_pending_candidates(
     # appends block briefly during review instead of getting clobbered
     # when _save_soul_candidates rewrites the file. Review takes
     # seconds to minutes per candidate — short enough that blocking
-    # the queue is preferable to silent data loss.
-    with file_lock(persona_dir / "soul_candidates.jsonl"):
+    # the queue is preferable to silent data loss. A dry run takes no lock: it never rewrites the file, and the lock would create
+    # `soul_candidates.jsonl.lock`, a file written by a command whose only allowed writes are its audit rows (#838 B11 Q1).
+    with nullcontext() if dry_run else file_lock(persona_dir / "soul_candidates.jsonl"):
         return _review_pending_candidates_locked(
             persona_dir,
             store=store,
@@ -535,14 +551,14 @@ def _review_pending_candidates_locked(
 ) -> ReviewReport:
     """Read-modify-rewrite body of :func:`review_pending_candidates`.
 
-    Caller must hold the soul_candidates.jsonl file lock; concurrent
-    queue appends would otherwise race the rewrite.
+    Caller must hold the soul_candidates.jsonl file lock unless this is a dry run, which never rewrites the file;
+    concurrent queue appends would otherwise race the rewrite.
     """
     # local import: avoids a circular dependency on brain.bridge
     from brain.bridge import cli_throttle
     from brain.soul.audit import append_audit_entry  # noqa: F401  used below
 
-    records = _load_soul_candidates(persona_dir)
+    records = _load_soul_candidates(persona_dir, read_only=dry_run)
     pending_indices = [
         i
         for i, r in enumerate(records)
@@ -671,7 +687,8 @@ def _review_pending_candidates_locked(
             decision = parse_decision(raw, candidate_id)
             if decision.parse_error:
                 report.parse_failures += 1
-                record_parse_failure(persona_dir, site="soul_review", raw=raw, error=decision.parse_error)
+                if not dry_run:  # a dry run's audit row carries `parse_error`; the parse-failure row is a second write (#838 B11 Q1)
+                    record_parse_failure(persona_dir, site="soul_review", raw=raw, error=decision.parse_error)
 
             # Confidence rail: low confidence forces defer regardless of decision
             if decision.confidence < confidence_threshold and decision.decision != "defer":

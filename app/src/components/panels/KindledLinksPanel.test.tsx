@@ -218,7 +218,7 @@ describe("KindledLinksPanel — connect error surfacing", () => {
 });
 
 describe("KindledLinksPanel — transcript ordering", () => {
-  it("renders messages oldest-first even when API returns newest-first (seq DESC)", async () => {
+  it("renders messages oldest-first even when API returns newest-first", async () => {
     const { fetchKindledPeers: mockPeers, fetchKindledTranscript: mockTranscript } = await import("../../bridge");
 
     const peer = {
@@ -232,7 +232,7 @@ describe("KindledLinksPanel — transcript ordering", () => {
     };
     vi.mocked(mockPeers).mockResolvedValue([peer]);
 
-    // API returns seq DESC: seq 3 (newest) first, seq 1 (oldest) last
+    // API returns newest first: seq 3 (newest) first, seq 1 (oldest) last
     vi.mocked(mockTranscript).mockResolvedValue([
       { seq: 3, direction: "inbound",  text: "message three", provenance: "", ts: "2026-06-29T10:03:00Z" },
       { seq: 2, direction: "outbound", text: "message two",   provenance: "", ts: "2026-06-29T10:02:00Z" },

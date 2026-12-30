@@ -105,13 +105,14 @@ def test_a_repeated_clock_change_hour_adds_to_one_slot(brain_callers, at) -> Non
     [b"{not json", b"[1, 2]", b'{"days": {"2026-11-28": 5}}', b'{"days": {"2026-11-28": {"hours": [1, 2]}}}'],
     ids=["unreadable", "a-list", "a-bare-day", "short-hours"],
 )
-def test_a_damaged_file_is_set_aside_and_counting_starts_fresh(brain_callers, at, content: bytes) -> None:
+def test_a_damaged_file_is_reset_and_counting_starts_fresh(brain_callers, at, content: bytes) -> None:
     _file().parent.mkdir(parents=True, exist_ok=True)
     _file().write_bytes(content)
     brain_callers.job()
     day = _day(json.loads(_file().read_text(encoding="utf-8")))
     assert day["counts"] == {"unknown": {"_t799.job": {"haiku": 1}}}
-    assert list(_file().parent.glob(f"{_file().name}.corrupt-*"))  # the damaged file was kept aside
+    # the file belongs to no persona (#838 5.1): reported in the log, no damaged copy kept, none beside the file
+    assert not list(_file().parent.glob(f"{_file().name}.corrupt-*")) and not (_file().parent / "damaged_files").exists()
 
 
 def test_a_newer_brains_extra_keys_are_kept_not_healed(brain_callers, at) -> None:
@@ -385,7 +386,7 @@ def test_the_persona_is_the_passed_folder_else_the_attached_one_else_unknown(bra
 # --- the readers (S9, S24, S34) -------------------------------------------------------------------------------------
 
 
-def test_todays_total_is_home_wide_and_a_reader_never_changes_a_bad_file(brain_callers, at, tmp_path) -> None:
+def test_todays_total_is_home_wide_and_a_reader_repairs_a_bad_file(brain_callers, at, tmp_path) -> None:
     from brain.bridge import call_counter
 
     brain_callers.job("haiku", tmp_path / "wren")
@@ -393,9 +394,8 @@ def test_todays_total_is_home_wide_and_a_reader_never_changes_a_bad_file(brain_c
     assert call_counter.today_total(_AT) == 2
     assert call_counter.today_total(_AT + timedelta(days=1)) == 0
     _file().write_bytes(b"{broken")
-    assert call_counter.today_total(_AT) == 0 and call_counter.read_counts() == {}
-    assert _file().read_bytes() == b"{broken"  # a reader reads only: no heal, no write
-    assert not list(_file().parent.glob(f"{_file().name}.corrupt-*"))
+    assert call_counter.today_total(_AT) == 0
+    assert json.loads(_file().read_bytes()) == call_counter.read_counts()  # every read repairs what it finds (#838 S99)
 
 
 def test_nell_usage_prints_two_weeks_of_counts_and_hours_on_request(brain_callers, at, tmp_path, capsys) -> None:

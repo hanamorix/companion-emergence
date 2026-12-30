@@ -37,8 +37,8 @@ build).
 ### `check_bundled_sqlite3.py` — tier 1
 
 Checks that the `sqlite3` program shipped beside the running Python starts, and that its `.recover` salvages a
-small made-up database damaged in four ways. `app/build_python_runtime.sh` runs it at the end of every build
-that ships the program.
+small made-up database damaged in four ways, and that the app's own repair reads one of them with that program.
+`app/build_python_runtime.sh` runs it at the end of every build that ships the program.
 
 ```bash
 app/src-tauri/python-runtime/bin/python3 -B -P scripts/check_bundled_sqlite3.py

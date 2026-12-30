@@ -16,7 +16,7 @@ from __future__ import annotations
 import logging
 from pathlib import Path
 
-from brain.health.json_io import read_json_result, write_json
+from brain.health.json_io import JsonFileError, read_json_result, write_json
 from brain.self_model import state as sm_state
 from brain.utils.file_lock import LockTimeoutError
 
@@ -36,7 +36,7 @@ def _failed_attempts(persona_dir: Path) -> int | None:
     else, reads as over, as its mere presence did before #737; so does every shape for a brain older than #737, which
     checks only that the file exists.
     """
-    res = read_json_result(persona_dir / _MARKER_FILENAME, default=lambda: None, expect=dict)
+    res = read_json_result(persona_dir / _MARKER_FILENAME, default=dict, expect=dict, persona_dir=persona_dir)
     if res.outcome == "missing":
         return 0
     data = res.data
@@ -81,8 +81,8 @@ def run_self_model_repair(persona_dir: Path) -> None:
     make the next start clear an honest gap (#752). With no gap, the state is saved once just to hold the record, unless
     it was recovered from a file that only partly loaded: the repair never overwrites that, and the marker is the record
     there. The marker says done only when the repair finished (the gap was cleared, or there was none). A lock that did
-    not come is not counted and is retried at the next start; any other failure is counted and retried, up to
-    `_MAX_FAILED_ATTEMPTS` starts (#737).
+    not come, or a state that cannot be read, is not counted and is retried at the next start; any other failure is counted
+    and retried, up to `_MAX_FAILED_ATTEMPTS` starts (#737).
     """
     try:
         # Under the state lock (#558): a reconcile in flight would otherwise write the cleared gap back.
@@ -99,9 +99,9 @@ def run_self_model_repair(persona_dir: Path) -> None:
                 )
             elif not recovered:
                 sm_state.save(persona_dir, state, windowed_peak_cleared=True)
-    except LockTimeoutError as exc:
-        # Another writer kept the state lock for the whole bounded wait: nothing was cleared, so the marker is not
-        # written and the next start runs the repair again.
+    except (LockTimeoutError, JsonFileError) as exc:
+        # Another writer kept the state lock for the whole bounded wait, or the state cannot be read (#838 B72): nothing
+        # was cleared, so the marker is not written and the next start runs the repair again.
         logger.warning("self_model_repair: %s; not run, retried at the next start", exc)
         return
     except Exception:
