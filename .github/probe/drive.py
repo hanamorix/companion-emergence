@@ -50,10 +50,14 @@ def procs(): return subprocess.run(["tasklist"], capture_output=True, text=True)
 def browsers(): return [l.split()[0] for l in subprocess.run(["tasklist"], capture_output=True, text=True).stdout.splitlines() if l.lower().startswith(("msedge.exe", "chrome.exe", "firefox.exe", "iexplore.exe"))] if WIN else []
 ax, ay = map(int, os.environ["AUTH"].split(",")); before = len(browsers())
 m = Mouse(); m.position = (w[0] + ax, w[1] + ay); time.sleep(.5); m.click(Button.left); time.sleep(8); shot("login-1-after-authorize")
-key(Key.tab); shot("login-2-tab"); key(Key.enter); time.sleep(8)
+def click(x, y): m.position = (w[0] + x, w[1] + y); time.sleep(.5); m.click(Button.left); time.sleep(1)
+LINK, CODE, FINISH = ((796, 156), (884, 229), (767, 257)) if WIN else ((793, 122), (927, 194), (760, 219))
+click(*LINK); time.sleep(10)
 shot("login-3-link-opened"); f = work / "browser.log"
 print("RESULT browser got:", repr(f.read_text()) if not WIN and f.exists() else (f"{before} -> {len(browsers())} browser processes" if WIN else "NOTHING"))
-window(); time.sleep(1); key(Key.tab); Controller().type("test-code"); time.sleep(.5); shot("login-4-code"); key(Key.tab); key(Key.enter); time.sleep(10); shot("login-5-done")
+if WIN:
+    for b in ("msedge.exe", "chrome.exe", "firefox.exe", "iexplore.exe"): subprocess.run(["taskkill", "/F", "/IM", b], capture_output=True)
+window(); time.sleep(2); click(*CODE); Controller().type("test-code"); time.sleep(.5); shot("login-4-code"); click(*FINISH); time.sleep(10); shot("login-5-done")
 print("RESULT signed in, marker written:", (home / "claude-config" / ".brain-authed").exists())
 log = work / "claude.log"
 for l in (log.read_text(encoding="utf-8").splitlines() if log.exists() else []): print("CLAUDE", l[:700])
