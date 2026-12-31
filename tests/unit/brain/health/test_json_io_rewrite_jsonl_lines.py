@@ -45,6 +45,14 @@ def test_the_file_keeps_its_permission_bits(tmp_path: Path) -> None:
     assert stat.S_IMODE(path.stat().st_mode) == 0o640
 
 
+def test_an_append_to_a_read_only_log_writes_the_row(tmp_path: Path) -> None:
+    path = tmp_path / "x.jsonl"
+    path.write_bytes(b'{"a": 1}\n')
+    os.chmod(path, 0o400)
+    json_io.append_jsonl(path, {"a": 2})
+    assert path.read_bytes() == b'{"a": 1}\n' + json_io.encode_jsonl({"a": 2})
+
+
 def test_a_missing_file_is_not_created(tmp_path: Path) -> None:
     path = tmp_path / "gone.jsonl"
     assert rewrite_jsonl_lines(path, ['{"a": 1}']) is False
