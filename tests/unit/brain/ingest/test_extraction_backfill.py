@@ -953,7 +953,7 @@ def test_b8_no_lull_means_no_call(kestrel, monkeypatch) -> None:
     stub = _Stub()
     decisions, _ = _pass_with_a_later_job(persona, stub, monkeypatch, is_idle=lambda: False, slot_available=lambda: True)
     assert stub.prompts == []
-    assert decisions[0].action == "skip-no-lull"
+    assert [d.action for d in decisions if d.action != "init-cadence"] == ["skip-no-lull"]
 
 
 def test_b8_a_denied_slot_inside_run_is_skipped(kestrel, monkeypatch) -> None:

@@ -2822,6 +2822,8 @@ def _chat_handler(args: argparse.Namespace) -> int:
 
     persona_dir = get_persona_dir(args.persona)
     if args.no_bridge:
+        # #854: the job that compares learned patterns is the bridge's, so none runs here. They stay unchecked until a
+        # bridge runs.
         return _chat_direct_mode(args)
 
     # Bug B (2026-05-05 audit-3): we capture cmd_start's verified

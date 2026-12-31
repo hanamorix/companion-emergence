@@ -39,17 +39,18 @@ STOPPING_DATABASES = frozenset(
         "crystallizations.db",
         *WORKS_DB_RELATIVE_PATHS,
         "kindled_link/kindled_link.db",
+        "attunement/patterns.db",
         dev_constants.KNOWN_NAMES_DB_FILENAME,
     }
 )
 # The databases that can be rebuilt: damage in one refuses its opens and stops nothing (spec 2.3, 8.5, S79).
 REBUILDABLE_DATABASES = frozenset({"memory_activation_baseline.db"})
-# The databases of the six that sit one folder below the persona folder, as (folder, file).
+# The databases of these that sit one folder below the persona folder, as (folder, file).
 _SUBFOLDER_DATABASES = frozenset(tuple(name.split("/")) for name in STOPPING_DATABASES if "/" in name)
 
 
 def persona_dir_of(db_path: Path) -> Path:
-    """The persona folder a database path belongs to: its folder, or one above for the two that sit in a subfolder. Taken from
+    """The persona folder a database path belongs to: its folder, or one above for those that sit in a subfolder. Taken from
     the layout, not from what is there, so that it holds while ``memories.db`` is the missing file. A folder that lies directly
     in the folder of all kindled is always the kindled's own (build answer B27: a kindled may be named ``data``); elsewhere a
     folder that holds ``memories.db`` is one too."""

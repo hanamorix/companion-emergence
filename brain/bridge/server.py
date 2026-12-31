@@ -1596,6 +1596,15 @@ def build_app(
             except Exception:  # noqa: BLE001 — startup must not break on the bootstrap thread
                 logger.exception("floor bootstrap startup thread could not be started")
 
+        # #854: the first open of the pattern store moves an old pattern file in, here and not on a chat turn. Off the
+        # event loop: it can wait for the file's lock.
+        try:
+            from brain.attunement.store import read_learned_patterns
+
+            await asyncio.to_thread(read_learned_patterns, persona_dir)
+        except Exception as _exc:  # noqa: BLE001 - startup must not break on the pattern store
+            logger.warning("attunement pattern store not opened at start: %s", _exc)
+
         # S84: "bridge start" for the empty-session prune (no message seen yet
         # in this process). Captured here, on this thread, BEFORE the supervisor
         # thread starts and before `yield` lets any /session/new in, so every

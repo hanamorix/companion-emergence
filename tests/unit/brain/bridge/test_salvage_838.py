@@ -28,6 +28,8 @@ import pytest
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 from brain import dev_constants
+from brain.attunement import store as patterns
+from brain.attunement.schemas import LearnedPattern
 from brain.bridge import daemon, db_repair, stop_everything
 from brain.engines import dedup_sweep
 from brain.forgetting import graveyard
@@ -2127,7 +2129,7 @@ def test_a_sound_memories_db_passes(tmp_path, before_copy, after_copy, copy):
 
 
 def _make(folder: Path, name: str) -> Path:
-    """A database of one of the six kinds, as its own code makes it, with its side tables."""
+    """A database of one of the seven kinds, as its own code makes it, with its side tables."""
     path = folder / name
     if name == "memories.db":
         MemoryStore(path).close()
@@ -2141,15 +2143,20 @@ def _make(folder: Path, name: str) -> Path:
         WorksStore(path)
     elif name == "kindled_link.db":
         KindledLinkStore(path).close()
+    elif name == "patterns.db":  # with a row: its table has a generated column, which takes no value (#854)
+        with closing(sqlite3.connect(path)) as conn, conn:
+            patterns._setup_patterns_db(conn)
+            patterns._save(conn, LearnedPattern("p", "tone", "key", "text", 1, "immature", "", "", None, None, None, [], "1"))
     else:
         with closing(sqlite3.connect(path)) as conn, conn:
             known_names._ensure_tables(conn)
     return path
 
 
-@pytest.mark.large_grid(reason="S235: a sound database of each of the six kinds passes, with and without the copy", ids=12)
+@pytest.mark.large_grid(reason="S235: a sound database of each of the seven kinds passes, with and without the copy", ids=14)
 @pytest.mark.parametrize(
-    "name", ["memories.db", "hebbian.db", "crystallizations.db", "works.db", "known_names.db", "kindled_link.db"]
+    "name",
+    ["memories.db", "hebbian.db", "crystallizations.db", "works.db", "known_names.db", "kindled_link.db", "patterns.db"],
 )
 @pytest.mark.parametrize("copy", [True, False], ids=["copy", "no-copy"])
 def test_a_sound_database_of_each_kind_passes(tmp_path, name, copy):
@@ -2159,7 +2166,8 @@ def test_a_sound_database_of_each_kind_passes(tmp_path, name, copy):
     workdir = tmp_path / "work"
     workdir.mkdir()
 
-    assert sqlite_open.salvage_database(path, workdir) is not None
+    out = sqlite_open.salvage_database(path, workdir)
+    assert out is not None and sqlite_open.row_counts(out) == sqlite_open.row_counts(path)
 
 
 @pytest.mark.parametrize("copy", [True, False], ids=["copy", "no-copy"])

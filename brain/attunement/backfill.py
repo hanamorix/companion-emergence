@@ -20,6 +20,7 @@ from pathlib import Path
 from brain import dev_constants
 from brain.attunement.store import BufferTurn
 from brain.health.json_io import Recovery, iter_jsonl, json_bytes, read_json, write_json
+from brain.utils.file_ops import stat_path
 
 _log = logging.getLogger(__name__)
 _STATE_FILE = "backfill_state.json"
@@ -138,9 +139,11 @@ def _done_state(persona_dir: Path) -> dict | None:
     Stands in for a state that is lost (#838 B73): a pass over the history it already covered would count the same evidence
     again. No windows are recorded, so no feed line comes of it."""
     from brain.attunement.schemas import BackfillState
-    from brain.attunement.store import read_learned_patterns
+    from brain.attunement.store import _learned_patterns_path, read_learned_patterns
 
     if not read_learned_patterns(persona_dir):
+        if stat_path(_learned_patterns_path(persona_dir)) is not None:
+            raise OSError("the old pattern file is not moved into the database yet")  # it can hold patterns (#854)
         return None
     state =BackfillState(
         started_at=_now_iso_str(_datetime.now(UTC)),

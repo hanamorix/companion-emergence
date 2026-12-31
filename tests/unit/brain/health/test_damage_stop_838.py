@@ -455,6 +455,7 @@ def test_a_dry_run_under_a_note_writes_no_row_and_names_the_database(persona, _n
         pytest.param("personas/bob/data/works.db", "personas/bob", id="the-legacy-works-file"),
         pytest.param("personas/bob/kindled_link/kindled_link.db", "personas/bob", id="the-link-store"),
         pytest.param("personas/kindled_link/kindled_link.db", "personas/kindled_link", id="a-kindled-named-kindled_link"),
+        pytest.param("personas/bob/attunement/patterns.db", "personas/bob", id="the-pattern-store"),
     ],
 )
 def test_the_persona_folder_of_a_database(persona, database, folder):

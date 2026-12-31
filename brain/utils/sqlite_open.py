@@ -734,7 +734,7 @@ _INDEX_ONLY_ROW = re.compile(rf"{_ORDINARY_INDEX_ROW.pattern}|{_MALFORMED_SEARCH
 
 
 def _is_covered(db_path: Path) -> bool:
-    """True for a database of the persona folder that gets the first-open check: the six and the rebuildable ones."""
+    """True for a database of the persona folder that gets the first-open check: those whose damage stops the app and the rebuildable ones."""
     from brain.health import damage_note
 
     names = damage_note.STOPPING_DATABASES | damage_note.REBUILDABLE_DATABASES
@@ -825,9 +825,9 @@ def _mend_indexes(db_path: Path, found: BrainIntegrityError, timeout: float, liv
     another row, and the copy with the replay brings both back. The search indexes are always mended when nothing else is wrong.
 
     Accepted edges (build answers B42, B43, P4):
-    - when it was the index, the pair loses nothing (the replay), but the four databases without a change log lose what was
+    - when it was the index, the pair loses nothing (the replay), but the databases without a change log lose what was
       written since their last hourly copy (it stays 14 days in the kept file);
-    - where an index is mended (the four databases, the pair without a verified copy), a deleted row can be back, and other
+    - where an index is mended (those databases, the pair without a verified copy), a deleted row can be back, and other
       rows of the same lost page can be back at older values;
     - where the pair is repaired, a stale row that the app saved again before the damage was found keeps its old values,
       because the log holds them as the newest; and when the replay cannot run in full, the copy alone goes back with the
@@ -2875,6 +2875,7 @@ def _layout(conn: sqlite3.Connection) -> _Layout:
 def _app_layouts(name: str) -> tuple[_Layout, _Layout] | None:
     """The tables of the database ``name`` as this version's own code makes them: (those the database is for, without the
     columns its store adds to an older file; all that the app knows in the file). None for a file that is none of the app's."""
+    from brain.attunement import store as patterns
     from brain.kindled_link.store import ADDED_PEER_COLUMNS, KindledLinkStore
     from brain.memory import known_names
     from brain.memory.hebbian import HebbianMatrix
@@ -2902,6 +2903,8 @@ def _app_layouts(name: str) -> tuple[_Layout, _Layout] | None:
         setups, tables = (known_names._ensure_tables,), ("known_names",)
     elif name == "kindled_link.db":
         setups, added = (KindledLinkStore.layout_setup(memory),), {"peers": ADDED_PEER_COLUMNS}
+    elif name == "patterns.db":
+        setups, tables = (patterns._setup_patterns_db,), ("patterns",)
     else:
         return None
     with closing(sqlite3.connect(memory, factory=PrivateTextConnection)) as conn:
@@ -3707,7 +3710,9 @@ def _read_into(
         if "WITHOUT ROWID" in sql.upper():
             into(name, name, by_rowid=False)
         else:  # the rowid goes along: the search index and the emotion state go by it
-            into(name, name, columns="rowid, *")
+            # a generated column (patterns.db, #854) takes no value; `column_info` leaves it out
+            generated = any(row[6] in (2, 3) for row in dst.execute(f"PRAGMA table_xinfo({_quoted(name)})").fetchall())
+            into(name, name, columns=", ".join(["rowid", *map(_quoted, column_info(dst, name))]) if generated else "rowid, *")
     for name, sql in virtual.items():
         lowered = sql.lower()
         if "fts5vocab" in lowered or "content=" in lowered:  # a view of another index or table, with no rows of its own

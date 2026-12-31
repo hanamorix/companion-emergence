@@ -27,6 +27,7 @@ from brain.utils.sqlite_open import (
     first_open_is_due,
     is_lock_error,
     look_before_connect,
+    open_store_connection,
 )
 
 logger = logging.getLogger(__name__)
@@ -180,7 +181,10 @@ def walk_persona(persona_dir: Path) -> list[BrainAnomaly]:
     from brain.works.location import works_db_path
 
     works_name = works_db_path(persona_dir).relative_to(persona_dir).as_posix()
-    for db_name in ("memories.db", "hebbian.db", "crystallizations.db", works_name):
+    from brain.attunement.store import patterns_db_path
+
+    patterns_name = patterns_db_path(persona_dir).relative_to(persona_dir).as_posix()
+    for db_name in ("memories.db", "hebbian.db", "crystallizations.db", works_name, patterns_name):
         db_path = persona_dir / db_name
         try:
             if stat_path(db_path) is None:
@@ -198,6 +202,8 @@ def walk_persona(persona_dir: Path) -> list[BrainAnomaly]:
                 from brain.memory.hebbian import HebbianMatrix
 
                 HebbianMatrix(db_path=db_path).close()
+            elif db_name == patterns_name:
+                open_store_connection(db_path, caller="walk_persona", integrity_check=True).close()
             else:  # crystallizations.db
                 if db_name == "crystallizations.db":
                     from brain.soul.store import SoulStore

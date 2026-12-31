@@ -105,6 +105,7 @@ GATED_JOB_ORDER: tuple[str, ...] = (
     "weekly_selftune",
     "finalize",
     "initiate_review",
+    "attunement_same_pattern",  # learned patterns that mean the same are merged, a few at a time (#854)
     # The weekly backup zips (#838 spec 7.8, 7.9), then the hourly database copy (#838 spec 8.3), which is last.
     "weekly_backup",
     "db_copy",

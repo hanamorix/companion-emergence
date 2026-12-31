@@ -212,6 +212,7 @@ PERSONA_FILES: tuple[tuple[FileClass, tuple[str, ...]], ...] = (
             f"data/{WORKS_DB_FILENAME}",
             dev_constants.KNOWN_NAMES_DB_FILENAME,
             "kindled_link/kindled_link.db",
+            "attunement/patterns.db",
             "kindled_link/identity_ed25519.key",
             "self_model_state.json",
             "self_model_audit.json",

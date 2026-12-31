@@ -9,6 +9,7 @@ The Claude CLI call is mocked; we verify:
 """
 from __future__ import annotations
 
+from dataclasses import asdict
 from unittest.mock import patch
 
 import pytest
@@ -248,3 +249,55 @@ def test_detector_records_an_invalid_current_read_shape(buffer, tmp_path):
         run_detector(buffer_slice=buffer, reply_text="anything", persona_dir=tmp_path)
     (row,) = [_json.loads(line) for line in (tmp_path / PARSE_FAILURE_LOG).read_text(encoding="utf-8").splitlines()]
     assert row["site"] == "attunement" and row["raw"] == bad
+
+
+_QUOTE = {"quote": "just tired", "turn_id": "t2"}
+_GOOD = {"category": "tone", "canonical_key": "k", "description": "d", "evidence": [_QUOTE]}
+
+
+@pytest.mark.parametrize(
+    ("part", "tone", "keys", "addressed"),
+    [
+        pytest.param({"pattern_candidates": None}, "warm", [], ["p1"], id="candidates-null"),
+        pytest.param(
+            {"pattern_candidates": ["x", {**_GOOD, "evidence": [3, _QUOTE]}]},
+            "warm", ["k"], ["p1"], id="bad-items",
+        ),
+        pytest.param(
+            {"current_read": {"tone_label": None}, "pattern_candidates": [
+                {**_GOOD, "canonical_key": "gone", "evidence": None},
+                {**_GOOD, "canonical_key": None},
+                {**_GOOD, "description": None},
+                {**_GOOD, "evidence": [{**_QUOTE, "quote": None}]},
+                {**_GOOD, "category": "relational", "evidence": [_QUOTE, _QUOTE]},  # two quotes, one turn
+                _GOOD,
+            ]},
+            "unknown", ["k"], ["p1"], id="candidates-refused",
+        ),
+        pytest.param({"current_read": None}, "unknown", ["k"], ["p1"], id="read-null"),
+        pytest.param({"current_read": {"mood_valence": 10**400}}, "unknown", ["k"], ["p1"], id="mood-too-large"),
+        pytest.param(
+            {
+                "current_read": {"tone_label": "warm"} | dict.fromkeys(
+                    ["tone_justification", "cadence_label", "cadence_justification", "predicted_arc_shape", "mood_valence", "mood_intensity"]
+                ),
+                "addressed_pattern_ids": None,
+            },
+            "warm", ["k"], [], id="nulls",
+        ),
+    ],
+)
+def test_a_bad_part_of_a_reply_is_left_out_logged_and_the_rest_kept(buffer, tmp_path, part, tone, keys, addressed):
+    import json as _json
+
+    from brain.health.parse_failures import PARSE_FAILURE_LOG
+
+    reply = {"current_read": {"tone_label": "warm"}, "pattern_candidates": [_GOOD], "addressed_pattern_ids": ["p1"]}
+    with patch("brain.attunement.detector._call_haiku", return_value=_json.dumps({**reply, **part})):
+        output = run_detector(buffer_slice=buffer, reply_text="x", persona_dir=tmp_path)
+
+    assert output.current_read.tone_label == tone
+    assert "None" not in asdict(output.current_read).values()
+    assert [c.canonical_key for c in output.pattern_candidates] == keys
+    assert output.addressed_pattern_ids == addressed
+    assert len((tmp_path / PARSE_FAILURE_LOG).read_text(encoding="utf-8").splitlines()) == 1

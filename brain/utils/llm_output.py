@@ -40,21 +40,21 @@ def whole_text(text: str) -> str:
     return text.encode("utf-8", "replace").decode("utf-8")
 
 
-def _whole_texts(value: Any) -> Any:
+def whole_texts(value: Any) -> Any:
     """Parsed JSON with :func:`whole_text` applied to every text in it, however deep."""
     if isinstance(value, str):
         return whole_text(value)
     if isinstance(value, list):
-        return [_whole_texts(v) for v in value]
+        return [whole_texts(v) for v in value]
     if isinstance(value, dict):
-        return {whole_text(k): _whole_texts(v) for k, v in value.items()}
+        return {whole_text(k): whole_texts(v) for k, v in value.items()}
     return value
 
 
 def _loads_whole(text: str) -> Any:
     """``text`` as JSON, its texts whole. ValueError for anything unusable, an answer nested too deep included."""
     try:
-        return _whole_texts(json.loads(text, strict=False))  # models put real line breaks inside texts
+        return whole_texts(json.loads(text, strict=False))  # models put real line breaks inside texts
     except RecursionError:  # from either step, depending on the platform
         raise ValueError("the JSON object is nested too deep") from None
 

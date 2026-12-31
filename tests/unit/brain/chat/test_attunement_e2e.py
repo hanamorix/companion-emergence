@@ -8,7 +8,7 @@ Spec §16 standing verification gate — every subsequent task's commit must kee
 these tests green.
 
 Scenarios covered:
-  1. Happy path: substantive turn writes current_read.json + learned_patterns.jsonl
+  1. Happy path: substantive turn writes current_read.json + a learned pattern
   2. Both monologue + attunement pass-2s fire on same turn
   3. Ambient injection: seeded current_read.json appears in the next turn's system prompt
   4. Crystallisation: forming → known pattern emits a feed event
@@ -177,7 +177,7 @@ def test_attunement_pass2_writes_current_read_on_substantive_turn(tmp_path: Path
 
 
 def test_attunement_pass2_writes_learned_patterns_on_substantive_turn(tmp_path: Path):
-    """Substantive turn → pass-2 spawns, learned_patterns.jsonl appended."""
+    """Substantive turn → pass-2 spawns, the learned pattern is stored."""
     from brain.chat.tool_loop import run_tool_loop
     from brain.memory.hebbian import HebbianMatrix
     from brain.memory.store import MemoryStore
@@ -207,14 +207,12 @@ def test_attunement_pass2_writes_learned_patterns_on_substantive_turn(tmp_path: 
         store.close()
         hebbian.close()
 
-    learned_path = persona_dir / "attunement" / "learned_patterns.jsonl"
-    assert learned_path.exists(), "learned_patterns.jsonl not written"
-    lines = [ln for ln in learned_path.read_text().splitlines() if ln.strip()]
-    assert lines, "learned_patterns.jsonl is empty"
-    first = json.loads(lines[0])
-    assert first["canonical_key"] == "warm_engaged"
-    assert first["evidence_count"] == 1
-    assert first["maturity"] == "immature"
+    from brain.attunement.store import read_learned_patterns
+
+    (first,) = read_learned_patterns(persona_dir)
+    assert first.canonical_key == "warm_engaged"
+    assert first.evidence_count == 1
+    assert first.maturity == "immature"
 
 
 # ---------------------------------------------------------------------------
@@ -273,13 +271,13 @@ def test_both_pass2s_fire_on_same_turn(tmp_path: Path, monkeypatch):
     # Monologue pass-2: generate() called once.
     assert provider.generate_calls >= 1, "monologue pass-2 (generate) never fired"
 
-    # Attunement side-effects: current_read.json and learned_patterns.jsonl.
+    # Attunement side-effects: current_read.json and the learned pattern.
     assert (persona_dir / "attunement" / "current_read.json").exists(), (
         "current_read.json not written (attunement pass-2 missing)"
     )
-    assert (persona_dir / "attunement" / "learned_patterns.jsonl").exists(), (
-        "learned_patterns.jsonl not written (attunement pass-2 missing)"
-    )
+    from brain.attunement.store import read_learned_patterns
+
+    assert read_learned_patterns(persona_dir), "no learned pattern stored (attunement pass-2 missing)"
 
 
 # ---------------------------------------------------------------------------
@@ -362,7 +360,7 @@ def test_attunement_block_in_build_system_message(tmp_path: Path):
 # ---------------------------------------------------------------------------
 
 def _seed_forming_pattern(persona_dir: Path, canonical_key: str = "warm_engaged") -> str:
-    """Write a pattern at evidence_count=9, maturity='forming' to learned_patterns.jsonl.
+    """Store a pattern at evidence_count=9, maturity='forming'.
 
     Returns the pattern_id for assertion.
     """

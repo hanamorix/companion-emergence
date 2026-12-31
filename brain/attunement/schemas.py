@@ -46,6 +46,8 @@ class LearnedPattern:
     falsified_at: str | None
     examples: list[str]
     schema_version: str
+    # The id of the pattern this one was merged into (#854); such a row is left out of the normal read.
+    merged_into: str | None = None
 
     def __post_init__(self) -> None:
         if self.category not in _VALID_CATEGORIES:
@@ -76,10 +78,12 @@ class PatternCandidate:
     def __post_init__(self) -> None:
         if self.category not in _VALID_CATEGORIES:
             raise ValueError(f"invalid category: {self.category}")
+        if not self.canonical_key.strip() or not self.description.strip():
+            raise ValueError("canonical_key and description are required")
         if not self.evidence:
             raise ValueError("at least one evidence entry is required")
-        if self.category == "relational" and len(self.evidence) < 2:
-            raise ValueError("relational patterns require >=2 evidence entries")
+        if self.category == "relational" and len({e.turn_id for e in self.evidence}) < 2:
+            raise ValueError("relational patterns require evidence from >=2 turns")
 
 
 @dataclass(frozen=True)

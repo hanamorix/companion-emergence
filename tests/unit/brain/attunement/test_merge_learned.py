@@ -92,7 +92,7 @@ def test_rejected_candidate_logged_to_rejections_jsonl(tmp_path: Path) -> None:
     assert "key-1" in rejections_path.read_text()
 
 
-def test_evidence_examples_accumulate_capped_at_five(tmp_path: Path) -> None:
+def test_evidence_examples_accumulate_without_a_cap(tmp_path: Path) -> None:
     buffer = [_turn(f"t{i}", f"hello {i}") for i in range(7)]
     for i in range(7):
         merge_into_learned(
@@ -103,7 +103,7 @@ def test_evidence_examples_accumulate_capped_at_five(tmp_path: Path) -> None:
         )
     patterns = read_learned_patterns(tmp_path)
     assert len(patterns) == 1
-    assert len(patterns[0].examples) == 5  # truncated to cap
+    assert len(patterns[0].examples) == 7
 
 
 def test_new_pattern_examples_contains_evidence_quote(tmp_path: Path) -> None:
@@ -116,7 +116,6 @@ def test_new_pattern_examples_contains_evidence_quote(tmp_path: Path) -> None:
 
 
 def test_last_entry_per_id_wins_on_read(tmp_path: Path) -> None:
-    """Append-only with last-wins semantics — read filters older entries with same id."""
     buffer = [_turn("t1", "hello")]
     merge_into_learned(
         tmp_path,
@@ -130,9 +129,6 @@ def test_last_entry_per_id_wins_on_read(tmp_path: Path) -> None:
         buffer,
         now_iso="2026-05-31T12:00:00Z",
     )
-    # File has 2 lines but read returns 1 pattern with merged state
-    raw_lines = (tmp_path / "attunement" / "learned_patterns.jsonl").read_text().strip().split("\n")
-    assert len(raw_lines) == 2
     patterns = read_learned_patterns(tmp_path)
     assert len(patterns) == 1
     assert patterns[0].last_confirmed_at == "2026-05-31T12:00:00Z"

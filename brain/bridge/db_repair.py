@@ -1630,7 +1630,7 @@ def _swap_salvaged(
 
 
 def _noted(persona_dir: Path) -> list[str]:
-    """The databases to repair. A note that reads but does not say which is rebuilt by testing the six (spec 8.5); an
+    """The databases to repair. A note that reads but does not say which is rebuilt by testing them all (spec 8.5); an
     ``OSError`` on reading it is a failed attempt, the note left.
 
     Such a note is first made anew with no database in it, so that it carries the time of this repair; then, when the pair is
@@ -1743,7 +1743,7 @@ def _restore(
     with the comparison made of the files that lie in place at this attempt. A put-back writes no note; it gives ``aside``,
     the bridge's record.
 
-    The four databases without a change log say in their row what is not in the copy and where the damaged file is kept. As a
+    The databases without a change log say in their row what is not in the copy and where the damaged file is kept. As a
     rule that is about an hour of writes; after a step back to an older version, which makes no copies, it can be all that was
     written there until the first copy after the return (accepted, S15; B65, P4).
 
@@ -1814,7 +1814,7 @@ def _restore(
             detail += "; the changes recorded after it were made again"
         if found is not None:
             detail += _found_words(found)
-        if not pair and action is None:  # one of the four without a change log
+        if not pair and action is None:  # one of those without a change log
             detail += "; what was written after that time is not in it"
             where_kept = aside.last.get(db)  # that of an earlier attempt, when this one kept nothing
             if where_kept is not None and stat_path(where_kept) is not None:

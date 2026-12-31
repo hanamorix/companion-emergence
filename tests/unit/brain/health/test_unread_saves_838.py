@@ -13,11 +13,13 @@ import pytest
 from brain import attunement, dev_constants, forgetting, maker
 from brain.attunement import backfill
 from brain.engines import research_recovery
+from brain.health import question_notice
 from brain.ingest import buffer, extraction_backfill, ingest_utils
 from brain.initiate import presence_state
 from brain.maker import charge
 from brain.self_model import resolve, state
 from brain.self_model.gap import Gap
+from tests.unit.brain.attunement.test_move_old_patterns import _pattern, _write
 from tests.unit.brain.health.test_unreadable_838 import Locked, _rows
 
 NOW = datetime(2026, 1, 2, tzinfo=UTC)
@@ -152,3 +154,17 @@ def test_a_damaged_attunement_state_is_not_counted_again(tmp_path, monkeypatch):
 
     monkeypatch.setattr(attunement.store, "read_learned_patterns", lambda _persona: ["a pattern"])
     assert backfill.read_state_file(tmp_path)["status"] == "complete"
+
+
+def test_an_old_pattern_file_that_cannot_be_read_is_noted_and_keeps_the_backfill_state(tmp_path, locked):
+    """#854: no pattern shows until the file is in the database, which must not read as "nothing learned"."""
+    state, old = (tmp_path / "attunement" / name for name in ("backfill_state.json", "learned_patterns.jsonl"))
+    _write(tmp_path, _pattern("a"))
+    state.write_bytes(b"{")
+    locked.lock(old)
+    with pytest.raises(OSError):
+        backfill.read_state_file(tmp_path)
+    assert state.read_bytes() == b"{" and question_notice.noted(tmp_path) == [old]
+
+    locked.unlock()
+    assert backfill.read_state_file(tmp_path)["status"] == "complete" and not old.exists()
