@@ -71,7 +71,7 @@ When a memory's text in the database is damaged (not valid UTF-8), SQLite would 
 
 ## Which build is running, and which one was?
 
-The release version (`0.0.42`) stays the same for every build made between two releases. The build identity adds the commit: `0.0.42+g1a2b3c4d5e6f (main 12) (built 2026-12-24T01:02:03Z)`.
+The release version (`0.0.43`) stays the same for every build made between two releases. The build identity adds the commit: `0.0.43+g1a2b3c4d5e6f (main 12) (built 2026-12-24T01:02:03Z)`.
 
 - `.modified` after the commit means the brain's files differed from that commit when it was built, or, in a checkout, when the process started.
 - `+unknown` means the commit could not be found: a build made outside a git checkout, or a checkout where git is missing or took too long.

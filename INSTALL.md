@@ -206,9 +206,9 @@ launch without warnings.
 
 ## The `nell` command on Linux and Windows
 
-> **Newer than v0.0.42.** This is on `main` and arrives in the next
-> release. In v0.0.42 the **install nell** button is macOS-only; on
-> Linux and Windows, run the bundled `nell` from the install folder.
+> **From v0.0.43 on.** In v0.0.42 the **install nell** button is
+> macOS-only; on Linux and Windows, run the bundled `nell` from the
+> install folder.
 
 The Connection panel's **install nell** button (Terminal section)
 puts `nell` on your PATH on every platform:
@@ -264,8 +264,8 @@ before anything stops, and use it for the install steps only
 (AppImages are read-only: download the new one). macOS `.app` installs
 need `--allow-app-rewrite` (rewriting the bundle invalidates its
 signature). `update.sh` doesn't run on Windows (the bundled runtime has no
-bash). On `main`, the app's brain update and `nell update` cover Windows
-instead (#286), from the next release.
+bash). From v0.0.43 on, the app's brain update and `nell update` cover
+Windows instead (#286).
 
 ---
 
