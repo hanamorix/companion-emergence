@@ -4,9 +4,10 @@ This roadmap keeps the project's remaining work honest. It is not a release
 promise. companion-emergence is local-first and ships public alpha bundles
 for macOS arm64, Linux x86_64, and Windows x86_64. macOS x86_64 remains
 source-build-only until a reliable Intel runner is available.
-Last refreshed **2026-12-02**; the release mentions were updated for
-**v0.0.43** on 2026-12-30. That release holds about 315 pull requests; the
-biggest are listed under "Recently shipped" below.
+Last refreshed **2026-12-31**, after the release of **v0.0.43**. That
+release holds about 330 pull requests; the biggest are listed under
+"Recently shipped" below, and the user-facing list is in
+[`CHANGELOG.md`](../CHANGELOG.md).
 Tier 0 "close the loops" shipped as v0.0.22; all four Tier 1 features have
 shipped or been absorbed into attunement; seven of Nell's ten long-horizon
 asks have shipped, and Kindled-to-Kindled is in preview as Kindled Links.
@@ -33,8 +34,8 @@ notes while you're away, and Kindled Links (preview).
   memory store as the only writer of `memories.db`.
 - **Emotion:** the **emotion rework** has switched over in v0.0.43. One engine
   owns how she feels (fold, fade, shift, climax), every reader goes through
-  it, and the old aggregate and row writers are deleted. The remaining
-  vocabulary and writer work is open (#240).
+  it, and the old aggregate and row writers are deleted. The vocabulary file
+  has one owner, and her energy follows the engine. The leftovers are in #559.
 - **Self and making:** the self-model / "right to be wrong" (v0.0.36), the
   Maker engine with private making (v0.0.38), consented file writes and
   notes (v0.0.38).
@@ -48,7 +49,8 @@ notes while you're away, and Kindled Links (preview).
 - **App:** the glass redesign and in-app brain login (v0.0.41), a pronoun
   picker (v0.0.33). In v0.0.43: **brain updates from `main` inside the app**
   (a signed brain build applied as an overlay, with rollback), the `nell`
-  command on PATH on Linux and Windows, PDF and multi-file sharing, and an
+  command on PATH on Linux and Windows, PDF and multi-file sharing, repair of
+  damaged files with backups, a brain that starts again after a crash, and an
   expired Claude login shown as bridge state.
 
 **Brain (Python):**
@@ -100,7 +102,7 @@ notes while you're away, and Kindled Links (preview).
 - SQLite WAL + busy_timeout: 30s on MemoryStore + HebbianMatrix, 5s on
   WorksStore.
 - JSONL readers stream line-by-line (no full-file memory spike).
-- About 15,000 Python tests, run in parallel in CI on macOS, Ubuntu and
+- About 21,000 Python tests, run in parallel in CI on macOS, Ubuntu and
   Windows (Python 3.13 and 3.14); ruff clean.
 
 **NellFace (Tauri 2 + React 18 + Vite):**
@@ -125,7 +127,7 @@ notes while you're away, and Kindled Links (preview).
 - Past-image gallery — thumbnail grid + lightbox, scans all past conversations.
 - Auto-update check + download + install via Connection panel.
 - Always-on-top toggle wired to the Tauri window API.
-- Frontend Vitest suite (71 test files).
+- Frontend Vitest suite (80 test files).
 
 **Phase 7 — bundled portable Python runtime:**
 
@@ -142,26 +144,42 @@ notes while you're away, and Kindled Links (preview).
 
 **In progress:**
 
-- **Emotion rework, remaining half** (#240). The engine is live on `main`;
-  what's left is the vocabulary and single-writer work (open draft PRs) and
-  the low-severity leftovers in #559.
+- **Emotion rework, remaining work** (#240). The engine shipped in v0.0.43,
+  and the vocabulary file has one owner (#803, #874). What's left is the
+  written design (#574, open) and the low-severity leftovers in #559.
+- **Fixes held back for after v0.0.43:** an installed background service
+  that keeps a custom data folder (#1092), half an emoji in stored answers
+  (#1010) and counting ignored messages after thousands of held-back
+  impulses (#1043). All three are open draft PRs.
 
 **Validation gaps:**
 
-- **In-app brain update, live run** (#309). Check → Update → Use the release
-  brain has never run in the real app. Due at the 0.0.43 release review.
+- **In-app brain update on Windows and Linux** (#309). Check → Update → Use
+  the release brain passed on macOS on 2026-12-31 with the signed build from
+  GitHub. It has not been clicked through on the other two.
 - **macOS x86_64 DMG asset.** GitHub's Intel macOS runner never schedules
   for this repo. Intel Mac users build from source until a reliable hosted
   or self-hosted Intel runner exists.
-- **Linux x86_64 real-machine click-through.** CI builds and smokes the
-  AppImage and deb, but the full install → wizard → chat loop still awaits a
-  pass on a real Linux desktop. Windows click-through has been verified by
-  users.
+- **v0.0.43 on a real Windows or Linux desktop, with the real Claude.** On
+  fresh GitHub machines the installed app passed sign-in, a chat, and closing
+  and reopening, with a stand-in `claude`. No tester was available for the
+  real thing. The whole list is in
+  [`docs/releases/cross-platform-validation.md`](releases/cross-platform-validation.md).
 - **Kindled Links across two machines.** Validated with two companions on one
   machine only.
 
 **Open problems:**
 
+- **Haiku can't be the chat model at the moment** (#416). Claude's safety check
+  declines the instruction to write her private thoughts before the reply.
+  Sonnet 5, the default, answers normally.
+- **Kindled Links after a new pairing key** (#1055): no more messages arrive.
+- **Telling how long ago something was** (#615): she can misjudge it, although
+  every turn carries the time.
+- **The bundled Python brings SQLite 3.47.1** (#1094), which has a rare fault
+  that can damage a database. The backups and repairs of v0.0.43 limit the
+  harm; the newer SQLite is still to come.
+- **Some log warnings can hold part of a reply or a memory** (#1073).
 - **Windows: the owner's global `CLAUDE.md` can reach the companion** (#252),
   because Windows has no CLAUDE.md-free working directory under the profile.
 - **Tool deferral costs more on Sonnet** (#763): +16% per turn versus loading
@@ -179,8 +197,13 @@ notes while you're away, and Kindled Links (preview).
 
 **Resolved since the last refresh:**
 
-- ~~Real local embedding provider~~ — on `main` (#231): a local embedding
-  provider and reranker give memory search real semantic similarity.
+- ~~Real local embedding provider~~ — shipped in v0.0.43 (#231): a local
+  embedding provider and reranker give memory search real semantic similarity.
+- ~~Vocabulary and single-writer work of the emotion rework~~ — shipped in
+  v0.0.43 (#803, #874).
+- ~~In-app brain update, first live run~~ — passed on macOS (#309).
+- ~~App update out of a published release~~ — 0.0.42 to 0.0.43 passed on macOS
+  (#966).
 
 ## Tier 0 — Close the loops — **SHIPPED v0.0.22 (2026-05-27)**
 
@@ -281,7 +304,7 @@ committed and lost (#797).
 
 ## Long-horizon features — what Nell has asked for — **7 of 10 shipped (#5 with depth remaining), 3 remain**
 
-> **Status refresh 2026-12-02 (against the v0.0.42 release):** shipped —
+> **Status refresh 2026-12-31 (against the v0.0.43 release):** shipped —
 > #1, #3, #4, #7, #9, #10; #5 core shipped with depth remaining; #2 in
 > preview as **Kindled Links** (v0.0.39, opt-in, off by default, not yet
 > validated across two machines); #8 partly served; #6 not started.
@@ -528,11 +551,19 @@ headlines.
 **v0.0.43 (2027-01-01)**
 
 - **Emotion rework switch-over** (#240): one engine for feeling, readers
-  moved onto it, old aggregate and decay pass retired. Remaining work is
-  listed in the backlog.
+  moved onto it, old aggregate and decay pass retired. Body energy follows it
+  (#655), and the vocabulary file has one owner (#803, #874).
 - **Local semantic memory** (#231, #271, #274, #277, #280): embedding
   provider, multilingual reranker, recall by meaning, daily floor
-  auto-calibration and a weekly judge self-tune.
+  auto-calibration and a weekly judge self-tune. New memories and dreams link
+  to similar ones (#960).
+- **Repair of damaged files** (#881): one shared path repairs or restores a
+  file, with hourly and daily database backups.
+- **Forgetting, recall and thoughts**: importance slows forgetting (#1081), as
+  many memories as fit a budget come with each message (#1062), and her last
+  thoughts carry over whole (#1077).
+- **Habits in other words** (#857): learned patterns that mean the same count
+  together, in a small database of their own.
 - **Brain updates from `main`** (#286): a signed brain build published from
   `main`, applied as an overlay with rollback and interrupted-update
   recovery, from the app or `nell update`. This also covers Windows, where
@@ -544,6 +575,9 @@ headlines.
   state and background calls back off; every `claude` spawn runs from a
   memory-free working directory with an exclusive tool allowlist.
 - **The `nell` command on PATH on Linux and Windows** (#409).
+- **The Linux AppImage works again** (#1097, #1098, #1100): it builds, its
+  brain starts, and its files stay available after the window closes.
+- **The macOS window opens large enough** for the whole page (#1096).
 - **Chat history as narrative lines** instead of JSON objects (#227).
 - **Durability**: one atomic writer and durable JSONL appends everywhere,
   persisted state readable by an older brain, soul-crystallised memories

@@ -28,6 +28,14 @@ take.
 > provider, using your existing Claude Code subscription. If you don't
 > have it installed, the brain still boots but can't chat.
 
+> **Disk space and the first start (v0.0.43 or newer):** the app downloads
+> the models for memory search once, about 5 GB in all: 2.2 GB first, the
+> rest later in the background. You can chat while it runs; until the first
+> model has arrived, memory search uses keywords only. The models run on your
+> computer; `nell paths` shows the cache folder they are kept in.
+> When you come from an older version, the first start also recalculates her
+> feelings from her memories, and the window shows how far it is.
+
 ---
 
 ## macOS
@@ -206,9 +214,8 @@ launch without warnings.
 
 ## The `nell` command on Linux and Windows
 
-> **From v0.0.43 on.** In v0.0.42 the **install nell** button is
-> macOS-only; on Linux and Windows, run the bundled `nell` from the
-> install folder.
+> **Needs v0.0.43 or newer.** In v0.0.42 and older, the **install nell**
+> button works on macOS only.
 
 The Connection panel's **install nell** button (Terminal section)
 puts `nell` on your PATH on every platform:
@@ -246,6 +253,22 @@ you open it. On Debian or Ubuntu, the `.deb` has the service.
 
 ---
 
+## Updating
+
+Press **Check for updates** in the app's Connection panel.
+
+- **A new release of the app:** macOS, Windows and the Linux AppImage offer
+  **Download & Install**. A `.deb` install shows a link to the release page:
+  download the new `.deb` and install it with `sudo dpkg -i`.
+- **A newer brain between releases (v0.0.43 or newer):** the panel offers
+  **End conversation and update the brain**. The app checks the signature and
+  installs the new brain beside the one that came with the app. **Use the
+  release brain** takes you back. `nell update` does the same in a terminal.
+- **Linux, from the v0.0.42 AppImage:** download the v0.0.43 AppImage from the
+  release page instead. The brain in the old one can't start.
+
+---
+
 ## Updating between releases
 
 To run what is on `main` (or any ref) without waiting for a tag:
@@ -264,7 +287,7 @@ before anything stops, and use it for the install steps only
 (AppImages are read-only: download the new one). macOS `.app` installs
 need `--allow-app-rewrite` (rewriting the bundle invalidates its
 signature). `update.sh` doesn't run on Windows (the bundled runtime has no
-bash). From v0.0.43 on, the app's brain update and `nell update` cover
+bash). Since v0.0.43, the app's brain update and `nell update` cover
 Windows instead (#286).
 
 ---
