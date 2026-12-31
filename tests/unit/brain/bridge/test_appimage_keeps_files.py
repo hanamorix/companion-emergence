@@ -59,6 +59,7 @@ def test_the_brain_holds_the_launchers_pipe_after_the_app_is_gone(tmp_path, monk
     assert not _mount_would_stay(write), "the files go away with the brain"
 
 
+@pytest.mark.no_base_failure(reason="guard: outside an AppImage nothing may change, so this passes on the old code too (#1099)")
 def test_outside_an_appimage_nothing_is_passed_on(tmp_path, monkeypatch, launcher_pipe):
     read, write = launcher_pipe
     monkeypatch.delenv("APPIMAGE", raising=False)
