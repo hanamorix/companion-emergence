@@ -15,6 +15,7 @@ what each release has to clear.
 > - **The first start takes longer.** The app recalculates her feelings from her memories once, and shows how far it is.
 > - **It downloads its memory search models once**, about 5 GB in all: 2.2 GB first, the rest later in the background. Until the first has arrived, memory search uses keywords only. The models run on your computer. Now and then Claude checks a few of the results, to keep the search well tuned.
 > - **Your settings file changes its format.** `tunables.json` becomes `tunables.toml`, with a description above each setting. What you changed is carried over, and the old file is kept.
+> - **On Linux with the 0.0.42 AppImage:** her brain can't start there, so download the 0.0.43 AppImage from the release page and open that one.
 
 ### Added
 - **Memory by meaning.** She used to find a memory only when the words matched. Now a search also finds what is close in meaning, in many languages, and keyword search always runs beside it. She also keeps a list of names she knows, so a name mentioned in passing isn't missed.
@@ -54,7 +55,7 @@ what each release has to clear.
 - **Her cards come back after a reload:** messages of hers you haven't answered, for a day, and changes to her voice file you haven't decided on. A voice change is now shown and applied whole, and a "no" stays a no.
 - **The chat's text box and the buttons on her cards stay in the window**, however much is shown above them.
 - **On macOS the app opens large enough** to show the whole chat, the notices at the bottom and the setup buttons. They were cut off until you enlarged the window.
-- **On Linux, the brain starts from the AppImage.** In the 0.0.42 AppImage it couldn't, so she never answered.
+- **On Linux, the brain starts from the AppImage and keeps working after you close and reopen the window.** In the 0.0.42 AppImage it couldn't start, so she never answered.
 - **Less memory use.** Background work and memory search could use up all the RAM of a small computer.
 - **A clock that ran ahead no longer stops her** for days or months after it is put right, and a long break fades the links between her memories by a week at most.
 - **Ollama:** tools and replies work in the app's chat again, and she is told the time.
