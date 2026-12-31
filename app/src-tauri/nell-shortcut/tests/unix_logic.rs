@@ -274,3 +274,40 @@ fn shim_reports_a_missing_appimage_with_exit_127() {
     let stderr = String::from_utf8_lossy(&out.stderr).to_string();
     assert!(stderr.contains("gone.AppImage"), "{stderr}");
 }
+
+// ------------------------------------------------------------ #412: programs the app itself starts
+
+#[test]
+fn a_program_the_app_starts_does_not_inherit_the_appimages_own_folders() {
+    // What AppRun really set in the 0.0.43 build, trailing colons included.
+    let env = vars(&[
+        ("APPDIR", "/tmp/.mount_X"),
+        ("APPIMAGE", "/home/u/CE.AppImage"),
+        ("PYTHONHOME", "/tmp/.mount_X/usr/"),
+        ("PYTHONPATH", "/tmp/.mount_X/usr/share/pyshared/:"),
+        ("LD_LIBRARY_PATH", "/tmp/.mount_X/usr/lib/:/tmp/.mount_X/lib/:"),
+        ("PATH", "/tmp/.mount_X/usr/bin/:/usr/bin"),
+        ("HOME", "/home/u"),
+    ]);
+    let mut cmd = std::process::Command::new("nell");
+    leave_appimage_with(&mut cmd, &env);
+    let got: BTreeMap<String, Option<String>> = cmd
+        .get_envs()
+        .map(|(k, v)| (k.to_string_lossy().into_owned(), v.map(|s| s.to_string_lossy().into_owned())))
+        .collect();
+    let mut want: BTreeMap<String, Option<String>> = BTreeMap::new();
+    want.insert("PYTHONHOME".into(), None);
+    want.insert("PYTHONPATH".into(), Some(String::new()));
+    want.insert("LD_LIBRARY_PATH".into(), Some(String::new()));
+    // APPDIR and APPIMAGE stay: `nell service install` needs them to refuse a temporary folder (#411).
+    // PATH stays: each caller sets its own, and the packed xdg-open is found through it (#944).
+    assert_eq!(got, want);
+}
+
+#[test]
+fn outside_an_appimage_a_program_keeps_the_whole_environment() {
+    let env = vars(&[("PYTHONHOME", "/opt/py"), ("LD_LIBRARY_PATH", "/opt/lib"), ("APPDIR", "/")]);
+    let mut cmd = std::process::Command::new("nell");
+    leave_appimage_with(&mut cmd, &env);
+    assert_eq!(cmd.get_envs().count(), 0);
+}
