@@ -11,7 +11,7 @@
  *     {type: "reply_chunk", text}
  *     {type: "done", session_id, turn, duration_ms, metadata, at}
  *   on error:
- *     {type: "error", code, detail?, model?, done: true}   (model: only with code "model_unavailable")
+ *     {type: "error", code, detail?, model?, done: true}   (model: with codes "model_unavailable" and "reply_declined")
  */
 
 import { getBridgeCredentials, resetBridgeCredentialCache } from "./bridge";

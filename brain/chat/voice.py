@@ -39,6 +39,11 @@ logger = logging.getLogger(__name__)
 # Text externalized to prompt_strings.toml [chat.voice] (issue #129 stage 1).
 DEFAULT_VOICE_TEMPLATE = prompt_strings.register("chat.voice.default_template")
 
+_THOUGHT_TOOL = re.compile(r"(?<![a-z0-9])(?:record|recall)_monologue(?![a-z0-9])", re.IGNORECASE)
+#: A line that starts a piece of its own: a list item, a heading or a paragraph with a bold label ("**The hard rule.** ...").
+_OWN_PIECE = re.compile(r"[ \t]*(?:[-*+•]|\d+[.)])[ \t]|#{1,6}[ \t]|\*\*[^*\n]+[.:]\*\*")
+_SENTENCE_END = re.compile(r"(?<=[.!?])(?=\s)|(?<=\n)")
+
 _NAME = "voice.md"
 #: What a salvage removes: NUL bytes, and the bytes that are not UTF-8 (as ``surrogateescape`` decodes them, one each).
 _UNREADABLE = re.compile("[\x00\udc80-\udcff]+")
@@ -72,6 +77,34 @@ def load_voice(persona_dir: Path, name: str = _NAME) -> tuple[str, BrainAnomaly 
     if res.anomaly is not None:
         _tell_the_user(persona_dir, name, res.anomaly)
     return res.data, res.anomaly
+
+
+def without_thought_request(voice_md: str) -> str:
+    """``voice_md`` without the paragraphs and list items that name a tool of her private thoughts, for a model that declines
+    to write out its thinking (#416). Such a model has neither tool, and it refuses the reply when the text asks for them, in
+    the starter text's words or in the user's own. For the prompt only: the file is the persona's own and stays as it is.
+
+    A piece that is more than a third of the text (a file written without blank lines) loses only the sentences that name a
+    tool: a persona without its voice is worse than a reply that is refused, which the window explains."""
+    pieces: list[list[str]] = []  # a run of blank lines is a piece too
+    for line in voice_md.splitlines(keepends=True):
+        if pieces and bool(line.strip()) == bool(pieces[-1][0].strip()) and not _OWN_PIECE.match(line):
+            pieces[-1].append(line)
+        else:
+            pieces.append([line])
+    kept: list[str] = []
+    dropped = False
+    for piece in map("".join, pieces):
+        if _THOUGHT_TOOL.search(piece):
+            if len(piece) * 3 > len(voice_md):
+                kept.append("".join(x for x in _SENTENCE_END.split(piece) if not _THOUGHT_TOOL.search(x)))
+            else:
+                dropped = True
+            continue
+        if not (dropped and not piece.strip() and not (kept and kept[-1].strip())):  # one gap is left, not two
+            kept.append(piece)
+        dropped = False
+    return "".join(kept)
 
 
 def _default(persona_dir: Path, name: str) -> str:

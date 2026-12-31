@@ -23,6 +23,7 @@ from typing import TYPE_CHECKING
 from brain import prompt_strings
 from brain.chat.monologue_prompts import build_monologue_frame, build_reply_frame
 from brain.chat.tool_inventory import build_tool_inventory
+from brain.chat.voice import without_thought_request
 from brain.dev_constants import (
     MONOLOGUE_UNRETRIEVED_TYPES,
     RECALL_BUDGET_LONGEST_MULTIPLE,
@@ -82,7 +83,11 @@ AS_NELL_PREAMBLE = prompt_strings.register("chat.prompt.preamble")
 
 AS_NELL_PREAMBLE_WITH_USER = prompt_strings.register("chat.prompt.preamble_with_user")
 
-_HARNESS_FENCE = prompt_strings.register("chat.prompt.harness_fence")
+_HARNESS_FENCE_TEMPLATE = prompt_strings.register("chat.prompt.harness_fence")
+_HARNESS_FENCE = _HARNESS_FENCE_TEMPLATE.replace(
+    "{not_in_thoughts}", prompt_strings.register("chat.prompt.harness_fence_not_in_thoughts")
+)
+_HARNESS_FENCE_NO_THOUGHTS = _HARNESS_FENCE_TEMPLATE.replace("{not_in_thoughts}", "")
 
 _EPISTEMIC_INSTRUCTION = prompt_strings.register("chat.prompt.epistemic_instruction")
 
@@ -360,7 +365,9 @@ def build_system_message(
 # ---------------------------------------------------------------------------
 
 
-def build_static_system_message(persona_dir: Path, *, voice_md: str, tool_prefix: str = "") -> str:
+def build_static_system_message(
+    persona_dir: Path, *, voice_md: str, tool_prefix: str = "", thoughts: bool = True
+) -> str:
     """The frozen system-prompt-file content: preamble + voice.md + epistemic +
     the inner-monologue frame.
 
@@ -376,6 +383,9 @@ def build_static_system_message(persona_dir: Path, *, voice_md: str, tool_prefix
     monologue records after the reply instead of before it. The only thing that
     busts this block is the user editing voice.md (or changing user_name), both
     rare and expected.
+
+    ``thoughts=False`` is for a model that declines to write out its thinking (#416): nothing here then asks for a
+    monologue or names its tools. It depends on the model only, so the block stays byte-stable.
     """
     persona_name = persona_dir.name
     user_name = _load_user_name(persona_dir)
@@ -388,6 +398,8 @@ def build_static_system_message(persona_dir: Path, *, voice_md: str, tool_prefix
     else:
         parts.append(AS_NELL_PREAMBLE.format(persona_name=persona_name))
 
+    if not thoughts:
+        voice_md = without_thought_request(voice_md)
     if voice_md.strip():
         # voice.md keeps plain tool names on disk; the prefix goes in here (#417).
         parts.append(prefix_tool_names(voice_md.strip(), tool_prefix))
@@ -398,13 +410,15 @@ def build_static_system_message(persona_dir: Path, *, voice_md: str, tool_prefix
     # environment injects on top of her real context (skill catalogues, agent-type
     # lists, "superpowers", copied CLAUDE.md, mode banners). Static text → stays in
     # the frozen prefix, byte-stable for caching. See the caveman/skill-leak work.
-    parts.append(_HARNESS_FENCE)
+    parts.append(_HARNESS_FENCE if thoughts else _HARNESS_FENCE_NO_THOUGHTS)
 
     # The toolset, derived from the registry rather than hand-written into
     # voice.md. Static text → frozen prefix, byte-stable for caching, same as
     # the fence above. This is what reaches EXISTING personas: their voice.md is
     # a frozen copy taken at creation and the framework never edits it (#69).
-    parts.append(build_tool_inventory(persona_name, tool_prefix=tool_prefix))
+    parts.append(build_tool_inventory(persona_name, tool_prefix=tool_prefix, thoughts=thoughts))
+    if not thoughts:
+        return "\n\n".join(parts)
 
     # Inner-monologue framing ("record_monologue FIRST, then reply") lives in the
     # FROZEN prefix, not the volatile tail: a "do this before composing" directive
@@ -435,6 +449,7 @@ def build_volatile_context(
     user_input: str | None = None,
     reply_to_audit_id: str | None = None,
     tool_prefix: str = "",
+    thoughts: bool = True,
 ) -> str:
     """The per-turn volatile chunk, positioned in the stdin tail (Option A+).
 
@@ -572,7 +587,11 @@ def build_volatile_context(
     parts.append(_build_ambient_clock_block())
 
     # 9. Reply framing — genuinely last in the assembled stdin prompt.
-    parts.append(build_reply_frame(persona_name=persona_name, user_name=user_name or "the user", tool_prefix=tool_prefix))
+    parts.append(
+        build_reply_frame(
+            persona_name=persona_name, user_name=user_name or "the user", tool_prefix=tool_prefix, thoughts=thoughts
+        )
+    )
 
     return "\n\n".join(parts)
 

@@ -23,6 +23,12 @@ def tool_prefix_of(provider: object) -> str:
     return getattr(provider, "tool_name_prefix", "")
 
 
+def asks_for_thoughts_of(provider: object) -> bool:
+    """Is this provider's model asked for the companion's private thoughts (``LLMProvider.asks_for_thoughts``, #416)? Yes for
+    a duck-typed provider that does not say. A wrapper must forward it, as with the prefix."""
+    return getattr(provider, "asks_for_thoughts", True)
+
+
 def fill_tool_prefix(text: str, prefix: str) -> str:
     return text.replace(TOOL_PREFIX_SLOT, prefix)
 

@@ -51,7 +51,7 @@ from brain.memory.hebbian import HebbianMatrix
 from brain.memory.store import MemoryStore
 from brain.monologue.ambient import remember_turn
 from brain.soul.store import SoulStore
-from brain.tools.naming import tool_prefix_of
+from brain.tools.naming import asks_for_thoughts_of, tool_prefix_of
 from brain.utils.file_lock import file_lock
 from brain.utils.time import lenient_utc
 
@@ -258,6 +258,8 @@ def _respond_inner(
 
     # What this backend calls a brain tool, put into every text below as it is built (#417).
     tool_prefix = tool_prefix_of(provider)
+    # Read once, so every text of this turn agrees: some models refuse a call that asks for private thoughts (#416).
+    thoughts = asks_for_thoughts_of(provider)
 
     # 4. Soul store
     soul_db = persona_dir / "crystallizations.db"
@@ -278,11 +280,14 @@ def _respond_inner(
         # surfaced file path line (that lands only on the outgoing user message
         # below), so a file-send turn's volatile content is equivalent to the
         # same text without a file (C14).
-        system_msg = build_static_system_message(persona_dir, voice_md=voice_md, tool_prefix=tool_prefix)
+        system_msg = build_static_system_message(
+            persona_dir, voice_md=voice_md, tool_prefix=tool_prefix, thoughts=thoughts
+        )
         volatile_suffix: str | None = build_volatile_context(
             persona_dir,
             voice_md=voice_md,
             tool_prefix=tool_prefix,
+            thoughts=thoughts,
             daemon_state=daemon_state,
             soul_store=soul_store,
             store=store,
@@ -369,7 +374,9 @@ def _respond_inner(
         logger.warning("salience/recruitment failed; using full tool suite", exc_info=True)
         signal = None
         allowed = None
-    tools = build_tools_list(companion_name=persona_dir.name, allowed=allowed, tool_prefix=tool_prefix)
+    tools = build_tools_list(
+        companion_name=persona_dir.name, allowed=allowed, tool_prefix=tool_prefix, thoughts=thoughts
+    )
 
     # Per-call provider options carrying the Option A+ volatile suffix. On text/
     # stream turns this threads the per-turn context to the provider so it lands

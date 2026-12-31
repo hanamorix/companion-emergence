@@ -31,7 +31,7 @@ import time
 import unicodedata
 import uuid
 from abc import ABC, abstractmethod
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -39,7 +39,7 @@ from typing import Any
 import httpx
 
 from brain import tunables
-from brain.bridge import cli_throttle, model_error, provider_auth, shutdown_progress
+from brain.bridge import cli_throttle, model_error, provider_auth, refusal, shutdown_progress
 from brain.bridge.call_counter import count_model_start
 from brain.bridge.chat import (
     ChatMessage,
@@ -50,7 +50,7 @@ from brain.bridge.chat import (
     TextDelta,
     ToolCall,
 )
-from brain.bridge.model_tier import TIER_INTERACTIVE_CHAT, model_for_tier
+from brain.bridge.model_tier import TIER_INTERACTIVE_CHAT, model_for_tier, takes_thoughts
 from brain.bridge.usage_log import log_usage
 from brain.health.json_io import append_jsonl, dry_kwargs
 from brain.utils.time import format_local, parse_iso_utc
@@ -616,17 +616,30 @@ def _note_tools_flag_rejected(stderr: str) -> None:
     logger.warning("claude rejected --tools; falling back for this process (disallow list only)")
 
 
-def _apply_lean_flags(cmd: list[str], *, builtins: tuple[str, ...] = _NO_BUILTIN_TOOLS) -> None:
+def _split_brain_tools(model: str) -> tuple[list[str], list[str]]:
+    """(the brain tools ``model`` may use, the ones the CLI has to take away), by their CLI names. A model that declines to
+    write out its thinking gets no monologue tools: their descriptions alone ask for it (#416)."""
+    from brain.tools import MONOLOGUE_TOOLS, NELL_TOOL_NAMES  # local import: avoids a circular one
+
+    off = () if takes_thoughts(model) else MONOLOGUE_TOOLS
+    prefix = ClaudeCliProvider.tool_name_prefix
+    return [f"{prefix}{n}" for n in NELL_TOOL_NAMES if n not in off], [f"{prefix}{n}" for n in off]
+
+
+def _apply_lean_flags(
+    cmd: list[str], *, builtins: tuple[str, ...] = _NO_BUILTIN_TOOLS, also_off: Sequence[str] = ()
+) -> None:
     """Apply the tool posture (#329): the exclusive --tools=<builtins> allowlist
     (when the CLI supports it), the disallow list, and --strict-mcp-config.
 
     Defaults to NO built-ins, so a new call site fails closed; chat sites pass
     _CHAT_BUILTIN_TOOLS. The equals form keeps an empty list as one non-empty
     argv element ("--tools="), never a bare "" that Windows quoting could drop.
+    ``also_off`` names brain tools to take away for this call.
     """
     if _cli_supports_tools_flag():
         cmd.append(f"--tools={','.join(builtins)}")
-    cmd.extend(["--disallowedTools", *_BUILTIN_TOOLS_DISALLOWED])
+    cmd.extend(["--disallowedTools", *_BUILTIN_TOOLS_DISALLOWED, *also_off])
     cmd.append("--strict-mcp-config")
 
 
@@ -720,6 +733,9 @@ class LLMProvider(ABC):
     # What this backend calls a brain tool: prepended to the bare name wherever text the model
     # reads names one (brain.tools.naming, #417). Empty where tools are passed in by name.
     tool_name_prefix: str = ""
+
+    # May the chat prompt ask this backend for the companion's private thoughts? Some Claude models refuse such a call (#416).
+    asks_for_thoughts: bool = True
 
     @abstractmethod
     def generate(self, prompt: str, *, system: str | None = None) -> str:
@@ -875,12 +891,23 @@ def _argv_model(cmd: list[str]) -> str | None:
         return None
 
 
+def _error_code_in_frame(frame: dict) -> str | None:
+    code = frame.get("error")
+    return code if isinstance(code, str) and _ERROR_CODE_SHAPE.fullmatch(code) else None
+
+
 def _assistant_error_code(stdout: str) -> str | None:
     """The top-level ``error`` code of the LAST assistant frame in an NDJSON stdout that has one (#448).
+    ``model_not_found`` sits on that frame, not on the result frame."""
+    return _last_in_assistant_frames(stdout, _error_code_in_frame)
 
-    ``model_not_found`` sits on that frame, not on the result frame. Never raises: stdout can hold lines
-    that are hostile to ``json.loads`` (a 5000-digit run raises ValueError, deep nesting RecursionError), and
-    this runs inside the failure path, where an escape would replace the real CLI failure with a crash.
+
+def _last_in_assistant_frames(stdout: str, read: Callable[[dict], str | None]) -> str | None:
+    """What ``read`` finds in the LAST assistant frame of an NDJSON stdout where it finds something.
+
+    Never raises: stdout can hold lines that are hostile to ``json.loads`` (a 5000-digit run raises ValueError,
+    deep nesting RecursionError), and this runs inside the failure path, where an escape would replace the real
+    CLI failure with a crash.
     """
     found: str | None = None
     try:
@@ -893,9 +920,7 @@ def _assistant_error_code(stdout: str) -> str | None:
                 continue
             if not isinstance(obj, dict) or obj.get("type") != "assistant":
                 continue
-            code = obj.get("error")
-            if isinstance(code, str) and _ERROR_CODE_SHAPE.fullmatch(code):
-                found = code
+            found = read(obj) or found
     except Exception:  # noqa: BLE001 - the failure path must never raise from a scan
         return found
     return found
@@ -940,7 +965,12 @@ def _is_over_budget_frame(frame: dict) -> bool:
 
 
 def _cli_error_detail(
-    payload: dict, *, error_code: str | None = None, model: str | None = None, stdout: str | None = None
+    payload: dict,
+    *,
+    error_code: str | None = None,
+    model: str | None = None,
+    stdout: str | None = None,
+    refusal_category: str | None = None,
 ) -> str | None:
     """Detail for a result frame that reports failure, or None if it is fine.
 
@@ -958,6 +988,8 @@ def _cli_error_detail(
     ``model_not_found`` code via ``error_code``) gets those signals as a prefix; a detail classified as a model
     rejection also gets ``model=<id the subprocess ran with>``. Frames with any other status are unchanged.
     ``stdout`` (blocking paths) is scanned for the assistant frame's code, only when the frame is a failure.
+    #416: a refused reply gets ``refusal=<category>; model=<id>; `` in front (``brain.bridge.refusal``); the category
+    comes from the assistant frame too (``refusal_category`` from the streaming loop, else ``stdout``).
     """
     if not payload.get("is_error"):
         provider_auth.note_cli_success()  # #246: a clean frame is the recovery signal
@@ -969,6 +1001,9 @@ def _cli_error_detail(
     if error_code is None and stdout:
         error_code = _assistant_error_code(stdout)
     detail = _with_model_token(_failure_tokens(payload.get("api_error_status"), error_code) + detail, model)
+    if refusal_category is None and stdout:
+        refusal_category = _last_in_assistant_frames(stdout, refusal.category_in_frame)
+    detail = refusal.token(payload, refusal_category, model) + detail
     # #246: every is_error frame on every path passes through here — the one place
     # an auth-expired text can be classified without enumerating raise sites.
     # ponytail: side-effect in a formatter, chosen so no site can be missed (#119 lesson).
@@ -987,6 +1022,7 @@ def _claude_failure_detail(result: subprocess.CompletedProcess[str], *, model: s
     back to stderr/stdout snippets.
     """
     detail = _with_model_token(_claude_failure_detail_text(result), model)
+    detail = _refusal_token(result.stdout or "", model) + detail
     provider_auth.note_cli_failure(detail)  # #246: every exit!=0 text passes through here
     if not (result.stdout or "").strip():  # #329: a pre-execution failure, e.g. a rejected --tools
         _note_tools_flag_rejected(result.stderr or "")
@@ -1007,6 +1043,12 @@ def _last_result_line(stdout: str) -> dict[str, Any] | None:
         if isinstance(obj, dict) and obj.get("type") == "result":
             return obj
     return None
+
+
+def _refusal_token(stdout: str, model: str | None) -> str:
+    """The #416 prefix for a process that exited != 0; "" when its result frame is no refusal."""
+    frame = _last_result_line(stdout)
+    return refusal.token(frame, _last_in_assistant_frames(stdout, refusal.category_in_frame), model) if frame else ""
 
 
 def _claude_failure_detail_text(result: subprocess.CompletedProcess[str]) -> str:
@@ -1093,6 +1135,10 @@ class ClaudeCliProvider(LLMProvider):
     def _cli_model(self) -> str:
         """The id passed to ``claude --model`` for the next call: the probe's pin, else the job's model right now."""
         return self._probe_model if self._probe_model is not None else model_for_tier(self._tier)
+
+    @property
+    def asks_for_thoughts(self) -> bool:
+        return takes_thoughts(self._cli_model())
 
     def generate(
         self,
@@ -1440,6 +1486,7 @@ class ClaudeCliProvider(LLMProvider):
 
         # MCP tools path — write a temp config and extend argv.
         tmp_mcp_path: str | None = None
+        thought_tools_off: list[str] = []
         if tools:
             persona_dir_str = (options or {}).get("persona_dir")
             if not persona_dir_str:
@@ -1450,14 +1497,13 @@ class ClaudeCliProvider(LLMProvider):
                 return
             persona_dir_path = Path(persona_dir_str)
             try:
-                from brain.tools import NELL_TOOL_NAMES  # local import avoids circular
+                allowed_mcp, thought_tools_off = _split_brain_tools(model)
             except ImportError as exc:
                 yield StreamError(
                     stage="mcp_unavailable",
                     detail=f"brain.tools not importable: {exc}",
                 )
                 return
-            allowed_mcp = [f"mcp__brain-tools__{n}" for n in NELL_TOOL_NAMES]
             # #80: this is the config the LIVE WS chat path actually uses (see
             # brain/bridge/server.py's _StreamingProxy, which calls chat_stream()
             # in preference to chat() whenever the real provider defines it) —
@@ -1489,7 +1535,7 @@ class ClaudeCliProvider(LLMProvider):
             cmd.extend(["--mcp-config", tmp_mcp_path])
             cmd.extend(["--allowedTools", *allowed_mcp])
         # Always, not only with tools: a tools-less turn must not get every built-in (#329).
-        _apply_lean_flags(cmd, builtins=_CHAT_BUILTIN_TOOLS)
+        _apply_lean_flags(cmd, builtins=_CHAT_BUILTIN_TOOLS, also_off=thought_tools_off)
 
         try:
             yield from self._run_chat_stream(
@@ -1568,6 +1614,7 @@ class ClaudeCliProvider(LLMProvider):
             delta_chunks: list[str] = []
             assistant_snapshot: str | None = None
             assistant_error: str | None = None  # #448: last assistant frame's error code (model_not_found)
+            refusal_category: str | None = None  # #416: last assistant frame's refusal category
             done_emitted = False
             timeout = _stream_first_event_seconds()
 
@@ -1644,9 +1691,8 @@ class ClaudeCliProvider(LLMProvider):
                                     delta_chunks.append(text)
                                     yield TextDelta(text=text)
                     elif t == "assistant":
-                        _code = obj.get("error")
-                        if isinstance(_code, str) and _ERROR_CODE_SHAPE.fullmatch(_code):
-                            assistant_error = _code
+                        assistant_error = _error_code_in_frame(obj) or assistant_error
+                        refusal_category = refusal.category_in_frame(obj) or refusal_category
                         # Snapshot frame — fallback content when result frame absent.
                         # None, not [], for a message that is not an object: a skipped frame must change nothing
                         # (an empty list would reset `assistant_snapshot` below). Same shape as the blocking scanner.
@@ -1702,7 +1748,9 @@ class ClaudeCliProvider(LLMProvider):
                             # #92: an exit-0 frame can still report a failure —
                             # surface it as an error rather than streaming the
                             # CLI's error text as her reply.
-                            cli_err = _cli_error_detail(obj, error_code=assistant_error, model=_argv_model(cmd))
+                            cli_err = _cli_error_detail(
+                                obj, error_code=assistant_error, model=_argv_model(cmd), refusal_category=refusal_category
+                            )
                             if cli_err is not None:
                                 yield StreamError(stage="claude_cli_error", detail=cli_err)
                             else:
@@ -1902,15 +1950,13 @@ class ClaudeCliProvider(LLMProvider):
             # as "mcp__brain-tools__<name>". We allow all registered
             # brain-tools so the LLM can call them without a permission
             # prompt.
-            from brain.tools import NELL_TOOL_NAMES  # local import — avoids circular
-
-            allowed_mcp = [f"mcp__brain-tools__{n}" for n in NELL_TOOL_NAMES]
+            model = self._cli_model()
+            allowed_mcp, thought_tools_off = _split_brain_tools(model)
             # flat_prompt → stdin, system_prompt → tempfile + --system-prompt-file.
             # Off-argv on both keeps the cmd under Windows' 32,767-char limit
             # even after a long session has grown voice.md + buffer into the
             # tens of KB. This is the exact code path that surfaced WinError
             # 206 in the field.
-            model = self._cli_model()
             cmd = [
                 "claude",
                 "-p",
@@ -1923,7 +1969,7 @@ class ClaudeCliProvider(LLMProvider):
             ]
             cmd.extend(["--mcp-config", tmp_path])
             cmd.extend(["--allowedTools", *allowed_mcp])
-            _apply_lean_flags(cmd, builtins=_CHAT_BUILTIN_TOOLS)
+            _apply_lean_flags(cmd, builtins=_CHAT_BUILTIN_TOOLS, also_off=thought_tools_off)
             cmd.extend(["--max-budget-usd", str(_MAX_TURN_BUDGET_USD(model))])
 
             with _system_prompt_tempfile(system_prompt) as sp_path:

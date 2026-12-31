@@ -132,6 +132,19 @@ CLAUDE_TIERS: tuple[str, ...] = tuple(_CLAUDE_JOBS)
 OPUS_CHOICE = "claude-opus-5"
 
 
+# The Claude models that answer a chat prompt which asks for the companion's private thoughts (`record_monologue`): the
+# Claude 4 models and Sonnet 5. Every newer one tried on 2026-12-31 refused the whole reply (`reasoning_extraction`, #416),
+# so an id this does not match, an unknown or future one included, is not asked: a chat without thoughts beats no chat.
+# The measurements are in docs/cli-provider-capabilities.md.
+_TAKES_THOUGHTS = re.compile(r"claude-(?:sonnet-5(?:-\d{8})?|[a-z]+-4-[a-z0-9.-]+)")
+
+
+def takes_thoughts(model: str) -> bool:
+    """Does this Claude model answer when it is asked to write out private thoughts? A bare word (``haiku``) means the
+    newest model of its kind to the CLI, so it is not matched."""
+    return _TAKES_THOUGHTS.fullmatch(model) is not None
+
+
 # ---------------------------------------------------------------------------
 # Non-Claude models (O1: not part of the one-line-per-job rule)
 # ---------------------------------------------------------------------------

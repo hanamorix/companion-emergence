@@ -42,9 +42,14 @@ from brain.chat.tool_recruit import tools_for_capability
 from brain.health.json_io import append_jsonl
 from brain.memory.hebbian import HebbianMatrix
 from brain.memory.store import MemoryStore
-from brain.tools import NELL_TOOL_NAMES
+from brain.tools import MONOLOGUE_TOOLS, NELL_TOOL_NAMES
 from brain.tools.dispatch import dispatch
-from brain.tools.naming import fill_tool_prefix, fill_tool_result, tool_prefix_of
+from brain.tools.naming import (
+    asks_for_thoughts_of,
+    fill_tool_prefix,
+    fill_tool_result,
+    tool_prefix_of,
+)
 from brain.tools.schemas import build_schemas
 from brain.utils.log_throttle import count_throttled
 
@@ -274,6 +279,7 @@ def build_tools_list(
     *,
     allowed: list[str] | None = None,
     tool_prefix: str = "",
+    thoughts: bool = True,
 ) -> list[dict]:
     """Build the tool schema list for provider.chat(tools=...).
 
@@ -289,6 +295,9 @@ def build_tools_list(
         Optional allowlist of tool names.  When provided, only tools whose
         names appear in *allowed* are included.  ``None`` (default) returns
         the full suite; existing callers are unaffected.
+    thoughts:
+        ``False`` leaves out the monologue tools, for a model that declines to write out its thinking (#416). Not done
+        through *allowed*: the loop compares that list with the full suite to tell a slim turn.
     """
     schemas = build_schemas(companion_name, tool_prefix=tool_prefix)
     names: tuple[str, ...] | list[str]
@@ -297,6 +306,8 @@ def build_tools_list(
     else:
         allowed_set = set(allowed)
         names = [n for n in NELL_TOOL_NAMES if n in allowed_set]
+    if not thoughts:
+        names = [n for n in names if n not in MONOLOGUE_TOOLS]
     return [{"type": "function", "function": schemas[name]} for name in names if name in schemas]
 
 
@@ -351,7 +362,9 @@ def _maybe_recruit_and_rerun(
         if not allowed_now:
             return None
         prefix = tool_prefix_of(provider)
-        tools = build_tools_list(companion_name, allowed=allowed_now, tool_prefix=prefix)
+        tools = build_tools_list(
+            companion_name, allowed=allowed_now, tool_prefix=prefix, thoughts=asks_for_thoughts_of(provider)
+        )
         # Tell the model it already reached, so it uses the real tool now instead of re-reaching.
         rerun_messages = list(messages) + [
             ChatMessage(

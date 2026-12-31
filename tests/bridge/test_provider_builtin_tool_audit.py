@@ -438,7 +438,7 @@ _EXPECTED_ARGV = [
     "stream-json",
     "--verbose",
     "--model",
-    "haiku",
+    "claude-sonnet-5",
     "--max-budget-usd",
     "<BUDGET>",
     "--mcp-config",
@@ -468,7 +468,7 @@ _EXPECTED_STDIN = "hi\n\nVS"
 def _capture_argv_and_stdin(tmp_path, monkeypatch) -> tuple[list[str], str]:
     monkeypatch.setenv("KINDLED_HOME", str(tmp_path / "home"))
     persona_dir = _persona(tmp_path)
-    provider = ClaudeCliProvider(probe_model="haiku", timeout_seconds=60)
+    provider = ClaudeCliProvider(probe_model="claude-sonnet-5", timeout_seconds=60)
     proc = _fake_popen(iter(_lines(_frames()[-1:])))
     with patch("brain.bridge.provider.subprocess.Popen", return_value=proc) as popen:
         list(
@@ -492,7 +492,7 @@ def _capture_argv_and_stdin(tmp_path, monkeypatch) -> tuple[list[str], str]:
     # brain tool (or retuning the budget) doesn't break this pin but any change
     # to how argv is built does.
     budget = argv.index("--max-budget-usd") + 1
-    assert argv[budget] == str(_MAX_TURN_BUDGET_USD("haiku"))
+    assert argv[budget] == str(_MAX_TURN_BUDGET_USD("claude-sonnet-5"))
     argv[budget] = "<BUDGET>"
     allowed = argv.index("--allowedTools")
     # The variadic list runs to the next flag, whatever that flag is.
@@ -933,14 +933,14 @@ def _old_main_argv() -> list[str]:
     return [
         "claude", "-p", "--dangerously-skip-permissions",
         "--output-format", "json",
-        "--model", "haiku",
+        "--model", "claude-sonnet-5",
         "--mcp-config", "<TMPFILE>",
         "--allowedTools", *[f"mcp__brain-tools__{n}" for n in NELL_TOOL_NAMES],
         "--tools=WebSearch,WebFetch,ToolSearch",
         "--disallowedTools", "Bash", "Read", "Edit", "Write", "Glob", "Grep", "Task",
         "TodoWrite", "NotebookEdit", "BashOutput", "KillShell",
         "--strict-mcp-config",
-        "--max-budget-usd", str(_MAX_TURN_BUDGET_USD("haiku")),
+        "--max-budget-usd", str(_MAX_TURN_BUDGET_USD("claude-sonnet-5")),
         "--system-prompt-file", "<TMPFILE>",
     ]  # fmt: skip
 
@@ -953,7 +953,7 @@ def test_blocking_path_argv_differs_from_origin_main_only_in_the_output_format(t
         seen["cmd"] = list(cmd)
         seen["system"] = Path(cmd[cmd.index("--system-prompt-file") + 1]).read_text(encoding="utf-8")
 
-    provider = ClaudeCliProvider(probe_model="haiku", timeout_seconds=60)
+    provider = ClaudeCliProvider(probe_model="claude-sonnet-5", timeout_seconds=60)
     completed = subprocess.CompletedProcess(["claude"], 0, _ndjson(_frames()), "")
 
     def _run(cmd, **kwargs):
