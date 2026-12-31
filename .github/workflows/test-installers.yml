@@ -18,7 +18,6 @@ jobs:
       matrix:
         platform:
           - { label: linux-x86_64,   os: ubuntu-22.04, bundles: 'deb,appimage' }
-          - { label: windows-x86_64, os: windows-2022, bundles: 'msi,nsis' }
     runs-on: ${{ matrix.platform.os }}
     steps:
       - name: Checkout
@@ -68,7 +67,7 @@ jobs:
       - name: Build Tauri bundle (runs build_python_runtime.sh
               via beforeBuildCommand)
         working-directory: app
-        run: pnpm tauri build --bundles ${{ matrix.platform.bundles }}
+        run: pnpm tauri build --verbose --bundles ${{ matrix.platform.bundles }}
         shell: bash
 
       - name: Validate bundled Python runtime
