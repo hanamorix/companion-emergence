@@ -17,12 +17,12 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { kind: appimage, os: ubuntu-24.04, build: linux-x86_64 }
-          - { kind: deb, os: ubuntu-24.04, build: linux-x86_64 }
-          - { kind: setup-exe, os: windows-2022, build: windows-x86_64 }
-          - { kind: msi, os: windows-2025, build: windows-x86_64 }
+          - { kind: appimage, os: ubuntu-24.04, build: linux-x86_64, click: "947,568" }
+          - { kind: deb, os: ubuntu-24.04, build: linux-x86_64, click: "947,568" }
+          - { kind: setup-exe, os: windows-2022, build: windows-x86_64, click: "930,617" }
+          - { kind: msi, os: windows-2025, build: windows-x86_64, click: "930,617" }
     env:
-      CLICK: ""
+      CLICK: ${{ matrix.click }}
       PYTHONUTF8: "1"
     steps:
       - uses: actions/checkout@v6

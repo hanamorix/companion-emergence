@@ -48,6 +48,12 @@ if w and click and h:
     x, y = map(int, click.split(",")); m = Mouse(); m.position = (w[2] + x if x < 0 else w[0] + x, w[3] + y if y < 0 else w[1] + y); time.sleep(.5); m.click(Button.left); time.sleep(1)
     k = Controller(); k.type("ping from the window"); time.sleep(1); shot("2-typed"); k.press(Key.enter); k.release(Key.enter)
     r, s = wait_for(replies, 90); time.sleep(3); shot("3-answered"); print("RESULT reply stored in", r, f"after {s}s")
+# Close and reopen: signed out this time.
+(work / "claude.log.signed-out").touch(); (home / "claude-config" / ".brain-authed").unlink()
+if WIN: subprocess.run(["taskkill", "/IM", "nellface.exe"], capture_output=True)
+else: subprocess.run(["pkill", "-x", "nellface"])
+time.sleep(8); p = subprocess.Popen([app], stdout=open(work / "app2.log", "wb"), stderr=subprocess.STDOUT)
+wait_for(window, 60); h2, s = wait_for(health, 120); time.sleep(12); window(); time.sleep(2); shot("4-reopened-signed-out"); print("RESULT reopened, brain", bool(h2))
 log = work / "claude.log"
 for l in (log.read_text(encoding="utf-8").splitlines() if log.exists() else []): print("CLAUDE", l[:700])
 f = home / "launch-failures.log"; print("FAILURES", f.read_text(encoding="utf-8")[-1500:] if f.exists() else "none")

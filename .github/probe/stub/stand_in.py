@@ -29,7 +29,7 @@ def main():
     elif a == ["--version"]:
         out = "2.1.284 (Claude Code)"
     elif a[:2] == ["auth", "status"]:
-        out = json.dumps({"loggedIn": True})
+        out = json.dumps({"loggedIn": not os.path.exists(os.environ["STAND_IN_LOG"] + ".signed-out")})
     else:
         prompt = sys.stdin.buffer.read().decode("utf-8", "replace")
         row["prompt_end"] = prompt[-160:]
