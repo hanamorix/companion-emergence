@@ -18,6 +18,7 @@ from pathlib import Path
 import pytest
 
 from brain import dev_constants
+from brain.attunement.store import read_learned_patterns
 from brain.health import damage_note, unreadable, walker
 from brain.health.anomaly import BrainIntegrityError
 from brain.initiate.resonance import MemoryActivationBaseline
@@ -512,6 +513,7 @@ def test_a_brand_new_persona_opens_every_database_with_no_finding(persona, _no_r
     KindledLinkStore(persona / "kindled_link" / "kindled_link.db").close()
     MemoryActivationBaseline(persona / "memory_activation_baseline.db").close()
     assert known_names.admit_names(persona, ["pretzel"], "tool") == ["pretzel"]
+    assert read_learned_patterns(persona) == []
 
     assert all(
         (persona / name).stat().st_size > 0

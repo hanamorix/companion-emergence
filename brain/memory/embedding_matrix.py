@@ -122,15 +122,17 @@ _stack_hook: Callable[[], None] | None = None
 
 
 class EmbeddingMatrix:
-    """Warm `{memory_id: np.ndarray}` cache over one persona's `memories.db`.
+    """Warm `{memory_id: np.ndarray}` cache over one persona's `memories.db`; with another `table`, over the
+    `id`, `active`, `embedding` and `embedding_model_id` columns of that database's table (learned patterns, #854).
 
     Not thread-affine: `get`/`snapshot` (reads), `put`/`evict` (per-item
     writes), and `rebuild` (full reload) may all be called from different
     threads. See module docstring for the locking discipline.
     """
 
-    def __init__(self, db_path: str | Path, *, model_id: str) -> None:
+    def __init__(self, db_path: str | Path, *, model_id: str, table: str = "memories") -> None:
         self._db_path = Path(db_path)
+        self._table = table  # a name from the code, never from data: it is put into the query
         self._lock = threading.RLock()
         self._vectors: dict[str, np.ndarray] = {}
         self._built = False
@@ -285,7 +287,7 @@ class EmbeddingMatrix:
                 f"PRAGMA busy_timeout = {int(dev_constants.MEMORIES_DB_BUSY_TIMEOUT_S * 1000)}"
             )
             rows = conn.execute(
-                "SELECT id, embedding FROM memories"
+                f"SELECT id, embedding FROM {self._table}"
                 " WHERE active = 1 AND embedding IS NOT NULL"
                 " AND embedding_model_id = ?",
                 (model_id,),

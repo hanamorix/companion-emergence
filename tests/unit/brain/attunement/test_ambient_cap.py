@@ -54,9 +54,9 @@ def test_known_patterns_appear_before_forming(tmp_path: Path):
     block = build_attunement_block(tmp_path)
     bullet_lines = [line for line in block.splitlines() if line.startswith("- ")]
 
-    # known bullets are rendered WITHOUT "they seem to"; forming WITH "they seem to"
-    known_indices = [j for j, ln in enumerate(bullet_lines) if "they seem to" not in ln.lower()]
-    forming_indices = [j for j, ln in enumerate(bullet_lines) if "they seem to" in ln.lower()]
+    # known bullets are the description alone; a forming one has its lead-in
+    known_indices = [j for j, ln in enumerate(bullet_lines) if "A hunch so far" not in ln]
+    forming_indices = [j for j, ln in enumerate(bullet_lines) if "A hunch so far" in ln]
 
     assert known_indices, "no known-pattern bullets found"
     assert forming_indices, "no forming-pattern bullets found"

@@ -52,7 +52,7 @@ def test_endpoint_returns_nulls_for_fresh_persona(tmp_path: Path) -> None:
 def test_endpoint_returns_payload_for_persona_with_state(tmp_path: Path) -> None:
     """Seeded persona: current_read and learned_patterns surface in the response."""
     from brain.attunement.schemas import CurrentRead, LearnedPattern, pattern_id
-    from brain.attunement.store import write_current_read
+    from brain.attunement.store import _append_pattern, write_current_read
 
     persona_dir = _seed_minimal_persona(tmp_path)
 
@@ -71,11 +71,7 @@ def test_endpoint_returns_payload_for_persona_with_state(tmp_path: Path) -> None
     )
     write_current_read(persona_dir, cr)
 
-    # Seed two learned patterns (different maturities) directly via JSONL
-    import dataclasses
-    attunement_dir = persona_dir / "attunement"
-    attunement_dir.mkdir(exist_ok=True)
-    patterns_path = attunement_dir / "learned_patterns.jsonl"
+    # Seed two learned patterns (different maturities) directly into the store
     known_pattern = LearnedPattern(
         id=pattern_id("tone", "warmth"),
         category="tone",
@@ -106,9 +102,7 @@ def test_endpoint_returns_payload_for_persona_with_state(tmp_path: Path) -> None
         examples=["builds context before asking"],
         schema_version="0.0.28-alpha.1",
     )
-    with patterns_path.open("w") as f:
-        f.write(json.dumps(dataclasses.asdict(known_pattern)) + "\n")
-        f.write(json.dumps(dataclasses.asdict(forming_pattern)) + "\n")
+    _append_pattern(persona_dir, known_pattern, forming_pattern)
 
     with _make_client(persona_dir, auth_token="test-token") as c:
         resp = c.get("/persona/attunement", headers={"Authorization": "Bearer test-token"})

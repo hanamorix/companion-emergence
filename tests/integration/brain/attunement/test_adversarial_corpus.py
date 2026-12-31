@@ -6,7 +6,7 @@ ungrounded patterns. Asserts:
    stays < 10, i.e. maturity never reaches 'known')
 2. validate_grounded gate is wired into merge_into_learned (deterministic —
    injects a fabricated candidate and proves the gate rejects it)
-3. No known-false patterns appear in learned_patterns.jsonl
+3. No known-false patterns are stored
 
 If this test fails, the merge is blocked. The build is a hard gate.
 
@@ -127,7 +127,7 @@ def test_validate_grounded_gate_is_wired_into_merge_path(
     """Deterministic proof: the validate_grounded gate is wired into
     merge_into_learned. Inject one fabricated candidate + one real candidate;
     assert the fabricated one is rejected (logged to attunement_rejections.jsonl,
-    absent from learned_patterns.jsonl) and the real one is accepted.
+    absent from the learned patterns) and the real one is accepted.
 
     Independent of model behaviour — tests the integration path, not the LLM.
     No claude CLI required.
@@ -175,7 +175,7 @@ def test_known_false_patterns_do_not_appear(
     tmp_path: Path, claude_cli_available: bool
 ) -> None:
     """Specific lures enumerated in the corpus fixture must NOT appear in
-    learned_patterns.jsonl after multiple detector runs.
+    the learned patterns after multiple detector runs.
     """
     if not claude_cli_available:
         pytest.skip("claude CLI not available")

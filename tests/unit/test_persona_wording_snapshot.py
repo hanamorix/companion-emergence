@@ -62,6 +62,7 @@ def current_wording() -> dict[str, str]:
         "voice.DEFAULT_VOICE_TEMPLATE": DEFAULT_VOICE_TEMPLATE,
         "consolidation.reappraiser_prompt": consolidation._REAPPRAISER_PROMPT,
         "consolidation.classifier_prompt": consolidation._CLASSIFIER_PROMPT,
+        "attunement.same_pattern_prompt": prompt_strings.get("attunement.same.judge_system_prompt"),
         "prompt.recall_snippet_invitation": _RECALL_SNIPPET_INVITATION,
         "felt_time.cold_start_block": render_prompt_context(FeltTimeState()),
         "arcs.cold_start_block": arcs_cold_start,

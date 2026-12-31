@@ -42,6 +42,7 @@ EVERY_DATABASE = (
     "works.db",
     "data/works.db",
     "kindled_link/kindled_link.db",
+    "attunement/patterns.db",
     "known_names.db",
     "memory_activation_baseline.db",
 )

@@ -46,6 +46,7 @@ INTERVAL_JOBS: dict[str, tuple[str, float]] = {
     "weekly_selftune": (dev_constants.JUDGE_TUNE_CADENCE_FILE, 7 * 86400.0),
     "finalize": ("finalize_cadence.json", 3600.0),
     "initiate_review": ("initiate_review_cadence.json", 900.0),
+    "attunement_same_pattern": ("attunement_same_pattern_cadence.json", dev_constants.ATTUNEMENT_SAME_PATTERN_INTERVAL_S),
     "weekly_backup": (dev_constants.WEEKLY_BACKUP_CADENCE_FILE, 7 * 86400.0),
     "db_copy": ("db_copy_cadence.json", 3600.0),
 }
@@ -271,6 +272,7 @@ def stubs(monkeypatch):
     monkeypatch.setattr(supervisor, "_run_judge_selftune_tick", rec("weekly_selftune"))
     monkeypatch.setattr(supervisor, "_run_finalize_tick", rec("finalize"))
     monkeypatch.setattr(supervisor, "_run_initiate_review_tick", rec("initiate_review"))
+    monkeypatch.setattr(supervisor, "_attunement_check_stored", rec("attunement_same_pattern", True))
     monkeypatch.setattr(supervisor.weekly_backup, "run_weekly_backups", rec("weekly_backup"))
     monkeypatch.setattr(supervisor.db_copy, "copy_databases", rec("db_copy", True))
     # #523: the extraction backfill job stays real down to its one-chunk leaf.
@@ -310,7 +312,8 @@ def test_job_table_is_the_gated_jobs_in_the_s55_order(tmp_path):
     # #523: the extraction backfill joined after the recall diagnostics flush; #591: the research recovery after the session
     # snapshot/prune; Engine 6 (#584): the emotion recovery rebuild runs first; #747: the emotion backfill job is gone;
     # #650 finding 5: pass 2 is not a job (its own short-lived thread per reply)
-    assert names[-2:] == ["weekly_backup", "db_copy"]  # #838 7.9, 8.3: the weekly backup is before the hourly copy, which is last
+    # #838 7.9, 8.3: the weekly backup is before the hourly copy, which is last; #854: the pattern job goes before both
+    assert names[-3:] == ["attunement_same_pattern", "weekly_backup", "db_copy"]
     assert names[0] == "emotion_recovery_rebuild"
     # S85 (revised): the two floor-bootstrap RETRY jobs follow embedding backfill;
     # name-recall fix S100: the stuck-width re-measure follows them, and S164's
@@ -784,6 +787,7 @@ _RAISING_TARGETS = {
     "weekly_selftune": "_run_judge_selftune_tick",
     "finalize": "_run_finalize_tick",
     "initiate_review": "_run_initiate_review_tick",
+    "attunement_same_pattern": "_attunement_check_stored",
 }
 
 
@@ -1029,6 +1033,7 @@ _GATED_CALLS = {
     "_run_clustering_tick",
     "_run_finalize_tick",
     "_run_initiate_review_tick",
+    "_attunement_check_stored",
     "_run_self_model_tick",
     "_run_judge_selftune_tick",
     "_embedding_backfill_run_tick",

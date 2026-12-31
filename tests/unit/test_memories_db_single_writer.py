@@ -84,13 +84,15 @@ OPENERS: dict[str, str] = {
     "brain/works/location.py": "works.db: the one-time merge of an old data/works.db into it, and that old file's retirement (#606).",
     "brain/memory/known_names.py": "known_names.db, a separate small file (read-only URIs plus its own writer).",
     "brain/initiate/resonance.py": "memory_activation_baseline.db, the resonance tick's own file.",
+    "brain/health/walker.py": "the integrity check of patterns.db (through open_store_connection); the others go through their stores.",
+    "brain/attunement/store.py": "attunement/patterns.db (learned patterns, through open_store_connection).",
     "brain/bridge/db_repair.py": "the rebuildable databases (the put-back's finding open, through open_store_connection).",
 }
 
 # (file, innermost function; a method is Class.method) -> why this read of a memories.db is allowed outside the store.
 READER_EXCEPTIONS: dict[tuple[str, str], str] = {
     ("brain/memory/embedding_matrix.py", "EmbeddingMatrix._load_from_db"): (
-        "SELECT id, embedding only, into the in-process embedding matrix (plus PRAGMA busy_timeout)."
+        "SELECT id, embedding only, into the in-process embedding matrix (plus PRAGMA busy_timeout); also patterns.db."
     ),
     ("brain/recovery/source_reader.py", "_ro_connect"): (
         "read-only (mode=ro URI) read of a SOURCE persona's memories.db that must not be altered."
