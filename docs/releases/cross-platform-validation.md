@@ -48,6 +48,8 @@ On a real machine, in the running app. A row can cover only a part of an open ga
 | "Open sign-in page" opens the browser (#938) | macOS arm64 | 0.0.43 (84992e91d), 2026-12-30 | Hana |
 | The `nell` shortcut and background service buttons in the Connection panel, with the brain running (#545) | macOS arm64 | 0.0.43 (84992e91d), 2026-12-30 | Claude Code, on Hana's Mac |
 | In-app brain update: update, back to the release brain, a changed manifest, a server that can't be reached, a brain that can't start, and the window closed mid-update (#309, #335). Fetched from a local server with a throwaway key, so not from GitHub. The notice after a rollback at launch was outside the window at its default size | macOS arm64 | 0.0.43 (84992e91d), 2026-12-30 | Claude Code, on Hana's Mac |
+| The window opens at 1176x680 with the shipped window settings, and the whole chat is visible (#1095) | macOS arm64 | 0.0.43 (6741c3bce), 2026-12-31 | Claude Code, on Hana's Mac |
+| The old `learned_patterns.jsonl` moves into `patterns.db` at the first start, and the job merges patterns that mean the same, with the real search model and Haiku (#854) | macOS arm64 | 0.0.43 (6741c3bce), 2026-12-31 | Claude Code, on Hana's Mac |
 
 ## Windows gotchas the linter guards (don't reintroduce)
 
