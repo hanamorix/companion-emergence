@@ -54,6 +54,7 @@ what each release has to clear.
 - **Her cards come back after a reload:** messages of hers you haven't answered, for a day, and changes to her voice file you haven't decided on. A voice change is now shown and applied whole, and a "no" stays a no.
 - **The chat's text box and the buttons on her cards stay in the window**, however much is shown above them.
 - **On macOS the app opens large enough** to show the whole chat, the notices at the bottom and the setup buttons. They were cut off until you enlarged the window.
+- **On Linux, the brain starts from the AppImage.** In the 0.0.42 AppImage it couldn't, so she never answered.
 - **Less memory use.** Background work and memory search could use up all the RAM of a small computer.
 - **A clock that ran ahead no longer stops her** for days or months after it is put right, and a long break fades the links between her memories by a week at most.
 - **Ollama:** tools and replies work in the app's chat again, and she is told the time.
