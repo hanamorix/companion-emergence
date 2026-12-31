@@ -153,20 +153,21 @@ def test_rotated_files_are_repaired_and_gz_files_are_not(persona):
 
 @pytest.mark.no_base_failure(reason="the repair was never slow; replaces a test with a clock limit that a busy runner missed (#995)")
 def test_a_long_line_costs_no_more_than_its_parts(persona):
-    """The same 4,000 runs on one damaged line and on eight. A filter that copies the rest of the line at every run costs
-    several times as much for the one line."""
+    """The same 8,000 runs on one damaged line and on 16. A filter that copies the rest of the line at every run costs about
+    five times as much for the one line. Both are one file: the thread clock of Windows moves in steps of 1/64 s and misses work
+    done in short bursts, as between many files."""
     record = b'{"k":"' + b"x" * 500 + b'"}'  # long records make a copy of the rest cost more than the parsing does
 
-    def cost(files: int, runs: int) -> float:
+    def cost(lines: int, runs: int) -> float:
         took = []
         for attempt in range(2):
-            folder = persona / f"{files}-{attempt}"
-            paths = [_write(folder, f"x{i}.jsonl", (record + b"\0") * runs) for i in range(files)]
+            folder = persona / f"{lines}-{attempt}"
+            path = _write(folder, "x.jsonl", ((record + b"\0") * runs + b"\n") * lines)
             start = time.thread_time()  # this test's own work: not the disk, nor other tests on a busy machine
             report = run_jsonl_nul_repair(folder)
             took.append(time.thread_time() - start)
-            assert report.kept_aside == {p.name: 1 for p in paths}
-            assert all(p.read_bytes() == (record + b"\n") * runs for p in paths)
+            assert report.kept_aside == {"x.jsonl": lines}
+            assert path.read_bytes() == (record + b"\n") * runs * lines
         return min(took)
 
-    assert cost(1, 4_000) < 2 * cost(8, 500)
+    assert cost(1, 8_000) < 3 * cost(16, 500)
