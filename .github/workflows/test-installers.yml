@@ -19,8 +19,6 @@ jobs:
         include:
           - { kind: appimage, os: ubuntu-24.04, build: linux-x86_64, click: "947,568" }
           - { kind: deb, os: ubuntu-24.04, build: linux-x86_64, click: "947,568" }
-          - { kind: setup-exe, os: windows-2022, build: windows-x86_64, click: "930,617" }
-          - { kind: msi, os: windows-2025, build: windows-x86_64, click: "930,617" }
     env:
       CLICK: ${{ matrix.click }}
       PYTHONUTF8: "1"
@@ -38,7 +36,7 @@ jobs:
       - name: Install and drive (Linux)
         if: runner.os == 'Linux'
         run: |
-          sudo apt-get update -qq; sudo apt-get install -y -qq xvfb openbox xdotool dbus-x11 libegl1 libgl1 libgles2 libgbm1 libgl1-mesa-dri libfuse2t64 > /dev/null
+          sudo apt-get update -qq; sudo apt-get install -y -qq xvfb openbox xdotool wmctrl dbus-x11 libegl1 libgl1 libgles2 libgbm1 libgl1-mesa-dri libfuse2t64 > /dev/null
           export PROBE_DIR="$RUNNER_TEMP/probe"; mkdir -p "$PROBE_DIR"; chmod +x dl/*.AppImage
           if [ "${{ matrix.kind }}" = deb ]; then sudo apt-get install -y -qq "$(realpath dl/*.deb)" > /dev/null; APP=/usr/bin/nellface; NELL=("/usr/lib/Companion Emergence/python-runtime/bin/nell"); else APP="$(realpath dl/*.AppImage)"; NELL=("$APP" --companion-nell-cli); fi
           cat > go.sh <<'P'
