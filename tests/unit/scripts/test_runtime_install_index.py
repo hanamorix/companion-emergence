@@ -13,6 +13,9 @@ uv >= 0.12, newer than many users' uv); this test is the drift guard.
 
 from __future__ import annotations
 
+import os
+import subprocess
+import sys
 import tomllib
 from pathlib import Path
 
@@ -51,3 +54,21 @@ def test_runtime_build_installs_the_overlay_hook():
     text = (REPO / "app" / "build_python_runtime.sh").read_text(encoding="utf-8")
     assert "install_hook(" in text and "compute_bundle_id(" in text
     assert "import _ce_overlay" in text  # verified in step 6a
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="runs the build script's own line in a POSIX shell")
+def test_runtime_build_drops_torchs_test_programs(tmp_path):
+    """The Linux torch wheel brings its C++ test programs. The AppImage bundler checks every program in the bundle and
+    stops at one that cannot find libtorch.so. `import torch` fails without torch_shm_manager, so that one stays."""
+    folder = tmp_path / "torch" / "bin"
+    folder.mkdir(parents=True)
+    for name in ("torch_shm_manager", "protoc", "protoc-3.21.12.0", "test_shim", "test_jit", "FileStoreTest"):
+        (folder / name).touch()
+    text = (REPO / "app" / "build_python_runtime.sh").read_text(encoding="utf-8")
+    (line,) = [line for line in text.splitlines() if '"$SITE_PACKAGES/torch/bin"' in line]
+    run = ["bash", "-euo", "pipefail", "-c", line]
+    subprocess.run(run, env={**os.environ, "SITE_PACKAGES": str(tmp_path)}, check=True)
+    assert {p.name for p in folder.iterdir()} == {"torch_shm_manager", "protoc", "protoc-3.21.12.0"}
+
+    # a torch without the folder does not stop the build
+    subprocess.run(run, env={**os.environ, "SITE_PACKAGES": str(tmp_path / "none")}, check=True)
