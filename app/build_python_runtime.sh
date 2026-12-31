@@ -432,6 +432,10 @@ find "$RUNTIME_DIR" -type f -name "*.pyc" -delete 2>/dev/null || true
 # eager CPU inference + training). Grep brain/ for those before removing this.
 rm -rf "$SITE_PACKAGES/torch/include"
 
+# Linux: torch's own C++ test programs. The AppImage bundler (linuxdeploy) checks every program in the bundle and
+# stops at one that cannot find libtorch.so. torch_shm_manager stays: `import torch` fails without it.
+find "$SITE_PACKAGES/torch/bin" -type f \( -name "test_*" -o -name "*Test" \) -delete 2>/dev/null || true
+
 # Universal: site-packages test directories (third-party dep tests)
 find "$SITE_PACKAGES" -type d -name "tests" -prune -exec rm -rf {} + 2>/dev/null || true
 find "$SITE_PACKAGES" -type d -name "test" -prune -exec rm -rf {} + 2>/dev/null || true
