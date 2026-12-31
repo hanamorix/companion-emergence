@@ -382,6 +382,14 @@ fn path_with_claude_cli_dirs(existing: Option<&str>, home: Option<&str>) -> Stri
         .unwrap_or_else(|_| existing.unwrap_or_default().to_string())
 }
 
+/// Start of every command that runs the bundled nell or `claude`: inside an AppImage neither may inherit the
+/// launcher's PYTHONHOME or LD_LIBRARY_PATH (#412).
+fn child_command(program: impl AsRef<std::ffi::OsStr>) -> Command {
+    let mut cmd = Command::new(program);
+    nell_shortcut::leave_appimage(&mut cmd);
+    cmd
+}
+
 /// Resolution order:
 ///   1. Bundled per-OS path (production)
 ///   2. uv run nell (dev fallback)
@@ -395,7 +403,7 @@ fn path_with_claude_cli_dirs(existing: Option<&str>, home: Option<&str>) -> Stri
 /// check never fixed the PATH the daemon itself runs with).
 pub(crate) fn nell_command(app: &tauri::AppHandle) -> Result<Command, String> {
     let mut cmd = if let Some(bundled) = bundled_nell_path(app)? {
-        Command::new(bundled)
+        child_command(bundled)
     } else {
         // Dev fallback — uv on PATH against the source tree.
         let mut c = Command::new("uv");
@@ -1700,7 +1708,7 @@ async fn install_supervisor_service_impl(
     }
 
     let std_cmd = if let Some(path) = &bundled {
-        Command::new(path)
+        child_command(path)
     } else {
         nell_command(&app)?
     };
@@ -2196,7 +2204,7 @@ async fn brain_login_status() -> Result<BrainLoginStatus, String> {
     if !marker.is_file() {
         return Ok(BrainLoginStatus { authorized: false });
     }
-    let mut cmd = tokio::process::Command::new("claude");
+    let mut cmd = tokio::process::Command::from(child_command("claude"));
     cmd.args(["auth", "status"]);
     // Inherit the parent env (HOME/USER/etc. that `claude` needs) and only
     // OVERRIDE the three keys — mirrors Python `_subprocess_env()`, which does
@@ -2267,7 +2275,7 @@ async fn start_brain_login(
     let dir = brain_claude_config_dir()?;
     std::fs::create_dir_all(&dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
 
-    let mut cmd = std::process::Command::new("claude");
+    let mut cmd = child_command("claude");
     cmd.args(["auth", "login", "--claudeai"]);
     // Inherit the parent env (HOME/USER/etc. that `claude` needs) and only
     // OVERRIDE the login-scoped keys — mirrors `brain_login_status` above.
@@ -2397,7 +2405,7 @@ async fn submit_brain_login_code(
     // `claude auth status` emits JSON by default; `parse_logged_in` handles it.
     // kill_on_drop + a bounded timeout so a hung status check can't wedge the
     // UI: on timeout the dropped future kills the status child.
-    let mut status_cmd = tokio::process::Command::new("claude");
+    let mut status_cmd = tokio::process::Command::from(child_command("claude"));
     status_cmd.args(["auth", "status"]);
     status_cmd.kill_on_drop(true);
     for (k, v) in claude_login_env() {
@@ -2499,7 +2507,7 @@ async fn check_claude_cli() -> Result<ClaudeCliCheck, String> {
     if resolved.is_none() {
         match tokio::time::timeout(
             std::time::Duration::from_secs(CLAUDE_VERSION_TIMEOUT_SECS),
-            tokio::process::Command::new("claude")
+            tokio::process::Command::from(child_command("claude"))
                 .arg("--version")
                 .output(),
         )
@@ -2528,7 +2536,7 @@ async fn check_claude_cli() -> Result<ClaudeCliCheck, String> {
     let path = resolved.unwrap();
     let version = match tokio::time::timeout(
         std::time::Duration::from_secs(CLAUDE_VERSION_TIMEOUT_SECS),
-        tokio::process::Command::new(&path)
+        tokio::process::Command::from(child_command(&path))
             .arg("--version")
             .output(),
     )
@@ -2695,6 +2703,18 @@ mod tests {
         assert!(validate_persona_name("nell;semi").is_err());
         assert!(validate_persona_name("nell$dollar").is_err());
         assert!(validate_persona_name("nell!bang").is_err());
+    }
+
+    /// #412: a bare `Command::new` for nell or `claude` breaks them inside an AppImage; they go through `child_command`.
+    #[test]
+    fn nell_and_claude_are_only_started_through_child_command() {
+        let source = include_str!("lib.rs").split("mod tests {").next().unwrap();
+        let programs: Vec<&str> = source
+            .split("Command::new(")
+            .skip(1)
+            .map(|rest| rest.split(')').next().unwrap())
+            .collect();
+        assert_eq!(programs, ["program", "\"uv\"", "\"open\"", "\"xdg-open\"", "\"explorer\""]);
     }
 
     #[test]

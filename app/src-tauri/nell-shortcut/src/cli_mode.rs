@@ -113,6 +113,30 @@ pub fn scrub_apprun_env(
     out
 }
 
+/// For every program the app itself starts (#412): drop what AppRun exported. PYTHONHOME there points at a folder
+/// without Python, so the bundled brain could not start at all, and LD_LIBRARY_PATH makes `claude` load the
+/// AppImage's libraries. Does nothing outside an AppImage.
+pub fn leave_appimage(cmd: &mut Command) {
+    leave_appimage_with(cmd, &std::env::vars_os().collect::<Vec<_>>());
+}
+
+/// APPDIR and APPIMAGE stay, unlike in the hand-off above: `nell service install` refuses a temporary folder by
+/// them (#411). PATH stays: callers set their own, and the packed xdg-open is found through it (#944).
+pub fn leave_appimage_with(cmd: &mut Command, vars: &[(OsString, OsString)]) {
+    let Some(appdir) = vars.iter().find(|(k, _)| k == "APPDIR").map(|(_, v)| PathBuf::from(v)) else {
+        return;
+    };
+    for (key, value) in scrub_apprun_env(vars, &appdir) {
+        if key == "PATH" || key == "APPDIR" || key == "APPIMAGE" {
+            continue;
+        }
+        match value {
+            Some(v) => cmd.env(key, v),
+            None => cmd.env_remove(key),
+        };
+    }
+}
+
 pub fn build_nell_command(
     nell: &Path,
     rest: &[OsString],
