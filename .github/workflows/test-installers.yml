@@ -126,6 +126,21 @@ jobs:
           bash ../../scripts/appimage_cli_smoke.sh "$APPIMAGE"
         shell: bash
 
+      - name: Load the search libraries from inside the AppImage
+        if: runner.os == 'Linux'
+        working-directory: app/src-tauri
+        run: |
+          set -euo pipefail
+          APPIMAGE="$(realpath "$(ls target/release/bundle/appimage/*.AppImage | head -1)")"
+          ls -la target/release/bundle/appimage/*.AppImage target/release/bundle/deb/*.deb
+          cd "$(mktemp -d)" && "$APPIMAGE" --appimage-extract > /dev/null
+          du -sh squashfs-root "squashfs-root/usr/lib/Companion Emergence/python-runtime"
+          echo "copied into usr/lib:"; find squashfs-root/usr/lib -maxdepth 1 -name '*.so*' -type f -size +20M -exec ls -la {} +
+          "squashfs-root/usr/lib/Companion Emergence/python-runtime/bin/python3" -c "
+          import torch, onnxruntime, fastembed, sentence_transformers, pyarrow, peft, datasets
+          print('loaded; torch', torch.__version__, torch.ones(2, 2).matmul(torch.ones(2, 2)).tolist())"
+        shell: bash
+
       - name: Prepare release artifacts and checksums
         working-directory: app/src-tauri
         env:
