@@ -39,6 +39,7 @@ what each release has to clear.
 - **Dreams, growth and soul moments open story arcs.** Until now no arc ever opened. An arc that closes after losing something can leave her grieving.
 - **Messages she sends on her own are weighed properly.** The check that decides which impulses become a message had never worked, and let everything through. She also notices when you saw a message and passed it over for a day.
 - **A closed research interest has to earn its way back**, over about ten mentions.
+- **She recognises your habits when they come back in other words.** What she notices about how you talk and what you like counted as new each time it was worded differently, so she hardly ever learned any of it. In quiet moments a small Claude call, at most one every 15 minutes, now decides which of these notes mean the same, and they are counted together. The first start moves her old notes into a small database.
 - **The Soul tab shows the newest moment**, with the strongest beside it.
 - **"They" is the default** for a user who hasn't set their pronouns.
 - **The tool log can no longer be turned off.** The old settings `off` and `metadata` are now `minimal`: tool names, times and outcomes, where an opened image was stored, which faculty was reached for, and the kindled's private thought.
@@ -52,6 +53,7 @@ what each release has to clear.
 - **Your feelings are far less often stored as hers**, and a new memory is merged only with one of the same kind.
 - **Her cards come back after a reload:** messages of hers you haven't answered, for a day, and changes to her voice file you haven't decided on. A voice change is now shown and applied whole, and a "no" stays a no.
 - **The chat's text box and the buttons on her cards stay in the window**, however much is shown above them.
+- **On macOS the app opens large enough** to show the whole chat, the notices at the bottom and the setup buttons. They were cut off until you enlarged the window.
 - **Less memory use.** Background work and memory search could use up all the RAM of a small computer.
 - **A clock that ran ahead no longer stops her** for days or months after it is put right, and a long break fades the links between her memories by a week at most.
 - **Ollama:** tools and replies work in the app's chat again, and she is told the time.
