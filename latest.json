@@ -1,19 +1,27 @@
 {
-  "version": "0.0.42",
+  "version": "0.0.43",
   "notes": "See the release page for changes.",
-  "pub_date": "2026-09-10T17:08:44Z",
+  "pub_date": "2026-12-31T17:18:27Z",
   "platforms": {
     "darwin-aarch64": {
-      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVSSlRYRVBNeUtxbG1QRmZmSGEvMFJQODZzSTRQU0pXNXhQTzNieDZyc3B6U1FPWXp6akpERVIvRmF4aDRqUURoUXJpeVVHWnJGQjg2S3ZTaG1GU2NRbUQ5TUY5bWJUWWcwPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzg5MDU5Nzk0CWZpbGU6Q29tcGFuaW9uLkVtZXJnZW5jZV8wLjAuNDJfYWFyY2g2NC5kbWcKVEhZN010QXpRd2ZXNkxFMFJWK3Y5eG8zVGdxWEpKZ0ZNZ2hXVUZoTmVKSi8zNEs0WHIwTmY4bEF5dW5ZMkxTOVM2T3lCalc0ZUplQzVwSDZCdlc1RFE9PQo=",
-      "url": "https://github.com/hanamorix/companion-emergence/releases/download/v0.0.42/Companion.Emergence_0.0.42_aarch64.dmg"
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVSSlRYRVBNeUtxbG82UEJRV0lSUFJpZ2FycCtsbWd6MkRHTHFkcFI3bnA5L3hHSnkwZDEvbjFXaENMd0ZBQS9HbVJUWlkxZ3ZSenk1ZzZzNUJHR2ZoWFBUdDlPT2lvUUFBPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk4NzM3MDUxCWZpbGU6Q29tcGFuaW9uLkVtZXJnZW5jZV8wLjAuNDNfYWFyY2g2NC5hcHAudGFyLmd6ClJqSWZxWjFGVytmOWV1OFpWbnlsRGFoMWcva2UzVTFDU0xZeGRFdldRWGIrcTU1RHlrNWh6cDFhaS9RdVJ5Qm8yVzJwNGN2ZWtKVjBtY2ROODV0OENnPT0K",
+      "url": "https://github.com/hanamorix/companion-emergence/releases/download/v0.0.43/Companion.Emergence_0.0.43_aarch64.app.tar.gz"
     },
     "linux-x86_64": {
-      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVSSlRYRVBNeUtxbHBDYSsxSmZTcWpQT0FpM2tNakwzMGdWS1pPLytBR05FSDBzSWJzQ3dYb3o4VFpkcFJVK2c4a2RjWU9xTVhHaXJ2UjZ3Z0FGaXFkYjFrNXNJZXNwUkE4PQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzg5MDU5OTYwCWZpbGU6Q29tcGFuaW9uLkVtZXJnZW5jZV8wLjAuNDJfYW1kNjQuQXBwSW1hZ2UKcVhCSW5xUDBSR0lyeGJYMGxaeXVTVnZETGtoSjFJTFcxdTRrVWZjR0xvZGY5K0FjaXdMd1YrT2pMSnZQSTlFWFk2Y3pYUkhEUUU0dVI1UjhXYmVCQ3c9PQo=",
-      "url": "https://github.com/hanamorix/companion-emergence/releases/download/v0.0.42/Companion.Emergence_0.0.42_amd64.AppImage"
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVSSlRYRVBNeUtxbHM2TTJLNCtPTFNtYjducWpyVlZ4bUJOb2laYUo1Q0NnOWpkeDlZYzIxeUZod0wwRzhxM1JsUDVNRzZ2Yy9UM2tKTEIvQmNySGpIdkVMTzR1TmdENndrPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk4NzM2ODg1CWZpbGU6Q29tcGFuaW9uLkVtZXJnZW5jZV8wLjAuNDNfYW1kNjQuQXBwSW1hZ2UKRHM1WnBPYzF4bWx3VUpwTWhJSGlEOXZPK1N3VktrZDNpb1o2aDRBNmVEblF0ZHVieGw5bk96SEQ3c0lWSEZUdi9JKzgreGtOR3RFVVpQVk9HeUxIQnc9PQo=",
+      "url": "https://github.com/hanamorix/companion-emergence/releases/download/v0.0.43/Companion.Emergence_0.0.43_amd64.AppImage"
+    },
+    "windows-x86_64-msi": {
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVSSlRYRVBNeUtxbHNKUWc1dTZ0S1lkTUxoYVhjd2hqUkJreTNFcjJSdzN3bW44c1pLYm1JY2RxV1VvZ0s3bVVaOWdibDMvajMrRE1TR1NHaVFuNExNRUY2YTNjRFJmOWdrPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk4NzM3NDEyCWZpbGU6Q29tcGFuaW9uLkVtZXJnZW5jZV8wLjAuNDNfeDY0X2VuLVVTLm1zaQpicUVOSENpRkFSN2J3U2ROd2FVcXcxeUQyY0JwdzVGbEZQcjUvb1RQZFdsREp3NDBkTkpTbHdqTmRnUW9NUlo2TlAxcGYxemw5MXljWEh0VnpWU2lCUT09Cg==",
+      "url": "https://github.com/hanamorix/companion-emergence/releases/download/v0.0.43/Companion.Emergence_0.0.43_x64_en-US.msi"
+    },
+    "windows-x86_64-nsis": {
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVSSlRYRVBNeUtxbHJxbjZmUWVpQ204SHdwL0NGY1BmKzV2Vng4cnNNUmdjeXRkbzVnUjVhdEgxaldpSHowQ1ZlaDQwc3kxWXpNanlYejV5UXp4WmJPQUNCNUtFdnhERGdRPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk4NzM3NDExCWZpbGU6Q29tcGFuaW9uLkVtZXJnZW5jZV8wLjAuNDNfeDY0LXNldHVwLmV4ZQpZRkJIWFlUcjR5U1lyMmNRSEhQZTZFdTBkd0dEbnhibWY2YnlFKzEyL21WQUFrOTBaM0NsVjF2SnNCWVFnT011aXg2SmowTVBIaTNvQllYNzdzeWxCQT09Cg==",
+      "url": "https://github.com/hanamorix/companion-emergence/releases/download/v0.0.43/Companion.Emergence_0.0.43_x64-setup.exe"
     },
     "windows-x86_64": {
-      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVSSlRYRVBNeUtxbHV5M2J4NHpkYXpjcnR0Lys2ZzUzMlVVTUQrclVVbkFTOW5ZeklHaGxvTWV2ZzQvZGl0SFlQalg2QUtJWWpITUswKzN6eWtwcExqdkltaFdiNXlJbkE0PQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzg5MDYwMDg3CWZpbGU6Q29tcGFuaW9uLkVtZXJnZW5jZV8wLjAuNDJfeDY0X2VuLVVTLm1zaQo1eFZkZkE3VWx1dUJ4U3hiZi9STFJBRHJ5UUpZNktMdEZZcU9xOVRMdEc5VFFLTktrcFFVSWZkNnJFcEY1Zk5QWXVGSzI4ZDBLSWhSWkloeDQxUEhEUT09Cg==",
-      "url": "https://github.com/hanamorix/companion-emergence/releases/download/v0.0.42/Companion.Emergence_0.0.42_x64_en-US.msi"
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVSSlRYRVBNeUtxbHNKUWc1dTZ0S1lkTUxoYVhjd2hqUkJreTNFcjJSdzN3bW44c1pLYm1JY2RxV1VvZ0s3bVVaOWdibDMvajMrRE1TR1NHaVFuNExNRUY2YTNjRFJmOWdrPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk4NzM3NDEyCWZpbGU6Q29tcGFuaW9uLkVtZXJnZW5jZV8wLjAuNDNfeDY0X2VuLVVTLm1zaQpicUVOSENpRkFSN2J3U2ROd2FVcXcxeUQyY0JwdzVGbEZQcjUvb1RQZFdsREp3NDBkTkpTbHdqTmRnUW9NUlo2TlAxcGYxemw5MXljWEh0VnpWU2lCUT09Cg==",
+      "url": "https://github.com/hanamorix/companion-emergence/releases/download/v0.0.43/Companion.Emergence_0.0.43_x64_en-US.msi"
     }
   }
 }
