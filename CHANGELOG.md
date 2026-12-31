@@ -7,7 +7,7 @@ signing costs. See [`docs/roadmap.md`](docs/roadmap.md) for what's on
 deck and [`docs/release-checklist.md`](docs/release-checklist.md) for
 what each release has to clear.
 
-## 0.0.43 — not yet released
+## 0.0.43 — 2027-01-01
 
 **Her feelings run on a new engine, she finds memories by what they mean, and damaged files get repaired instead of skipped.**
 

@@ -525,7 +525,7 @@ a debug log. Remaining depth (grief-specific defers) tracked in
 Per-release detail is in [`CHANGELOG.md`](../CHANGELOG.md); these are the
 headlines.
 
-**v0.0.43 (not yet released)**
+**v0.0.43 (2027-01-01)**
 
 - **Emotion rework switch-over** (#240): one engine for feeling, readers
   moved onto it, old aggregate and decay pass retired. Remaining work is
