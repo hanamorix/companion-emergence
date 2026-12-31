@@ -30,7 +30,7 @@ jobs:
         run: gh release download v0.0.42 -R "$GITHUB_REPOSITORY" -p '*.AppImage' -D dl
         env:
           GH_TOKEN: ${{ github.token }}
-      - run: sudo apt-get update -qq && sudo apt-get install -y -qq xvfb dbus-x11 > /dev/null
+      - run: sudo apt-get update -qq && sudo apt-get install -y -qq xvfb dbus-x11 libegl1 libgl1 libgles2 libgbm1 libgl1-mesa-dri procps > /dev/null
       - name: Start the real app on a virtual screen
         run: |
           set +e -u
