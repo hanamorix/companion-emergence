@@ -13,13 +13,14 @@ what each release has to clear.
 
 > ### Before you update
 > - **The first start takes longer.** The app recalculates her feelings from her memories once, and shows how far it is.
-> - **It downloads its memory search models once**, the first one 2.2 GB, others later in the background. Until the first has arrived, memory search uses keywords only. The models run on your computer. Now and then Claude checks a few of the results, to keep the search well tuned.
+> - **It downloads its memory search models once**, about 5 GB in all: 2.2 GB first, the rest later in the background. Until the first has arrived, memory search uses keywords only. The models run on your computer. Now and then Claude checks a few of the results, to keep the search well tuned.
 > - **Your settings file changes its format.** `tunables.json` becomes `tunables.toml`, with a description above each setting. What you changed is carried over, and the old file is kept.
 
 ### Added
 - **Memory by meaning.** She used to find a memory only when the words matched. Now a search also finds what is close in meaning, in many languages, and keyword search always runs beside it. She also keeps a list of names she knows, so a name mentioned in passing isn't missed.
 - **New memories and dreams link to similar ones.** Links between memories fade, and almost nothing made new ones.
-- **Repair of damaged files.** A file the app can't read is repaired or put back from a backup, and what was taken out is normally kept for 14 days. The databases get a backup about every hour and a second one about every day. If the main database is damaged, the app stops, restores it and starts again, and the window says what is going on. Before it salvages a database without a backup, or replaces a damaged voice file, it asks you.
+- **Repair of damaged files.** A file the app can't read is repaired or put back from a backup, and what was taken out is normally kept for 14 days. If there is no good copy, a settings file starts again from standard values, and the window normally says what changed. The databases get a backup about every hour and a second one about every day. If the main database is damaged, the app stops, restores it and starts again, and the window says what is going on. Before it salvages a database without a backup, or replaces a damaged voice file, it asks you. After a repair of the Kindled Links database, every link that could send stays paused until you resume it or connect again, and the window says so.
+- **A crashed brain starts again by itself** while the app is open.
 - **Brain updates inside the app.** The Connection panel can fetch a newer brain between releases, check its signature and install it beside the release brain, which you can always go back to. `nell update` does the same in a terminal.
 - **The `nell` command on Linux and Windows.** The **install nell** button used to work on macOS only.
 - **More kinds of files, and several at once.** Send up to eight files with a message. She can read the text of PDFs, and long text files part by part.
@@ -56,7 +57,7 @@ what each release has to clear.
 - **Ollama:** tools and replies work in the app's chat again, and she is told the time.
 - **Web links open in your browser.** The sign-in and release links did nothing.
 - **The background service** can be removed on Linux and Windows, can be installed on Windows without admin rights, and is refused from an AppImage, where it could not have worked.
-- **Closing the app** lets running work finish, says what it is waiting for, and offers to force it after three minutes.
+- **Restarting or stopping the brain** lets running work finish, says what it is waiting for, and offers to force it after three minutes.
 
 ### Privacy and security
 - **Only the tools she needs.** Background jobs could use every tool of the Claude command line, including the shell. Each call now gets a fixed list.
