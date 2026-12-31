@@ -66,6 +66,7 @@ describe("damageNoticeMessage", () => {
     [{ state: "cannot_be_read_or_fixed", words: "works.db cannot be read or repaired." }, "works.db cannot be read or repaired."],
     [{ state: "something new" }, `out of date: ${named}. The app does not know of a repair`],
     [{}, `out of date: ${named}. The app does not know of a repair`],
+    [{ state: "something new" }, "If that doesn't help, check that the disk is not full or read-only."],
   ])("says the state of %j", (note, part) => {
     expect(damageNoticeMessage({ databases, ...note }, false)).toContain(part);
   });

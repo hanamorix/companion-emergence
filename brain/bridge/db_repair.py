@@ -682,7 +682,7 @@ def _repair(persona_dir: Path, offer: _HeldOffer) -> bool:
             logger.error("repair of %s failed", persona_dir.name, exc_info=without_messages())
             damage_note.set_failed(persona_dir, exc)
             note = dev_constants.DAMAGE_NOTE_FILENAME
-            detail = f"the repair failed: {exc}"
+            detail = f"the repair failed: {str(exc) or type(exc).__name__}"
             _report(persona_dir, note, "repair_retried", detail, failed=True)
             offer.sleep(_delay(failures))
             failures += 1
