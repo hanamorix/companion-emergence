@@ -1,0 +1,180 @@
+name: test-installers
+
+# TEMPORARY, never merge: Windows and Linux installers of 0.0.43 for testers, before there is a tag.
+# The build and smoke steps are those of release.yml. Nothing is signed or published: a tag, even a
+# pre-release one, would push latest.json to the latest-release branch and offer the build to every user.
+on:
+  push:
+    branches: [hana/test-installers]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: ${{ matrix.platform.label }}
+    strategy:
+      fail-fast: false
+      matrix:
+        platform:
+          - { label: linux-x86_64,   os: ubuntu-22.04, bundles: 'deb,appimage' }
+          - { label: windows-x86_64, os: windows-2022, bundles: 'msi,nsis' }
+    runs-on: ${{ matrix.platform.os }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v8.1.0
+        with:
+          enable-cache: true
+
+      - name: Install Python 3.13 (for `uv build`)
+        run: uv python install 3.13
+
+      - name: Install pnpm
+        uses: pnpm/action-setup@v6
+        with:
+          version: 9
+
+      - name: Install Node 22
+        uses: actions/setup-node@v6
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: app/pnpm-lock.yaml
+
+      - name: Linux — install Tauri system deps
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev \
+            libappindicator3-dev \
+            librsvg2-dev \
+            patchelf \
+            libssl-dev
+
+      - name: Frontend dependencies
+        working-directory: app
+        run: pnpm install --frozen-lockfile
+
+      - name: Build Python wheel + sync uv env
+        run: uv sync --all-extras --locked
+
+      - name: Build Tauri bundle (runs build_python_runtime.sh
+              via beforeBuildCommand)
+        working-directory: app
+        run: pnpm tauri build --bundles ${{ matrix.platform.bundles }}
+        shell: bash
+
+      - name: Validate bundled Python runtime
+        working-directory: app/src-tauri
+        run: |
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            PY="python-runtime/python.exe"
+          else
+            PY="python-runtime/bin/python3"
+            file "$PY" || true
+          fi
+          "$PY" -c "import platform, sys; import brain, fastapi, uvicorn; print(sys.executable); print(platform.platform(), platform.machine())"
+        shell: bash
+
+      - name: Smoke bundled brain CLI
+        working-directory: app/src-tauri
+        run: |
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            PY="python-runtime/python.exe"
+            # Git Bash on Windows can't exec the bundled nell.bat
+            # through a Unix-style relative path. Mimic what the .bat
+            # does at runtime — invoke python.exe directly with the
+            # same -c incantation. Functionally equivalent for the
+            # smoke check.
+            NELL=("$PY" "-c" "from brain.cli import main; main()")
+          else
+            PY="python-runtime/bin/python3"
+            NELL=("python-runtime/bin/nell")
+          fi
+          TMP_HOME="$("$PY" -c "import tempfile; print(tempfile.mkdtemp(prefix='nell-smoke-'))")"
+          cleanup() {
+            NELLBRAIN_HOME="$TMP_HOME" "$PY" -c "import os, shutil; shutil.rmtree(os.environ['NELLBRAIN_HOME'], ignore_errors=True)"
+          }
+          trap cleanup EXIT
+
+          "${NELL[@]}" --version
+          NELLBRAIN_HOME="$TMP_HOME" "${NELL[@]}" init \
+            --persona smoke_persona \
+            --user-name Smoke \
+            --voice-template default \
+            --fresh
+          NELLBRAIN_HOME="$TMP_HOME" "$PY" -c "import os; from pathlib import Path; assert (Path(os.environ['NELLBRAIN_HOME']) / 'personas' / 'smoke_persona' / 'persona_config.json').is_file()"
+          NELLBRAIN_HOME="$TMP_HOME" "${NELL[@]}" status --persona smoke_persona
+        shell: bash
+
+      # #408: the Linux "nell" shortcut runs the AppImage with --companion-nell-cli. This is a
+      # RELEASE-time gate (this workflow runs only on a release tag): it checks, with the real
+      # AppImage, that python starts under AppRun's environment, the caller's directory is restored
+      # and the exit status is passed through. It runs before signing and publishing, so a failure
+      # stops this leg's assets. The same script can be run by hand against any built AppImage.
+      - name: Smoke AppImage CLI mode
+        if: runner.os == 'Linux'
+        working-directory: app/src-tauri
+        run: |
+          APPIMAGE="$(ls target/release/bundle/appimage/*.AppImage | head -1)"
+          bash ../../scripts/appimage_cli_smoke.sh "$APPIMAGE"
+        shell: bash
+
+      - name: Prepare release artifacts and checksums
+        working-directory: app/src-tauri
+        env:
+          PLATFORM_LABEL: ${{ matrix.platform.label }}
+        run: |
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            PY="python-runtime/python.exe"
+          else
+            PY="python-runtime/bin/python3"
+          fi
+          "$PY" - <<'PY'
+          import hashlib
+          import os
+          import shutil
+          from pathlib import Path
+
+          label = os.environ["PLATFORM_LABEL"]
+          root = Path("target/release/bundle")
+          out_dir = Path("target/release/release-assets")
+          out_dir.mkdir(parents=True, exist_ok=True)
+          suffixes = (".dmg", ".app.tar.gz", ".deb", ".AppImage", ".msi", ".exe")
+          packages = sorted(
+              path for path in root.rglob("*")
+              if path.is_file() and path.name.endswith(suffixes)
+          )
+          if not packages:
+              raise SystemExit(f"no release package files found under {root}")
+          files = []
+          for path in packages:
+              # GitHub Release URLs are easier to document and copy/paste
+              # when the product-name space is replaced consistently.
+              target = out_dir / path.name.replace("Companion Emergence", "Companion.Emergence")
+              shutil.copy2(path, target)
+              files.append(target)
+          out = out_dir / f"SHA256SUMS-{label}.txt"
+          with out.open("w", encoding="utf-8", newline="\n") as handle:
+              for path in files:
+                  digest = hashlib.sha256(path.read_bytes()).hexdigest()
+                  handle.write(f"{digest}  {path.name}\n")
+          print(out)
+          print(out.read_text(encoding="utf-8"))
+          PY
+        shell: bash
+
+      - name: Upload the installers
+        uses: actions/upload-artifact@v7
+        with:
+          name: TEST-0.0.43-${{ matrix.platform.label }}
+          path: app/src-tauri/target/release/release-assets/*
+          if-no-files-found: error
+          retention-days: 14
