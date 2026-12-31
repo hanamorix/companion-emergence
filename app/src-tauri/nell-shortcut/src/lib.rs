@@ -17,8 +17,8 @@ mod glue_unix;
 mod glue_windows;
 
 pub use cli_mode::{
-    build_nell_command, cwd_hint_needed, derive_cli_nell_path, parse_cli_mode, resolve_cli_cwd,
-    scrub_apprun_env, try_run_nell_cli, valid_appdir, CliMode,
+    build_nell_command, cwd_hint_needed, derive_cli_nell_path, leave_appimage, leave_appimage_with,
+    parse_cli_mode, resolve_cli_cwd, scrub_apprun_env, try_run_nell_cli, valid_appdir, CliMode,
 };
 #[cfg(unix)]
 pub use glue_unix::{install_script_shim, prepare_linux_symlink, refresh_shim_at};
