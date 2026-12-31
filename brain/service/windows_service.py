@@ -208,7 +208,18 @@ def _supervisor_args(persona: str) -> str:
     return f'supervisor run --persona "{persona}" --client-origin task-scheduler --idle-shutdown 0'
 
 
-def _task_action_for_nell_path(persona: str, nell_path: Path) -> WindowsTaskAction:
+def _python_literal(text: str) -> str:
+    """``text`` as a Python string literal for a ``-c "..."`` argument in a task: ASCII only, and without the characters
+    that end the argument (``"``) or the literal (``'``), or that Task Scheduler may expand (``%NAME%``, ``$(Arg0)``)."""
+    escaped = text.encode("unicode_escape").decode("ascii")
+    for char in "\"'%$":
+        escaped = escaped.replace(char, f"\\x{ord(char):02x}")
+    return f"'{escaped}'"
+
+
+def _task_action_for_nell_path(
+    persona: str, nell_path: Path, home: str | None = None
+) -> WindowsTaskAction:
     """Resolve the Task Scheduler ``<Exec>`` command + arguments.
 
     For the bundled-runtime case (``nell.bat`` sitting in a ``Scripts/``
@@ -227,14 +238,21 @@ def _task_action_for_nell_path(persona: str, nell_path: Path) -> WindowsTaskActi
     ENV PARITY NOTE: ``nell.bat`` sets no environment variables — it
     only resolves ``python.exe`` by relative path and passes ``%*``.
     The ``pythonw.exe -c`` action is therefore parity-equivalent.
-    KINDLED_HOME is already passed via the Task XML ``<Environment>``
-    block when ``nellbrain_home`` is provided; PYTHONPATH for a bundled
-    runtime is satisfied by site-packages being inside the runtime tree.
+    PYTHONPATH for a bundled runtime is satisfied by site-packages being
+    inside the runtime tree.
 
     For any other nell entry point (``nell.exe``, system PATH ``nell``,
     absolute paths), the command is used as-is — those are console apps
     but they're not launched at logon via Task Scheduler from a bundled
     runtime, so the window-visibility concern does not apply.
+
+    ``home`` (#1091) is a custom data folder. Task Scheduler cannot set a
+    variable for a task: ``<Exec>`` takes only Command, Arguments and
+    WorkingDirectory, and a definition with anything else is refused. So the
+    action sets KINDLED_HOME itself. In the bundled runtime that has to be
+    before the ``site`` step, where the brain-overlay hook reads the folder
+    (``brain/update/overlay_hook.py``): ``-S`` holds that step back and
+    ``site.main()`` runs it. Any other nell is started through ``cmd.exe``.
     """
     args = _supervisor_args(persona)
     if nell_path.name.lower() == "nell.bat" and nell_path.parent.name.lower() == "scripts":
@@ -245,9 +263,18 @@ def _task_action_for_nell_path(persona: str, nell_path: Path) -> WindowsTaskActi
                 f"windowless Task Scheduler launch requires pythonw.exe next to bundled runtime: {pythonw}"
             )
         code = "import sys; from brain.cli import main; sys.exit(main())"
+        flags = ""
+        if home is not None:
+            code = f"import os, site; os.environ['KINDLED_HOME'] = {_python_literal(home)}; site.main(); {code}"
+            flags = "-S "
         return WindowsTaskAction(
             command=str(pythonw),
-            arguments=f'-c "{code}" {args}',
+            arguments=f'{flags}-c "{code}" {args}',
+        )
+    if home is not None:
+        return WindowsTaskAction(
+            command="%SystemRoot%\\System32\\cmd.exe",
+            arguments=f'/d /s /c "set "KINDLED_HOME={home}"&& "{nell_path}" {args}"',
         )
     return WindowsTaskAction(command=str(nell_path), arguments=args)
 
@@ -315,7 +342,9 @@ def build_task_xml(
     if nell_path_resolved.exists():
         nell_path_resolved = nell_path_resolved.resolve()
 
-    action = _task_action_for_nell_path(persona, nell_path_resolved)
+    # Absolute, as launchd and systemd write it: the task starts in another working directory.
+    home = os.path.abspath(Path(nellbrain_home).expanduser()) if nellbrain_home is not None else None
+    action = _task_action_for_nell_path(persona, nell_path_resolved, home)
 
     # Working directory and stdout/stderr can't be set per-task in
     # Task Scheduler the way launchd / systemd do — we let the runner
@@ -326,16 +355,6 @@ def build_task_xml(
 
     resolved_user = user_id if user_id is not None else task_user_id()
     user_node = f"      <UserId>{_xml_escape(resolved_user)}</UserId>\n" if resolved_user else ""
-
-    env_block = ""
-    if nellbrain_home is not None:
-        nellbrain_home_str = _xml_escape(str(Path(nellbrain_home).expanduser()))
-        env_block = (
-            "    <Environment>\n"
-            f"      <Variable><Name>KINDLED_HOME</Name>"
-            f"<Value>{nellbrain_home_str}</Value></Variable>\n"
-            "    </Environment>\n"
-        )
 
     return (
         '<?xml version="1.0" encoding="UTF-16"?>\n'
@@ -386,7 +405,6 @@ def build_task_xml(
         "    <Exec>\n"
         f"      <Command>{_xml_escape(action.command)}</Command>\n"
         f"      <Arguments>{_xml_escape(action.arguments)}</Arguments>\n"
-        f"{env_block}"
         "    </Exec>\n"
         "  </Actions>\n"
         "</Task>\n"

@@ -61,6 +61,7 @@ from brain.paths import (
     get_home,
     get_log_dir,
     get_persona_dir,
+    home_override,
     kindled_name,
     list_persona_names,
 )
@@ -558,6 +559,14 @@ def _service_status_field(status: object, *names: str, default: object = None) -
     return default
 
 
+def _service_home(args: argparse.Namespace) -> str | None:
+    """The data folder to write into the service: ``--nellbrain-home``, else the one this process was given (#1091).
+
+    A service does not inherit this process's environment, so without this it looks in the default folder. None (the
+    default folder) leaves the service config as it is without a custom folder."""
+    return args.nellbrain_home if args.nellbrain_home is not None else home_override()
+
+
 def _service_print_plist_handler(args: argparse.Namespace) -> int:
     """Print the macOS LaunchAgent plist for a persona without installing it."""
     from brain import service as _service
@@ -580,7 +589,7 @@ def _service_print_plist_handler(args: argparse.Namespace) -> int:
             persona=args.persona,
             nell_path=nell_path,
             env_path=args.env_path,
-            nellbrain_home=args.nellbrain_home,
+            nellbrain_home=_service_home(args),
         )
     except LaunchdConfigError as exc:
         print(f"service print-plist: {exc}", file=sys.stderr)
@@ -631,7 +640,7 @@ def _service_install_handler(args: argparse.Namespace) -> int:
                     persona=args.persona,
                     nell_path=nell_path,
                     env_path=args.env_path,
-                    nellbrain_home=args.nellbrain_home,
+                    nellbrain_home=_service_home(args),
                 ),
                 end="",
             )
@@ -640,7 +649,7 @@ def _service_install_handler(args: argparse.Namespace) -> int:
             persona=args.persona,
             nell_path=nell_path,
             env_path=args.env_path,
-            nellbrain_home=args.nellbrain_home,
+            nellbrain_home=_service_home(args),
         )
     except _service_backend_errors(backend) as exc:
         print(f"service install: {exc}", file=sys.stderr)
@@ -3861,8 +3870,8 @@ def _build_parser() -> argparse.ArgumentParser:
     svc_print.add_argument(
         "--nellbrain-home",
         default=None,
-        help="Optional KINDLED_HOME value to embed in the LaunchAgent environment. "
-        "Accepts the older NELLBRAIN_HOME spelling for compatibility.",
+        help="Data folder the service uses. Default: this command's own KINDLED_HOME "
+        "(or the older NELLBRAIN_HOME), else the standard folder.",
     )
     svc_print.set_defaults(func=_service_print_plist_handler)
 
@@ -3874,8 +3883,8 @@ def _build_parser() -> argparse.ArgumentParser:
     svc_install.add_argument(
         "--nellbrain-home",
         default=None,
-        help="Optional KINDLED_HOME value to embed in the LaunchAgent environment. "
-        "Accepts the older NELLBRAIN_HOME spelling for compatibility.",
+        help="Data folder the service uses. Default: this command's own KINDLED_HOME "
+        "(or the older NELLBRAIN_HOME), else the standard folder.",
     )
     svc_install.add_argument(
         "--dry-run",
