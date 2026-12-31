@@ -31,10 +31,11 @@ def main():
     elif a[:2] == ["auth", "status"]:
         out = json.dumps({"loggedIn": not os.path.exists(os.environ["STAND_IN_LOG"] + ".signed-out")})
     elif a[:2] == ["auth", "login"]:
-        print("Opening browser to sign in...\nIf the browser didn't open, visit: https://probe.invalid/sign-in?code=true&x=1", flush=True)
+        print("Opening browser to sign in...\nIf the browser didn't open, visit: https://claude.com/cai/oauth/authorize?code=true&client_id=probe&x=1", flush=True)
         row["code"] = sys.stdin.readline().strip()
         if row["code"] == "test-code": os.remove(os.environ["STAND_IN_LOG"] + ".signed-out")
-        out = "Login successful."
+        with open(os.environ["STAND_IN_LOG"], "a", encoding="utf-8") as f: f.write(json.dumps(row) + "\n")
+        os._exit(0 if row["code"] == "test-code" else 1)  # the app no longer reads our output
     else:
         prompt = sys.stdin.buffer.read().decode("utf-8", "replace")
         row["prompt_end"] = prompt[-160:]

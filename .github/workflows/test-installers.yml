@@ -34,6 +34,9 @@ jobs:
           github-token: ${{ github.token }}
           path: dl
       - run: python -m pip install -q pillow pynput ./.github/probe/stub
+      - name: Keep the test away from Claude's real site
+        shell: bash
+        run: if [ "$RUNNER_OS" = Windows ]; then echo "127.0.0.1 claude.com" >> /c/Windows/System32/drivers/etc/hosts; else echo "127.0.0.1 claude.com" | sudo tee -a /etc/hosts; fi
       - name: Install and drive (Linux)
         if: runner.os == 'Linux'
         run: |
