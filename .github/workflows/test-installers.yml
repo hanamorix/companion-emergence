@@ -1,6 +1,6 @@
 name: test-installers
 
-# TEMPORARY, never merge. Starts the installers that run 52954669292 built, the way a user does.
+# TEMPORARY, never merge. Installs what run 52954669292 built and drives the real window, with a stand-in for claude.
 on:
   push:
     branches: [hana/test-installers]
@@ -11,48 +11,55 @@ permissions:
 
 jobs:
   probe:
-    name: ${{ matrix.kind }} on ${{ matrix.os }}
+    name: ${{ matrix.kind }}
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-22.04, ubuntu-24.04]
-        kind: [appimage, deb]
+        include:
+          - { kind: appimage, os: ubuntu-24.04, build: linux-x86_64 }
+          - { kind: deb, os: ubuntu-24.04, build: linux-x86_64 }
+          - { kind: setup-exe, os: windows-2022, build: windows-x86_64 }
+          - { kind: msi, os: windows-2025, build: windows-x86_64 }
+    env:
+      CLICK: ""
+      PYTHONUTF8: "1"
     steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with: { python-version: "3.13" }
       - uses: actions/download-artifact@v7
         with:
-          name: TEST-0.0.43-linux-x86_64
+          name: TEST-0.0.43-${{ matrix.build }}
           run-id: 52954669292
           github-token: ${{ github.token }}
           path: dl
-      - name: Start the real app
+      - run: python -m pip install -q pillow pynput ./.github/probe/stub
+      - name: Install and drive (Linux)
+        if: runner.os == 'Linux'
         run: |
-          set +e -u
-          sudo apt-get update -qq; sudo apt-get install -y -qq xvfb dbus-x11 libegl1 libgl1 libgles2 libgbm1 libgl1-mesa-dri > /dev/null
-          sudo apt-get install -y -qq libfuse2t64 > /dev/null 2>&1 || sudo apt-get install -y -qq libfuse2 > /dev/null
-          if [ "${{ matrix.kind }}" = deb ]; then
-            sudo apt-get install -y -qq "$(realpath dl/*.deb)" > /dev/null || exit 1
-            APP=/usr/bin/nellface; N="/usr/lib/Companion Emergence/python-runtime/bin/nell"; NELL() { "$N" "$@"; }
-          else
-            APP="$(realpath dl/*.AppImage)"; chmod +x "$APP"; NELL() { "$APP" --companion-nell-cli "$@"; }
-          fi
-          cd "$(mktemp -d)"; mkdir bin
-          printf '#!/bin/sh\n{ echo "claude $*"; env | grep -E "^(PYTHON|LD_LIB|APPDIR|APPIMAGE)"; } >> "%s/claude.log"\nexit 97\n' "$PWD" > bin/claude; chmod +x bin/claude
-          export PATH="$PWD/bin:$PATH" KINDLED_HOME="$PWD/home"
-          NELL init --persona probe --user-name Probe --voice-template default --fresh > /dev/null || exit 1
-          printf '{"selected_persona": "probe", "always_on_top": false, "reduced_motion": false}\n' > home/app_config.json
-          mkdir -p home/claude-config; touch home/claude-config/.brain-authed  # makes the app ask `claude auth status`
-          B=home/personas/probe/bridge.json
-          health() { [ -f $B ] && curl -s -m 5 -H "Authorization: Bearer $(python3 -c "import json;print(json.load(open('$B')).get('auth_token') or '')")" "http://127.0.0.1:$(python3 -c "import json;print(json.load(open('$B'))['port'])")/health"; }
-          OK=0
-          for round in first-start start-again; do
-            dbus-run-session xvfb-run -a "$APP" > app-$round.log 2>&1 &
-            H=; for i in $(seq 1 24); do sleep 5; H=$(health); [ -n "$H" ] && break; done
-            echo "RESULT $round health after $((i*5))s: $(echo "${H:-NONE}" | cut -c1-260)"; [ -n "$H" ] && OK=$((OK+1))
-            P=$(python3 -c "import json;print(json.load(open('$B')).get('pid') or '')" 2>/dev/null); echo "RESULT $round brain: $(tr '\0' ' ' < /proc/${P:-0}/cmdline | cut -c1-200)"
-            tr '\0' '\n' < /proc/${P:-0}/environ | grep -E "^(PYTHON|LD_LIB|APPDIR|APPIMAGE=)" | sed "s/^/BRAIN ENV /"
-            sleep 10; pkill -x nellface; sleep 5; pkill -f python-runtime; sleep 5
-          done
-          sed 's/^/CLAUDE /' claude.log 2>/dev/null | sort | uniq -c | head -20
-          echo "FAILURES: $(tail -c 1500 home/launch-failures.log 2>/dev/null || echo none)"; tail -4 app-*.log | cut -c1-300
-          [ $OK = 2 ]
+          sudo apt-get update -qq; sudo apt-get install -y -qq xvfb openbox xdotool dbus-x11 libegl1 libgl1 libgles2 libgbm1 libgl1-mesa-dri libfuse2t64 > /dev/null
+          export PROBE_DIR="$RUNNER_TEMP/probe"; mkdir -p "$PROBE_DIR"; chmod +x dl/*.AppImage
+          if [ "${{ matrix.kind }}" = deb ]; then sudo apt-get install -y -qq "$(realpath dl/*.deb)" > /dev/null; APP=/usr/bin/nellface; NELL=("/usr/lib/Companion Emergence/python-runtime/bin/nell"); else APP="$(realpath dl/*.AppImage)"; NELL=("$APP" --companion-nell-cli); fi
+          cat > go.sh <<'P'
+          openbox & sleep 2; python .github/probe/drive.py "$@"
+          P
+          dbus-run-session xvfb-run -a -s "-screen 0 1440x900x24" bash go.sh "$APP" "${NELL[@]}"
+      - name: Install and drive (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $env:PROBE_DIR = "$env:RUNNER_TEMP\probe"; New-Item -ItemType Directory $env:PROBE_DIR | Out-Null
+          if ("${{ matrix.kind }}" -eq "msi") { $p = Start-Process msiexec -ArgumentList "/i `"$((Get-Item dl\*.msi).FullName)`" /qn" -Wait -PassThru } else { $p = Start-Process (Get-Item dl\*setup.exe).FullName -ArgumentList "/S" -Wait -PassThru }
+          "RESULT installer exit $($p.ExitCode)"
+          $app = Get-ChildItem "$env:LOCALAPPDATA\Companion Emergence","$env:ProgramFiles\Companion Emergence" -Filter nellface.exe -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
+          $nell = Get-ChildItem $app.DirectoryName -Filter "nell.*" -Recurse | Where-Object { $_.Extension -in ".bat",".cmd",".exe" } | Select-Object -First 1
+          "RESULT installed $($app.FullName) | $($nell.FullName)"
+          python .github/probe/drive.py $app.FullName $nell.FullName
+          exit $LASTEXITCODE
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: shots-${{ matrix.kind }}
+          path: ${{ runner.temp }}/probe/shots
+          retention-days: 14

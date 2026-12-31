@@ -1,0 +1,10 @@
+[build-system]
+requires = ["setuptools"]
+build-backend = "setuptools.build_meta"
+[project]
+name = "claude-stand-in"
+version = "0"
+[project.scripts]
+claude = "stand_in:main"
+[tool.setuptools]
+py-modules = ["stand_in"]
