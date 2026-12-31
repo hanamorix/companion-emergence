@@ -2801,3 +2801,15 @@ def test_a_repair_of_the_links_sends_nothing_until_a_link_is_resumed(persona, st
     assert "session_open" not in notice and opening["session_id"] not in (reply["session_id"], undated["session_id"])
     (told,) = question_notice.read(persona)["info"]
     assert ("put back as they were on" if way == "restore" else "rebuilt from a damaged file") in told["why"]
+
+
+def test_the_room_check_counts_a_wal_that_an_earlier_attempt_moved_aside(persona, monkeypatch):
+    _pair(persona)
+    databases = [persona / name for name in PAIR]
+    monkeypatch.setattr(db_repair.shutil, "disk_usage", lambda _: shutil._ntuple_diskusage(1, 1, 1 << 20))
+    db_repair._check_room(persona, databases)  # a MiB is enough for the small pair
+    kept = sqlite_open.link_aside(databases[0], persona, "2026-01-01T00-00-00.000000Z")
+    kept.with_name(kept.name + "-wal").write_bytes(b"x" * (1 << 20))
+    os.utime(databases[0], (0, 0))  # not written since it was kept
+    with pytest.raises(OSError, match="not enough free space"):
+        db_repair._check_room(persona, databases)
