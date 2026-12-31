@@ -1,221 +1,58 @@
 name: test-installers
 
-# TEMPORARY, never merge: Windows and Linux installers of 0.0.43 for testers, before there is a tag.
-# The build and smoke steps are those of release.yml. Nothing is signed or published: a tag, even a
-# pre-release one, would push latest.json to the latest-release branch and offer the build to every user.
+# TEMPORARY, never merge. Starts the installers that run 52954669292 built, the way a user does.
 on:
   push:
     branches: [hana/test-installers]
 
 permissions:
   contents: read
+  actions: read
 
 jobs:
-  build:
-    name: ${{ matrix.platform.label }}
+  probe:
+    name: ${{ matrix.kind }} on ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
-        platform:
-          - { label: linux-x86_64,   os: ubuntu-22.04, bundles: 'deb,appimage' }
-          - { label: windows-x86_64, os: windows-2022, bundles: 'msi,nsis' }
-    runs-on: ${{ matrix.platform.os }}
+        os: [ubuntu-22.04, ubuntu-24.04]
+        kind: [appimage, deb]
     steps:
-      - name: Checkout
-        uses: actions/checkout@v6
-
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: Install uv
-        uses: astral-sh/setup-uv@v8.1.0
+      - uses: actions/download-artifact@v7
         with:
-          enable-cache: true
-
-      - name: Install Python 3.13 (for `uv build`)
-        run: uv python install 3.13
-
-      - name: Install pnpm
-        uses: pnpm/action-setup@v6
-        with:
-          version: 9
-
-      - name: Install Node 22
-        uses: actions/setup-node@v6
-        with:
-          node-version: 22
-          cache: pnpm
-          cache-dependency-path: app/pnpm-lock.yaml
-
-      - name: Linux — install Tauri system deps
-        if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y \
-            libwebkit2gtk-4.1-dev \
-            libappindicator3-dev \
-            librsvg2-dev \
-            patchelf \
-            libssl-dev
-
-      - name: Frontend dependencies
-        working-directory: app
-        run: pnpm install --frozen-lockfile
-
-      - name: Build Python wheel + sync uv env
-        run: uv sync --all-extras --locked
-
-      - name: Build Tauri bundle (runs build_python_runtime.sh
-              via beforeBuildCommand)
-        working-directory: app
-        run: pnpm tauri build --verbose --bundles ${{ matrix.platform.bundles }}
-        shell: bash
-
-      - name: Validate bundled Python runtime
-        working-directory: app/src-tauri
-        run: |
-          if [ "$RUNNER_OS" = "Windows" ]; then
-            PY="python-runtime/python.exe"
-          else
-            PY="python-runtime/bin/python3"
-            file "$PY" || true
-          fi
-          "$PY" -c "import platform, sys; import brain, fastapi, uvicorn; print(sys.executable); print(platform.platform(), platform.machine())"
-        shell: bash
-
-      - name: Smoke bundled brain CLI
-        working-directory: app/src-tauri
-        run: |
-          if [ "$RUNNER_OS" = "Windows" ]; then
-            PY="python-runtime/python.exe"
-            # Git Bash on Windows can't exec the bundled nell.bat
-            # through a Unix-style relative path. Mimic what the .bat
-            # does at runtime — invoke python.exe directly with the
-            # same -c incantation. Functionally equivalent for the
-            # smoke check.
-            NELL=("$PY" "-c" "from brain.cli import main; main()")
-          else
-            PY="python-runtime/bin/python3"
-            NELL=("python-runtime/bin/nell")
-          fi
-          TMP_HOME="$("$PY" -c "import tempfile; print(tempfile.mkdtemp(prefix='nell-smoke-'))")"
-          cleanup() {
-            NELLBRAIN_HOME="$TMP_HOME" "$PY" -c "import os, shutil; shutil.rmtree(os.environ['NELLBRAIN_HOME'], ignore_errors=True)"
-          }
-          trap cleanup EXIT
-
-          "${NELL[@]}" --version
-          NELLBRAIN_HOME="$TMP_HOME" "${NELL[@]}" init \
-            --persona smoke_persona \
-            --user-name Smoke \
-            --voice-template default \
-            --fresh
-          NELLBRAIN_HOME="$TMP_HOME" "$PY" -c "import os; from pathlib import Path; assert (Path(os.environ['NELLBRAIN_HOME']) / 'personas' / 'smoke_persona' / 'persona_config.json').is_file()"
-          NELLBRAIN_HOME="$TMP_HOME" "${NELL[@]}" status --persona smoke_persona
-        shell: bash
-
-      # #408: the Linux "nell" shortcut runs the AppImage with --companion-nell-cli. This is a
-      # RELEASE-time gate (this workflow runs only on a release tag): it checks, with the real
-      # AppImage, that python starts under AppRun's environment, the caller's directory is restored
-      # and the exit status is passed through. It runs before signing and publishing, so a failure
-      # stops this leg's assets. The same script can be run by hand against any built AppImage.
-      - name: Smoke AppImage CLI mode
-        if: runner.os == 'Linux'
-        working-directory: app/src-tauri
-        run: |
-          APPIMAGE="$(ls target/release/bundle/appimage/*.AppImage | head -1)"
-          bash ../../scripts/appimage_cli_smoke.sh "$APPIMAGE"
-        shell: bash
-
-      - name: Load the search libraries from inside the AppImage
-        if: runner.os == 'Linux'
-        working-directory: app/src-tauri
-        run: |
-          set -euo pipefail
-          APPIMAGE="$(realpath "$(ls target/release/bundle/appimage/*.AppImage | head -1)")"
-          ls -la target/release/bundle/appimage/*.AppImage target/release/bundle/deb/*.deb
-          cd "$(mktemp -d)" && "$APPIMAGE" --appimage-extract > /dev/null
-          du -sh squashfs-root "squashfs-root/usr/lib/Companion Emergence/python-runtime"
-          echo "copied into usr/lib:"; find squashfs-root/usr/lib -maxdepth 1 -name '*.so*' -type f -size +20M -exec ls -la {} +
-          "squashfs-root/usr/lib/Companion Emergence/python-runtime/bin/python3" -c "
-          import torch, onnxruntime, fastembed, sentence_transformers, pyarrow, peft, datasets
-          print('loaded; torch', torch.__version__, torch.ones(2, 2).matmul(torch.ones(2, 2)).tolist())"
-        shell: bash
-
-      - name: Prepare release artifacts and checksums
-        working-directory: app/src-tauri
-        env:
-          PLATFORM_LABEL: ${{ matrix.platform.label }}
-        run: |
-          if [ "$RUNNER_OS" = "Windows" ]; then
-            PY="python-runtime/python.exe"
-          else
-            PY="python-runtime/bin/python3"
-          fi
-          "$PY" - <<'PY'
-          import hashlib
-          import os
-          import shutil
-          from pathlib import Path
-
-          label = os.environ["PLATFORM_LABEL"]
-          root = Path("target/release/bundle")
-          out_dir = Path("target/release/release-assets")
-          out_dir.mkdir(parents=True, exist_ok=True)
-          suffixes = (".dmg", ".app.tar.gz", ".deb", ".AppImage", ".msi", ".exe")
-          packages = sorted(
-              path for path in root.rglob("*")
-              if path.is_file() and path.name.endswith(suffixes)
-          )
-          if not packages:
-              raise SystemExit(f"no release package files found under {root}")
-          files = []
-          for path in packages:
-              # GitHub Release URLs are easier to document and copy/paste
-              # when the product-name space is replaced consistently.
-              target = out_dir / path.name.replace("Companion Emergence", "Companion.Emergence")
-              shutil.copy2(path, target)
-              files.append(target)
-          out = out_dir / f"SHA256SUMS-{label}.txt"
-          with out.open("w", encoding="utf-8", newline="\n") as handle:
-              for path in files:
-                  digest = hashlib.sha256(path.read_bytes()).hexdigest()
-                  handle.write(f"{digest}  {path.name}\n")
-          print(out)
-          print(out.read_text(encoding="utf-8"))
-          PY
-        shell: bash
-
-      - name: Upload the installers
-        uses: actions/upload-artifact@v7
-        with:
-          name: TEST-0.0.43-${{ matrix.platform.label }}
-          path: app/src-tauri/target/release/release-assets/*
-          if-no-files-found: error
-          retention-days: 14
-
-      - name: Start the real app from the AppImage
-        if: runner.os == 'Linux'
+          name: TEST-0.0.43-linux-x86_64
+          run-id: 52954669292
+          github-token: ${{ github.token }}
+          path: dl
+      - name: Start the real app
         run: |
           set +e -u
-          sudo apt-get install -y -qq xvfb dbus-x11 libegl1 libgl1 libgles2 libgbm1 libgl1-mesa-dri > /dev/null
-          A="$(realpath "$(ls app/src-tauri/target/release/bundle/appimage/*.AppImage | head -1)")"
+          sudo apt-get update -qq; sudo apt-get install -y -qq xvfb dbus-x11 libegl1 libgl1 libgles2 libgbm1 libgl1-mesa-dri > /dev/null
+          sudo apt-get install -y -qq libfuse2t64 > /dev/null 2>&1 || sudo apt-get install -y -qq libfuse2 > /dev/null
+          if [ "${{ matrix.kind }}" = deb ]; then
+            sudo apt-get install -y -qq "$(realpath dl/*.deb)" > /dev/null || exit 1
+            APP=/usr/bin/nellface; N="/usr/lib/Companion Emergence/python-runtime/bin/nell"; NELL() { "$N" "$@"; }
+          else
+            APP="$(realpath dl/*.AppImage)"; chmod +x "$APP"; NELL() { "$APP" --companion-nell-cli "$@"; }
+          fi
           cd "$(mktemp -d)"; mkdir bin
           printf '#!/bin/sh\n{ echo "claude $*"; env | grep -E "^(PYTHON|LD_LIB|APPDIR|APPIMAGE)"; } >> "%s/claude.log"\nexit 97\n' "$PWD" > bin/claude; chmod +x bin/claude
-          export PATH="$PWD/bin:$PATH" KINDLED_HOME="$PWD/home" APPIMAGE_EXTRACT_AND_RUN=1
-          "$A" --companion-nell-cli init --persona probe --user-name Probe --voice-template default --fresh > /dev/null || exit 1
+          export PATH="$PWD/bin:$PATH" KINDLED_HOME="$PWD/home"
+          NELL init --persona probe --user-name Probe --voice-template default --fresh > /dev/null || exit 1
           printf '{"selected_persona": "probe", "always_on_top": false, "reduced_motion": false}\n' > home/app_config.json
-          (timeout 150 dbus-run-session xvfb-run -a "$A" > app.log 2>&1 &)
-          B=home/personas/probe/bridge.json; H=
-          for i in $(seq 1 24); do
-            sleep 5
-            [ -f $B ] && H=$(curl -s -m 5 -H "Authorization: Bearer $(python3 -c "import json;print(json.load(open('$B')).get('auth_token') or '')")" "http://127.0.0.1:$(python3 -c "import json;print(json.load(open('$B'))['port'])")/health")
-            [ -n "$H" ] && break
+          mkdir -p home/claude-config; touch home/claude-config/.brain-authed  # makes the app ask `claude auth status`
+          B=home/personas/probe/bridge.json
+          health() { [ -f $B ] && curl -s -m 5 -H "Authorization: Bearer $(python3 -c "import json;print(json.load(open('$B')).get('auth_token') or '')")" "http://127.0.0.1:$(python3 -c "import json;print(json.load(open('$B'))['port'])")/health"; }
+          OK=0
+          for round in first-start start-again; do
+            dbus-run-session xvfb-run -a "$APP" > app-$round.log 2>&1 &
+            H=; for i in $(seq 1 24); do sleep 5; H=$(health); [ -n "$H" ] && break; done
+            echo "RESULT $round health after $((i*5))s: $(echo "${H:-NONE}" | cut -c1-260)"; [ -n "$H" ] && OK=$((OK+1))
+            P=$(python3 -c "import json;print(json.load(open('$B')).get('pid') or '')" 2>/dev/null); echo "RESULT $round brain: $(tr '\0' ' ' < /proc/${P:-0}/cmdline | cut -c1-200)"
+            tr '\0' '\n' < /proc/${P:-0}/environ | grep -E "^(PYTHON|LD_LIB|APPDIR|APPIMAGE=)" | sed "s/^/BRAIN ENV /"
+            sleep 10; pkill -x nellface; sleep 5; pkill -f python-runtime; sleep 5
           done
-          echo "RESULT health after $((i*5))s: $(echo "$H" | cut -c1-300)"
-          P=$(pgrep -f "python-runtime.*(brain.bridge|supervisor)" | head -1); echo "RESULT brain pid ${P:-NONE}"
-          [ -n "$P" ] && tr '\0' '\n' < /proc/$P/environ | grep -E "^(PYTHON|LD_LIB|APPDIR|APPIMAGE=)" | sed "s/^/BRAIN ENV /"
-          sed 's/^/CLAUDE /' claude.log 2>/dev/null | head -20
-          echo "FAILURES: $(tail -c 1200 home/launch-failures.log 2>/dev/null || echo none)"; tail -5 app.log | cut -c1-300
-          pkill -f python-runtime; [ -n "$H" ]
-        shell: bash
+          sed 's/^/CLAUDE /' claude.log 2>/dev/null | sort | uniq -c | head -20
+          echo "FAILURES: $(tail -c 1500 home/launch-failures.log 2>/dev/null || echo none)"; tail -4 app-*.log | cut -c1-300
+          [ $OK = 2 ]
