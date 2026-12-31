@@ -43,22 +43,49 @@ subprocess.run([*nell, "init", "--persona", "probe", "--user-name", "Probe", "--
 p = subprocess.Popen([app], stdout=open(work / "app.log", "wb"), stderr=subprocess.STDOUT)
 h, s = wait_for(health, 180); print("RESULT brain", f"{h['version']} {h.get('build')} after {s}s" if h else "DID NOT START")
 time.sleep(12); w = window(); print("RESULT screen", ImageGrab.grab().size, "window", w); time.sleep(2); shot("1-started")
-if not WIN:
-    b = work / "browser"; b.write_text('#!/bin/sh\n{ echo "$@"; env | grep -E "^(LD_LIB|PYTHON|APPDIR|GDK_BACKEND)"; } >> "%s"\n' % (work / "browser.log")); b.chmod(0o755)
-def key(k): c = Controller(); c.press(k); c.release(k); time.sleep(.7)
-def procs(): return subprocess.run(["tasklist"], capture_output=True, text=True).stdout.lower().count(".exe") if WIN else 0
-def browsers(): return [l.split()[0] for l in subprocess.run(["tasklist"], capture_output=True, text=True).stdout.splitlines() if l.lower().startswith(("msedge.exe", "chrome.exe", "firefox.exe", "iexplore.exe"))] if WIN else []
-ax, ay = map(int, os.environ["AUTH"].split(",")); before = len(browsers())
-m = Mouse(); m.position = (w[0] + ax, w[1] + ay); time.sleep(.5); m.click(Button.left); time.sleep(8); shot("login-1-after-authorize")
-def click(x, y): m.position = (w[0] + x, w[1] + y); time.sleep(.5); m.click(Button.left); time.sleep(1)
-LINK, CODE, FINISH = ((796, 156), (884, 229), (767, 257)) if WIN else ((793, 122), (927, 194), (760, 219))
-click(*LINK); time.sleep(10)
-shot("login-3-link-opened"); f = work / "browser.log"
-print("RESULT browser got:", repr(f.read_text()) if not WIN and f.exists() else (f"{before} -> {len(browsers())} browser processes" if WIN else "NOTHING"))
-if WIN:
-    for b in ("msedge.exe", "chrome.exe", "firefox.exe", "iexplore.exe"): subprocess.run(["taskkill", "/F", "/IM", b], capture_output=True)
-window(); time.sleep(2); click(*CODE); Controller().type("test-code"); time.sleep(.5); shot("login-4-code"); click(*FINISH); time.sleep(10); shot("login-5-done")
-print("RESULT signed in, marker written:", (home / "claude-config" / ".brain-authed").exists())
+def stored(): return [p.name for p in persona.rglob("*.jsonl") if p.name != "parse_failures.jsonl" and "stand-in answering" in p.read_text(encoding="utf-8", errors="replace")]
+def seen(): return (work / "claude.log").read_text(encoding="utf-8").count('"sees_message": true, "mcp"')
+def say(name):
+    x, y = (930, 617) if WIN else (947, 568); n = seen()
+    for attempt in range(4):
+        w = window(); m = Mouse(); m.position = (w[0] + x, w[1] + y); time.sleep(.5); m.click(Button.left); time.sleep(1)
+        k = Controller(); k.type("ping from the window"); time.sleep(1); shot(name + "-typed"); k.press(Key.enter); k.release(Key.enter)
+        if wait_for(lambda: seen() > n, 25)[0]: break
+    time.sleep(6); shot(name + "-answered"); print("RESULT", name, "claude was asked:", seen() > n, "attempt", attempt + 1, "| stored in", stored())
+def look(when):
+    b = json.loads((persona / "bridge.json").read_text(encoding="utf-8")); pid = b["pid"]
+    try: exe = os.readlink(f"/proc/{pid}/exe"); alive = True
+    except OSError as e: exe, alive = repr(e), os.path.exists(f"/proc/{pid}")
+    root = exe.split("/usr/lib/")[0].replace(" (deleted)", "")
+    try: files = len(os.listdir(root))
+    except OSError as e: files = repr(e)
+    print("RESULT", when, "| brain pid", pid, "alive", alive, "| health", bool(health()), "| its folder", root, files, "| mounted", root in open("/proc/mounts").read())
+def click(x, y): m = Mouse(); m.position = (w[0] + x, w[1] + y); time.sleep(.5); m.click(Button.left); time.sleep(1)
+def browsers():
+    names = ("msedge.exe", "chrome.exe", "firefox.exe") if WIN else ("chrome", "firefox", "chromium")
+    out = subprocess.run(["tasklist"] if WIN else ["ps", "-eo", "comm"], capture_output=True, text=True).stdout.lower().splitlines()
+    return sum(l.startswith(names) for l in out)
+def close():
+    if WIN: subprocess.run(["taskkill", "/IM", "nellface.exe"], capture_output=True)
+    else:
+        i = subprocess.run(["xdotool", "search", "--onlyvisible", "--name", "Companion Emergence"], capture_output=True, text=True).stdout.split()[-1]
+        subprocess.run(["wmctrl", "-ic", hex(int(i))])
+AUTH, LINK, CODE, FINISH = ((780, 157), (796, 156), (884, 229), (767, 257)) if WIN else ((773, 122), (793, 122), (927, 210), (760, 235))
+ok = {}
+click(*AUTH); time.sleep(8); before = browsers(); click(*LINK); time.sleep(10); ok["the sign-in link opens a browser"] = browsers() > before; shot("login-link")
+for b in ("msedge.exe", "chrome.exe", "firefox.exe") if WIN else ("chrome", "firefox"): subprocess.run(["taskkill", "/F", "/IM", b] if WIN else ["pkill", "-9", b], capture_output=True)
+time.sleep(2); window(); time.sleep(1); click(*CODE); Controller().type("test-code"); time.sleep(.5); shot("login-code"); click(*FINISH)
+ok["sign-in finishes"] = bool(wait_for(lambda: (home / "claude-config" / ".brain-authed").exists(), 40)[0])
+time.sleep(45); wait_for(health, 120); time.sleep(5); shot("login-done")
+n = seen(); say("first"); ok["a message is answered"] = seen() > n
+if not WIN: look("app open")
+close(); time.sleep(20); ok["the app closes"] = p.poll() is not None
+if not WIN: look("closed, +20s")
+p = subprocess.Popen([app], stdout=open(work / "app2.log", "wb"), stderr=subprocess.STDOUT)
+wait_for(window, 60); ok["the brain is there after reopening"] = bool(wait_for(health, 90)[0]); time.sleep(12); window(); time.sleep(2); shot("reopened")
+n = seen(); say("second"); ok["a message is answered after reopening"] = seen() > n
+mcp = [json.loads(l).get("mcp") for l in (work / "claude.log").read_text(encoding="utf-8").splitlines()]; ok["her tools start every time"] = all(x and x.endswith(" tools") and x != "0 tools" for x in mcp if x is not None) and any(mcp)
+for k, v in ok.items(): print("RESULT", "PASS" if v else "FAIL", k)
 log = work / "claude.log"
 for l in (log.read_text(encoding="utf-8").splitlines() if log.exists() else []): print("CLAUDE", l[:700])
 f = home / "launch-failures.log"; print("FAILURES", f.read_text(encoding="utf-8")[-1500:] if f.exists() else "none")
@@ -67,4 +94,4 @@ rt = [x for x in home.rglob("*.log")];
 for x in rt:
     for l in x.read_text(encoding="utf-8", errors="replace").splitlines():
         if " ERROR " in l or "Error" in l or "Traceback" in l: print("BRAINLOG", x.name, l[:260])
-p.terminate(); sys.exit(0 if h else 1)
+p.terminate(); sys.exit(0 if h and all(ok.values()) else 1)
