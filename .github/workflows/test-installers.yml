@@ -17,11 +17,11 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { kind: appimage, os: ubuntu-24.04, build: linux-x86_64, click: "947,568" }
-          - { kind: appimage-fixed, os: ubuntu-24.04, build: linux-x86_64, click: "947,568" }
-          - { kind: appimage-fixed-22, os: ubuntu-22.04, build: linux-x86_64, click: "947,568" }
+          - { kind: appimage, os: ubuntu-24.04, build: linux-x86_64, auth: "773,122" }
+          - { kind: deb, os: ubuntu-24.04, build: linux-x86_64, auth: "773,122" }
+          - { kind: setup-exe, os: windows-2022, build: windows-x86_64, auth: "780,157" }
     env:
-      CLICK: ${{ matrix.click }}
+      AUTH: ${{ matrix.auth }}
       PYTHONUTF8: "1"
     steps:
       - uses: actions/checkout@v6
@@ -37,8 +37,8 @@ jobs:
       - name: Install and drive (Linux)
         if: runner.os == 'Linux'
         run: |
-          sudo apt-get update -qq; sudo apt-get install -y -qq xvfb openbox xdotool wmctrl dbus-x11 libegl1 libgl1 libgles2 libgbm1 libgl1-mesa-dri > /dev/null; sudo apt-get install -y -qq libfuse2t64 > /dev/null 2>&1 || sudo apt-get install -y -qq libfuse2 > /dev/null
-          export PROBE_DIR="$RUNNER_TEMP/probe"; mkdir -p "$PROBE_DIR"; chmod +x dl/*.AppImage
+          sudo apt-get update -qq; sudo apt-get install -y -qq xvfb openbox xdotool wmctrl xdg-utils dbus-x11 libegl1 libgl1 libgles2 libgbm1 libgl1-mesa-dri > /dev/null; sudo apt-get install -y -qq libfuse2t64 > /dev/null 2>&1 || sudo apt-get install -y -qq libfuse2 > /dev/null
+          export PROBE_DIR="$RUNNER_TEMP/probe" BROWSER="$RUNNER_TEMP/probe/browser"; mkdir -p "$PROBE_DIR"; chmod +x dl/*.AppImage
           case "${{ matrix.kind }}" in appimage-fixed*)
             A="$(realpath dl/*.AppImage)"; O=$("$A" --appimage-offset); (cd "$RUNNER_TEMP" && "$A" --appimage-extract > /dev/null)
             D="$(find "$RUNNER_TEMP/squashfs-root" -path '*site-packages/brain/bridge/daemon.py')"; diff "$D" .github/probe/daemon.py | head -50; cp .github/probe/daemon.py "$D"

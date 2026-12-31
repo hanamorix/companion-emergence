@@ -30,6 +30,11 @@ def main():
         out = "2.1.284 (Claude Code)"
     elif a[:2] == ["auth", "status"]:
         out = json.dumps({"loggedIn": not os.path.exists(os.environ["STAND_IN_LOG"] + ".signed-out")})
+    elif a[:2] == ["auth", "login"]:
+        print("Opening browser to sign in...\nIf the browser didn't open, visit: https://probe.invalid/sign-in?code=true&x=1", flush=True)
+        row["code"] = sys.stdin.readline().strip()
+        if row["code"] == "test-code": os.remove(os.environ["STAND_IN_LOG"] + ".signed-out")
+        out = "Login successful."
     else:
         prompt = sys.stdin.buffer.read().decode("utf-8", "replace")
         row["prompt_end"] = prompt[-160:]
