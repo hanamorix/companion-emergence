@@ -71,6 +71,7 @@ what each release has to clear.
 - **Your own `CLAUDE.md` no longer reaches her** through the folder the app runs in. On Windows it still can, if you have one in your user folder ([#252](https://github.com/hanamorix/companion-emergence/issues/252)).
 
 ### Known problems
+- **With Haiku as the chat model she often can't answer.** Claude's safety check currently declines many of the messages, even harmless ones. Choose Sonnet in the Connection panel, under **Model**. Her background jobs on Haiku still work ([#416](https://github.com/hanamorix/companion-emergence/issues/416)).
 - **Kindled Links (experimental):** after a change of the pairing key, no more messages arrive ([#1055](https://github.com/hanamorix/companion-emergence/issues/1055)).
 - **She can misjudge how long ago something was**, although she is told the time ([#615](https://github.com/hanamorix/companion-emergence/issues/615)).
 
