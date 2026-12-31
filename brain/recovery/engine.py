@@ -643,8 +643,12 @@ def add_back(persona_dir: Path, name: str) -> str:
 
     Accepted edge (P4): a live ``hebbian.db`` that cannot be written holds the memories back, as a ``memories.db`` that cannot
     be written does; if every yes fails until the kept folder goes, they are never added. It takes a fault of 14 days that each
-    start tells the user of, and the other order trades it for a deletion without a word (B95)."""
-    entry = question_notice.read(persona_dir)["files"].get(name, {})
+    start tells the user of, and the other order trades it for a deletion without a word (B95).
+
+    Accepted edge (P4, issue 1022): what is read from all kept folders is held at once, about 40 MB more for each further folder
+    of 15,000 memories. On a computer that runs out of memory there, the system can end the app; links already written can then
+    be left without their memory, and the next start carries the yes out again, which can end it again."""
+    entry =question_notice.read(persona_dir)["files"].get(name, {})
     if look_add_back(persona_dir, name, entry) is None:
         return ""
     folders = entry.get("folders") or [name]
