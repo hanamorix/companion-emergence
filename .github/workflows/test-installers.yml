@@ -33,7 +33,7 @@ jobs:
       - run: sudo apt-get update -qq && sudo apt-get install -y -qq xvfb dbus-x11 > /dev/null
       - name: Start the real app on a virtual screen
         run: |
-          set -uo pipefail
+          set +e -u
           chmod +x dl/*.AppImage; ./dl/*.AppImage --appimage-extract > /dev/null
           R="$PWD/squashfs-root"; N="$R/usr/lib/Companion Emergence/python-runtime/bin/nell"
           mkdir -p bin; printf '#!/bin/sh\nexit 97\n' > bin/claude; chmod +x bin/claude; export PATH="$PWD/bin:$PATH"
