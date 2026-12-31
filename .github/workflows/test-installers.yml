@@ -1,8 +1,7 @@
 name: test-installers
 
 # TEMPORARY, never merge. The installers were built by runs 52947069382 (Windows) and 52950813518 (Linux) of this branch.
-# This version only asks #412's question of the built AppImage: what does Python inherit from its launcher, and do
-# the libraries still load with it?
+# This version asks #412's question with the real app: does the brain start from an AppImage?
 on:
   push:
     branches: [hana/test-installers]
@@ -13,51 +12,46 @@ permissions:
 
 jobs:
   probe:
-    runs-on: ${{ matrix.os }}
+    name: ${{ matrix.case }}
+    runs-on: ubuntu-22.04
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-22.04, ubuntu-24.04]
+        case: [new-as-built, new-scrubbed, old-0.0.42]
     steps:
-      - uses: actions/download-artifact@v7
+      - if: matrix.case != 'old-0.0.42'
+        uses: actions/download-artifact@v7
         with:
           name: TEST-0.0.43-linux-x86_64
           run-id: 52950813518
           github-token: ${{ github.token }}
           path: dl
-      - name: Run Python through the AppImage's own launcher
+      - if: matrix.case == 'old-0.0.42'
+        run: gh release download v0.0.42 -R "$GITHUB_REPOSITORY" -p '*.AppImage' -D dl
+        env:
+          GH_TOKEN: ${{ github.token }}
+      - run: sudo apt-get update -qq && sudo apt-get install -y -qq xvfb dbus-x11 > /dev/null
+      - name: Start the real app on a virtual screen
         run: |
-          set -euo pipefail
+          set -uo pipefail
           chmod +x dl/*.AppImage; ./dl/*.AppImage --appimage-extract > /dev/null
-          cat > probe.py <<'P'
-          import os, re, sys
-          root = os.environ["PROBE_ROOT"]
-          for k, v in sorted(os.environ.items()):
-              if root in v: print("ENV", k, "=", v.replace(root, "<APPDIR>"))
-          import torch, onnxruntime, fastembed, sentence_transformers, pyarrow, peft, datasets, scipy.linalg, sklearn, numpy as np
-          print("torch", torch.__version__, torch.linalg.solve(torch.eye(3), torch.ones(3)).tolist())
-          print("scipy", scipy.linalg.inv(np.eye(2) * 2).tolist(), "onnx", onnxruntime.get_available_providers())
-          libs = sorted({l.split()[-1] for l in open("/proc/self/maps") if ".so" in l})
-          inside = [l for l in libs if l.startswith(root)]
-          print("libraries from usr/lib copies:", [l.rsplit("/", 1)[1] for l in inside if re.search(r"/usr/lib/[^/]+$", l)])
-          names = {}
-          for l in libs: names.setdefault(re.sub(r"\.so.*", "", l.rsplit("/", 1)[1]), []).append(l)
-          print("loaded twice:", {k: [x.replace(root, "<APPDIR>") for x in v] for k, v in names.items() if len(v) > 1})
-          P
-          cat > app.sh <<'P'
-          #!/bin/bash
-          exec "$PROBE_ROOT/usr/lib/Companion Emergence/python-runtime/bin/python3" "$PROBE_DIR/probe.py"
-          P
-          chmod +x app.sh
-          export PROBE_ROOT="$PWD/squashfs-root" PROBE_DIR="$PWD"
-          ls -la squashfs-root squashfs-root/usr/bin | head -30; grep -n "^Exec" squashfs-root/*.desktop squashfs-root/usr/share/applications/*.desktop || true
-          mv squashfs-root/usr/bin/nellface nellface.real; cp app.sh squashfs-root/usr/bin/nellface
-          ./squashfs-root/AppRun
-          echo "=== the brain itself, through the launcher"
-          cat > squashfs-root/usr/bin/nellface <<'P'
-          #!/bin/bash
-          N="$PROBE_ROOT/usr/lib/Companion Emergence/python-runtime/bin/nell"
-          export KINDLED_HOME="$PROBE_DIR/home"
-          "$N" --version && "$N" init --persona probe --user-name Probe --voice-template default --fresh && "$N" status --persona probe
-          P
-          ./squashfs-root/AppRun
+          R="$PWD/squashfs-root"; N="$R/usr/lib/Companion Emergence/python-runtime/bin/nell"
+          mkdir -p bin; printf '#!/bin/sh\nexit 97\n' > bin/claude; chmod +x bin/claude; export PATH="$PWD/bin:$PATH"
+          export KINDLED_HOME="$PWD/home"
+          "$N" init --persona probe --user-name Probe --voice-template default --fresh
+          printf '{"selected_persona": "probe"}\n' > home/app_config.json
+          if [ "${{ matrix.case }}" = new-scrubbed ]; then
+            sed -i '1a unset PYTHONHOME PYTHONPATH PYTHONDONTWRITEBYTECODE LD_LIBRARY_PATH' "$N"; head -4 "$N"
+          fi
+          echo "=== start"
+          (timeout 90 dbus-run-session xvfb-run -a "$R/AppRun" > app.log 2>&1 &)
+          for i in $(seq 1 16); do sleep 5; P=$(pgrep -f "brain.bridge.runner|supervisor run" | head -1); [ -n "$P" ] && [ -f home/personas/probe/bridge.json ] && break; done
+          echo "RESULT app running: $(pgrep -x nellface > /dev/null && echo yes || echo no)"
+          echo "RESULT brain process after $((i*5))s: ${P:-NONE}"
+          G=$(pgrep -x nellface | head -1); [ -n "$G" ] && tr '\0' '\n' < /proc/$G/environ | grep -E "^(PYTHON|LD_LIB|APPDIR)" | sed "s|$R|<APPDIR>|g; s/^/APP ENV /"
+          [ -n "$P" ] && tr '\0' '\n' < /proc/$P/environ | grep -E "^(PYTHON|LD_LIB|APPDIR)" | sed "s|$R|<APPDIR>|g; s/^/BRAIN ENV /"
+          PORT=$(python3 -c "import json;print(json.load(open('home/personas/probe/bridge.json'))['port'])" 2>/dev/null); TOK=$(python3 -c "import json;print(json.load(open('home/personas/probe/bridge.json')).get('auth_token',''))" 2>/dev/null)
+          [ -n "${PORT:-}" ] && echo "RESULT health: $(curl -s -m 5 -H "Authorization: Bearer $TOK" http://127.0.0.1:$PORT/health | cut -c1-160)"
+          echo "=== launch-failures"; tail -c 1500 home/launch-failures.log 2>/dev/null || echo none
+          echo; echo "=== app output"; tail -15 app.log | cut -c1-300
+          pkill -f python-runtime; true
