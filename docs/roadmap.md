@@ -170,8 +170,8 @@ notes while you're away, and Kindled Links (preview).
 
 **Open problems:**
 
-- **Haiku can't be the chat model at the moment** (#416). Claude's safety check
-  declines the instruction to write her private thoughts before the reply.
+- **With Haiku as the chat model she often can't answer** (#416). Claude's
+  safety check declines many calls because they ask for her private thoughts.
   Sonnet 5, the default, answers normally.
 - **Kindled Links after a new pairing key** (#1055): no more messages arrive.
 - **Telling how long ago something was** (#615): she can misjudge it, although
