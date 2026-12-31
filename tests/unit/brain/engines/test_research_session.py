@@ -557,8 +557,8 @@ def test_a_missing_section_with_an_inline_line_of_it_splits_there():
     "the fold-case names that made a draft of the new parser raise KeyError"
 )
 def test_parser_never_raises_and_stays_linear():
-    # The bound is wall-clock because the failure it guards is super-linear time (a draft of the ordering rule took 39 s
-    # on 40k lines); a linear parser needs well under half a second for any input below.
+    # The bound is this thread's CPU time, so a stalled or busy runner does not count. It guards super-linear time (a draft
+    # of the ordering rule took 39 s on 40k lines); a linear parser needs well under half a second for any input below.
     inputs = [
         "",
         "NOTES:",
@@ -587,9 +587,9 @@ def test_parser_never_raises_and_stays_linear():
         "40k prose verdict lines then text": "NOTES:\nn\nMEMORY: m\n" + "VERDICT: prose line\n" * 40_000 + "trailing\n",
     }
     for name, raw in big.items():
-        start = time.perf_counter()
+        start = time.thread_time()
         parse_session_output(raw)
-        assert time.perf_counter() - start < 2.0, name
+        assert time.thread_time() - start < 2.0, name
 
 
 # ---- data safety: nothing the model wrote in the notes or the memory is lost ---------------------------------------------
