@@ -23,6 +23,7 @@ import errno
 import logging
 import os
 import signal
+import stat
 import subprocess
 import sys
 import threading
@@ -285,6 +286,32 @@ def bridge_python() -> tuple[str, dict[str, str] | None]:
     return sys.executable, None
 
 
+def _appimage_pipes() -> tuple[int, ...]:
+    """The pipe that keeps an AppImage's files available, for the brain to hold; empty outside an AppImage.
+
+    The launcher (type2-runtime, ``keepalive_pipe``) unmounts its folder when nobody holds the read end any more. Every
+    program inherits it, except children of ``subprocess``, which closes what it is not told to pass. The brain
+    outlives the app, so without the pipe its own files vanish when the window closes. The pipe has no name: this takes
+    every inherited read end, and an extra one does no harm.
+    """
+    if os.name == "nt" or not os.environ.get("APPIMAGE"):
+        return ()
+    found = []
+    for name in os.listdir("/dev/fd"):
+        fd = int(name)
+        try:
+            if (
+                fd > 2
+                and os.get_inheritable(fd)
+                and stat.S_ISFIFO(os.fstat(fd).st_mode)
+                and fcntl.fcntl(fd, fcntl.F_GETFL) & os.O_ACCMODE == os.O_RDONLY
+            ):
+                found.append(fd)
+        except OSError:  # the listing's own descriptor is closed by now
+            continue
+    return tuple(found)
+
+
 def spawn_detached(
     persona_dir: Path,
     idle_shutdown_seconds: float | None,
@@ -314,6 +341,7 @@ def spawn_detached(
             stderr=subprocess.STDOUT,
             stdin=subprocess.DEVNULL,
             start_new_session=True,
+            pass_fds=_appimage_pipes(),
             **popen_extra,
         )
         _spawned_children[proc.pid] = proc
