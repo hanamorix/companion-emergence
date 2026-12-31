@@ -601,7 +601,8 @@ def live_command_runs(persona_dir: Path) -> list[dict[str, Any]]:
 
     Accepted edge (P4, B58 HQB Q1, B60 HQT): an unreadable record, or a readable one with no token (a command that could not read
     its own identity), whose pid was reused by an unrelated live process blocks starts until that process exits or the user removes
-    the file the caller's line names. That covers an empty record already rewritten to ``{}``, not one still empty.
+    the file the caller's line names. That covers an empty record already rewritten to ``{}``, not one still empty. The database
+    repair waits too, and its window does not name the record; only the log does (issue 1022).
 
     Accepted edge (P4, B108): a new command given the same pid could write its record between the size look and the delete.
 

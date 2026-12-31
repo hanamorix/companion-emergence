@@ -57,6 +57,7 @@ describe("damageNoticeMessage", () => {
   const fixThat = "If the error says the disk is full or access is denied, fix that.";
   it.each([
     [{ state: "waiting" }, `stopped: ${named}. The repair starts as soon as`],
+    [{ state: "waiting" }, "using the database. If nothing changes for a long time, check that the disk is not full or read-only."],
     [{ state: "restoring", words: "Use what can be read?" }, "it will ask here."],
     [{ state: "failed", failure_error: "no room", failure_file: "/k/w.db" }, "did not work on /k/w.db: no room."],
     [{ state: "failed", failure_error: "no room" }, `did not work: no room. The app stays stopped`],

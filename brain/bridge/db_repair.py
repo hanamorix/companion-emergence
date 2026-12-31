@@ -628,7 +628,10 @@ def _wait_for_the_databases(persona_dir: Path, sleep: Callable[[float], None]) -
                 try:
                     return daemon.acquire_lock(persona_dir)  # taken without waiting: a repair that cannot take it ends (8.7 (a))
                 except OSError as exc:  # the lock file cannot be opened: as held, and looked at again
-                    logger.warning("repair: could not take the start lock of %s (%s); waiting", persona_dir.name, exc)
+                    # not put in the note: a write without the start lock can overwrite the state of a repair that runs
+                    if ("lock error", str(exc)) not in told:
+                        told.add(("lock error", str(exc)))
+                        logger.warning("repair: could not take the start lock of %s (%s); waiting", persona_dir.name, exc)
             elif ("lock", holder) not in told:
                 told.add(("lock", holder))
                 logger.warning("repair: process %s holds the start lock of %s; waiting", holder, persona_dir.name)

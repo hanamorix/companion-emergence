@@ -169,6 +169,10 @@ export function unsavedMessage(reason: string): string {
   return `Your answer could not be saved: ${reason}. Free up disk space or check the folder's permissions, then answer again.`;
 }
 
+/** For the states a note that cannot be written leaves on the screen. A full temporary disk shows "disk is full" without
+ *  saying which disk. */
+const CHECK_THE_DISK = "If nothing changes for a long time, check that the disk is not full or read-only.";
+
 /** The line about the damage note, by the repair's state (#838 spec 8.5); null when the salvage question stands alone.
  *  `asked`: the salvage question is on the screen. In that state its absence says that an answer waits to be taken. */
 export function damageNoticeMessage(note: DamageNote, asked: boolean): string | null {
@@ -183,16 +187,16 @@ export function damageNoticeMessage(note: DamageNote, asked: boolean): string | 
   const stopped = `${what}, so the app has stopped${names}.`;
   switch (note.state) {
     case "waiting":
-      return `${stopped} The repair starts as soon as nothing else is using the database.`;
+      return `${stopped} The repair starts as soon as nothing else is using the database. ${CHECK_THE_DISK}`;
     case "restoring":
-      return `${stopped} The app is working on the repair and starts again when it is done. If it needs an answer from you, it will ask here.`;
+      return `${stopped} The app is working on the repair and starts again when it is done. If it needs an answer from you, it will ask here. ${CHECK_THE_DISK}`;
     case "failed": {
       const file = note.failure_file ? ` on ${note.failure_file}` : "";
       return `${stopped} The repair did not work${file}: ${note.failure_error ?? ""}. The app stays stopped and tries again by itself. If the error says the disk is full or access is denied, fix that.`;
     }
     case "salvage_question":
-      return asked ? null : "Your answer is saved. The repair has not picked it up yet. If nothing changes, quit the app and start it again.";
+      return asked ? null : `Your answer is saved. The repair has not picked it up yet. If nothing changes, quit the app and start it again. ${CHECK_THE_DISK}`;
     default:
-      return `${what}${names}. The app does not know of a repair that is running. If nothing changes, quit the app and start it again.`;
+      return `${what}${names}. The app does not know of a repair that is running. If nothing changes, quit the app and start it again. ${CHECK_THE_DISK}`;
   }
 }
