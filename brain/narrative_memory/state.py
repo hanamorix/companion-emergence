@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Any
 
 from brain.felt_time.anchors import _parse_ts
+from brain.felt_time.state import _finite_number
 from brain.health.entries import Items, Members, Parts, Value
 from brain.health.json_io import Recovery, append_jsonl, iter_jsonl, read_json, write_json
 from brain.narrative_memory.arc import Arc, ArcMember
@@ -111,7 +112,7 @@ def _arc_to_dict(arc: Arc) -> dict[str, Any]:
 
 
 def _figures(d: dict[str, Any]) -> tuple[float, tuple[str, float] | None]:
-    """``(max_member_emotion_normalised, dominant_non_grief_emotion)`` of a saved arc or of its ``arc_closed`` event."""
+    """``(max_member_emotion_normalised, dominant_non_grief_emotion)`` of a saved arc."""
     raw_dom = d.get("dominant_non_grief_emotion")
     dom: tuple[str, float] | None = None
     if raw_dom and len(raw_dom) == 2:
@@ -282,7 +283,7 @@ def whole_events(log_path: Path, *, persona_dir: Path | None = None) -> Iterator
 
     Accepted edge (P4): a last line that was written and is damaged later counts as missing, so its batch is not replayed."""
     batch: list[dict[str, Any]] = []
-    for event in iter_jsonl(log_path, recover=Recovery.RAISE, persona_dir=persona_dir):
+    for event in map(_readable, iter_jsonl(log_path, recover=Recovery.RAISE, persona_dir=persona_dir)):
         match event.get("batch"):
             case [int() as place, int() as total]:
                 if batch and place <= batch[-1]["batch"][0]:
@@ -294,6 +295,20 @@ def whole_events(log_path: Path, *, persona_dir: Path | None = None) -> Iterator
             case _:
                 batch = []
                 yield event
+
+
+def _readable(event: dict[str, Any]) -> dict[str, Any]:
+    """Remove a field of the wrong kind, so a reader takes it as missing. The close line's two figures stay: the replay
+    takes their absence for an old event."""
+    for name in ("lived_age_hours", "salience_at_join"):
+        if name in event and _finite_number(event[name]) is None:
+            del event[name]
+    for name, kind in (("ts_iso", str), ("title", str), ("seed_memory_ids", list)):
+        if name in event and not isinstance(event[name], kind):
+            del event[name]
+    if not isinstance(event.get("memory_id", ""), str):
+        event.pop("event", None)  # no reader takes the line, and it still counts
+    return event
 
 
 def _scan_log(log_path: Path, *, persona_dir: Path | None = None) -> _LogScan:
@@ -323,13 +338,13 @@ def _newer(scan: _LogScan, state: ArcsState) -> bool:
 def _close_weight(event: dict[str, Any]) -> tuple[float, tuple[str, float] | None]:
     """The weight an `arc_closed` event carries (#676 D22), or 0.0 / None where it is absent (an event written before
     the fields existed) or damaged."""
-    weight = event.get("max_member_emotion_normalised")
+    weight = _finite_number(event.get("max_member_emotion_normalised"))
     match event.get("dominant_non_grief_emotion"):
-        case [str() as name, int() | float() as value]:
-            dominant: tuple[str, float] | None = (name, float(value))
+        case [str() as name, value] if (number := _finite_number(value)) is not None:
+            dominant: tuple[str, float] | None = (name, number)
         case _:
             dominant = None
-    return (float(weight) if isinstance(weight, (int, float)) else 0.0), dominant
+    return (0.0 if weight is None else weight), dominant
 
 
 def _replay_from_log(log_path: Path, snapshot: ArcsState | None = None, *, persona_dir: Path | None = None) -> ArcsState:

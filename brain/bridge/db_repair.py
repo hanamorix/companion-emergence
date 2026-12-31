@@ -1299,7 +1299,11 @@ def _cannot_move_logs(folder: Path) -> PermissionError:
 
 def _check_room(persona_dir: Path, databases: list[Path]) -> None:
     """``OSError`` unless there is room to read every file of ``databases`` and their copies: each keeps its result, and one
-    reading at a time has its working files besides (``dev_constants.SALVAGE_FILES_AT_ONCE``)."""
+    reading at a time has its working files besides (``dev_constants.SALVAGE_FILES_AT_ONCE``).
+
+    Accepted edges (P4, issue 1022): without hard links the copies kept aside are not counted. Not all the room is counted
+    for a yes to the second question without hard links, or for a database repaired on its own, with or without them. If the
+    disk fills, the repair fails, nothing is lost, and it is tried again."""
     sizes = [
         sum(  # with the side files, which are copied with their database
             found.size
@@ -1309,6 +1313,10 @@ def _check_room(persona_dir: Path, databases: list[Path]) -> None:
         for db in databases
         for source in (db, database_copy_path(db))
     ]
+    for index, db in enumerate(databases):
+        if moved := _moved_sides(persona_dir, db)[0]:  # the salvage copies these too (`_fresh_copy`)
+            extra = [suffix for suffix in _sides(moved) if suffix not in _sides(db)]
+            sizes[2 * index] += sum(stat_path(moved.with_name(moved.name + suffix)).size for suffix in extra)
     if [db.name for db in databases] == list(PAIR_DATABASES):
         # what a yes to the second question puts in place is made beside the first result, from the file or from its copy (B87Q)
         sizes += [max(live, copy) for live, copy in zip(sizes[::2], sizes[1::2], strict=True)]

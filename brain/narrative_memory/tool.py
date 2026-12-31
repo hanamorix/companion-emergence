@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any
 
 from brain.narrative_memory.arc import Arc, ArcMember
-from brain.narrative_memory.state import LOG_FILENAME, _figures, load_or_recover, whole_events
+from brain.narrative_memory.state import LOG_FILENAME, _close_weight, load_or_recover, whole_events
 
 _OPEN_LIMIT = 20  # as many as the closed arcs it lists
 
@@ -187,7 +187,7 @@ def _reconstruct_arcs_from_log(log_path: Path, *, persona_dir: Path | None = Non
             arcs_by_id[arc_id]["state"] = "closed"
             arcs_by_id[arc_id]["closed_at_iso"] = event.get("ts_iso")
             arcs_by_id[arc_id]["lived_age_at_close"] = float(event.get("lived_age_hours", 0.0))
-            arcs_by_id[arc_id]["max_emotion"], arcs_by_id[arc_id]["dominant"] = _figures(event)
+            arcs_by_id[arc_id]["max_emotion"], arcs_by_id[arc_id]["dominant"] = _close_weight(event)
 
     out: list[Arc] = []
     for d in arcs_by_id.values():
