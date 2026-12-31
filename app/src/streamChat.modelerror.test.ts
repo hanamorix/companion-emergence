@@ -81,6 +81,14 @@ describe("streamChat error frames for a rejected model (#440)", () => {
     expect(await errorTextFor({ code: "provider_failed" })).toBe("provider_failed");
   });
 
+  it("shows the brain's own sentence for a reply Claude's safety check stopped (#416)", async () => {
+    const detail =
+      "Claude's safety check stopped this reply. It's not your message: the model Haiku declines the way Nell is " +
+      "asked to think. Choose Sonnet in the Connection panel, under Model, and send your message again.";
+    const text = await errorTextFor({ code: "reply_declined", model: "haiku", detail });
+    expect(friendlyChatError(text)).toBe(detail);
+  });
+
   it("still prefers detail for other codes", async () => {
     expect(await errorTextFor({ code: "x", detail: "because" })).toBe("because");
   });

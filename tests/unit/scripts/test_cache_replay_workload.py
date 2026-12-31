@@ -1744,6 +1744,14 @@ def test_525_render_only_builds_no_provider(tmp_path, monkeypatch):
     assert "read_full_memory" in jordan["volatile"]
 
 
+def test_416_render_asks_for_thoughts_only_on_models_that_take_it(tmp_path):
+    asked, not_asked = (
+        crw.render_prompts(crw._seed_scratch_persona(tmp_path / "personas" / m) or tmp_path / "personas" / m, prompt_set="recall", seed=False, model=m)[0]["volatile"] for m in ("claude-sonnet-5", "haiku")
+    )
+    assert "record_monologue" in asked
+    assert "monologue" not in not_asked
+
+
 def test_525_cli_parses_the_new_options():
     a = crw.parse_args(["--scratch", "--model", "haiku", "--prompt-set", "recall", "--render-only"])
     assert (a.model, a.prompt_set, a.render_only) == ("haiku", "recall", True)

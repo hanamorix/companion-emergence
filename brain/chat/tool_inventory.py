@@ -18,7 +18,7 @@ from __future__ import annotations
 import re
 
 from brain import prompt_strings
-from brain.tools import NELL_TOOL_NAMES
+from brain.tools import MONOLOGUE_TOOLS, NELL_TOOL_NAMES
 from brain.tools.naming import fill_tool_prefix
 from brain.tools.schemas import build_schemas
 
@@ -51,12 +51,15 @@ def _gloss(description: str) -> str:
     return first
 
 
-def build_tool_inventory(companion_name: str, *, tool_prefix: str = "") -> str:
+def build_tool_inventory(companion_name: str, *, tool_prefix: str = "", thoughts: bool = True) -> str:
     """Render every registered tool as `name` — gloss, plus the reach valve, each tool called by
-    ``tool_prefix`` + its name (brain.tools.naming)."""
+    ``tool_prefix`` + its name (brain.tools.naming). ``thoughts=False`` leaves out the monologue tools, which that
+    model does not get (#416)."""
     schemas = build_schemas(companion_name, tool_prefix=tool_prefix)
     lines: list[str] = []
     for name in NELL_TOOL_NAMES:
+        if not thoughts and name in MONOLOGUE_TOOLS:
+            continue
         schema = schemas.get(name)
         if schema is None:
             # Fail soft: an unregistered-but-named tool is a bug, but the prompt

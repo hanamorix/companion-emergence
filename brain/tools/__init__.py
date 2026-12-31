@@ -49,9 +49,13 @@ NELL_TOOL_NAMES: tuple[str, ...] = (
     "compact_history",
 )
 
+#: The tools of her private thoughts. A model that declines to write out its thinking gets neither (#416).
+MONOLOGUE_TOOLS: tuple[str, ...] = ("record_monologue", "recall_monologue")
+
 __all__ = [
     "SCHEMAS",
     "LOVE_TYPES",
+    "MONOLOGUE_TOOLS",
     "NELL_TOOL_NAMES",
     "dispatch",
     "ToolDispatchError",

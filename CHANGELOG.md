@@ -7,6 +7,12 @@ signing costs. See [`docs/roadmap.md`](docs/roadmap.md) for what's on
 deck and [`docs/release-checklist.md`](docs/release-checklist.md) for
 what each release has to clear.
 
+## Unreleased
+
+### Fixed
+- **She answers again with Haiku, Opus and the newer Sonnet models.** Claude's safety check on these models stopped many replies, or all of them, because the app asked her to write down her private thoughts first. On these models the app no longer asks for them. So there she has no private thoughts: none appear in the Feed, and they add nothing to her memories and feelings. With Sonnet 5, the standard model, nothing changes. If your `voice.md` names `record_monologue` or `recall_monologue`, these models don't get that paragraph (or only that sentence, when the paragraph is a large part of the text); the file itself stays as it is ([#416](https://github.com/hanamorix/companion-emergence/issues/416)).
+- **When Claude's safety check stops a reply, the window says so** and tells you which model did it and what helps. Before, it said she couldn't reach Claude.
+
 ## 0.0.43 — 2027-01-01
 
 **Her feelings run on a new engine, she finds memories by what they mean, and damaged files get repaired instead of skipped.**

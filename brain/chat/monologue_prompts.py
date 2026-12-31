@@ -66,7 +66,9 @@ def build_monologue_frame(
     return "\n".join(lines)
 
 
-def build_reply_frame(*, persona_name: str, user_name: str = "the user", tool_prefix: str = "") -> str:
+def build_reply_frame(
+    *, persona_name: str, user_name: str = "the user", tool_prefix: str = "", thoughts: bool = True
+) -> str:
     """Build the framing string the visible reply is composed against.
 
     Last substantive block in the system message by design (v0.0.33 Track 2b):
@@ -74,6 +76,9 @@ def build_reply_frame(*, persona_name: str, user_name: str = "the user", tool_pr
     long stretch of first-person interior above can't drag the reply into
     third person. Trust the model: the tangents have already been thought
     through in the monologue pass. The reply answers what was asked, directly.
+
+    ``thoughts=False``: this model was not asked for a monologue, so nothing about one is said (#416).
     """
     seg = _REPLY_FRAME_SEGMENTS
-    return seg[0] + persona_name + seg[1] + user_name + fill_tool_prefix(seg[2], tool_prefix)
+    after_thoughts = fill_tool_prefix(seg[3], tool_prefix) if thoughts else ""
+    return seg[0] + persona_name + seg[1] + user_name + seg[2] + after_thoughts + seg[4]

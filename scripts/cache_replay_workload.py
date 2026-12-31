@@ -329,6 +329,10 @@ class _TextPathProvider:
     def tool_name_prefix(self) -> str:
         return getattr(self._real, "tool_name_prefix", "")
 
+    @property
+    def asks_for_thoughts(self) -> bool:
+        return getattr(self._real, "asks_for_thoughts", True)
+
     def name(self) -> str:
         return self._real.name()
 
@@ -587,19 +591,21 @@ def _parse_ts(value):
     return ts if ts.tzinfo else ts.replace(tzinfo=UTC)
 
 
-def render_prompts(persona_dir: Path, *, prompt_set: str, seed: bool = True) -> list[dict]:
+def render_prompts(persona_dir: Path, *, prompt_set: str, seed: bool = True, model: str | None = None) -> list[dict]:
     """Zero-token: the volatile context the brain would send with each prompt of `prompt_set` (#525 pre-A/B render).
 
     Builds the same inputs respond() builds (voice, daemon state, soul store, memory store) and calls
     build_volatile_context, with no provider and no model call. Each prompt is rendered on a persona with no
     earlier turns, so a real replay's later turns can differ (recall counts move as turns go by).
     """
+    from brain.bridge.model_tier import TIER_INTERACTIVE_CHAT, model_for_tier, takes_thoughts
     from brain.chat.prompt import build_volatile_context
     from brain.chat.voice import load_voice
     from brain.engines.daemon_state import load_daemon_state
     from brain.memory.store import MemoryStore
     from brain.soul.store import SoulStore
 
+    thoughts = takes_thoughts(model or model_for_tier(TIER_INTERACTIVE_CHAT))
     store = MemoryStore(persona_dir / "memories.db")
     soul = SoulStore(str(persona_dir / "crystallizations.db"))
     try:
@@ -611,7 +617,7 @@ def render_prompts(persona_dir: Path, *, prompt_set: str, seed: bool = True) -> 
         for prompt in _prompts_for(persona_dir, prompt_set, len(PROMPT_SETS[prompt_set])):
             volatile = build_volatile_context(
                 persona_dir, voice_md=voice_md, daemon_state=daemon_state, soul_store=soul,
-                store=store, user_input=prompt, reply_to_audit_id=None,
+                store=store, user_input=prompt, reply_to_audit_id=None, thoughts=thoughts,
             )
             out.append({"prompt": prompt, "volatile": volatile or ""})
         return out
@@ -1224,7 +1230,7 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 2
     if args.render_only:
-        rendered = render_prompts(persona_dir, prompt_set=args.prompt_set, seed=not args.no_seed)
+        rendered = render_prompts(persona_dir, prompt_set=args.prompt_set, seed=not args.no_seed, model=args.model)
         text = json.dumps(rendered, indent=2)
         if args.out:
             args.out.write_text(text, encoding="utf-8")

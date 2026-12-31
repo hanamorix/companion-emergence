@@ -61,6 +61,7 @@ from brain.bridge import (
     events,
     model_error,
     provider_auth,
+    refusal,
     shutdown_progress,
 )
 from brain.bridge.chat import (
@@ -106,7 +107,7 @@ from brain.ingest.buffer import _SESSION_ID_RE as _BUFFER_SESSION_ID_RE
 from brain.memory import cost_series
 from brain.memory.hebbian import HebbianMatrix
 from brain.memory.store import MemoryStore
-from brain.paths import get_home
+from brain.paths import get_home, kindled_name
 from brain.persona_config import PersonaConfig
 from brain.tools.dispatch import dispatch
 from brain.update.overlay import loaded_overlay
@@ -453,6 +454,10 @@ class _StreamingProxy:
     @property
     def tool_name_prefix(self) -> str:
         return self._real.tool_name_prefix
+
+    @property
+    def asks_for_thoughts(self) -> bool:
+        return self._real.asks_for_thoughts
 
     def name(self) -> str:
         return self._real.name()
@@ -869,29 +874,34 @@ async def _sessions_active_body(task: asyncio.Future) -> AsyncIterator[bytes]:
 def _chat_error_code(exc: BaseException) -> str:
     """Stable client code for a failed chat turn (#246): ``auth_expired`` when the
     failing call's own text is an auth failure, ``model_unavailable`` (#440) when the
-    CLI rejected the model, else the generic ``provider_failed``. Auth wins."""
+    CLI rejected the model, ``reply_declined`` (#416) when Claude's safety check stopped the reply, else the generic
+    ``provider_failed``. Auth wins."""
     text = str(exc)
     if provider_auth.is_auth_failure(text):
         return "auth_expired"
     if model_error.is_model_rejection(text):
         return "model_unavailable"
+    if refusal.category(text) is not None:
+        return "reply_declined"
     return "provider_failed"
 
 
 def _chat_error_model(exc: BaseException, provider: Any = None) -> str | None:
-    """The model to name in a ``model_unavailable`` error: the one the CLI said it rejected, else the one the
+    """The model to name in a ``reply_declined`` error (the one that ran) or in a ``model_unavailable`` error: the one the CLI said it rejected, else the one the
     subprocess was run with (the ``model=`` token the provider added). Never a fresh lookup of the configured
     model: a settings change can land while a call runs, and the user must not be told the model they just chose
     is unavailable (#448).
     None for any other error. Always valid model grammar. ``provider`` is accepted for the existing callers."""
     text = str(exc)
-    if provider_auth.is_auth_failure(text) or not model_error.is_model_rejection(text):
+    if provider_auth.is_auth_failure(text):
         return None
+    if not model_error.is_model_rejection(text):
+        return refusal.model(text)
     return model_error.rejected_model_name(text, None)
 
 
 def _chat_error_detail(exc: BaseException, provider: Any) -> str:
-    """HTTP ``detail`` for a failed /chat: the code, plus ``:<model>`` for ``model_unavailable``."""
+    """HTTP ``detail`` for a failed /chat: the code, plus ``:<model>`` when the error names one."""
     code = _chat_error_code(exc)
     model = _chat_error_model(exc, provider)
     return f"{code}:{model}" if model else code
@@ -3450,6 +3460,9 @@ def build_app(
                 rejected_model = _chat_error_model(exc, s.provider)
                 if rejected_model:
                     error_frame = {**error_frame, "model": rejected_model}
+                if error_frame["code"] == "reply_declined":
+                    # The app shows ``detail`` as it is, also an app that is older than this brain.
+                    error_frame["detail"] = refusal.window_text(str(exc), kindled_name(s.persona_dir))
                 await ws.send_json(error_frame)
                 await ws.close()
                 return
