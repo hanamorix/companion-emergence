@@ -2744,6 +2744,38 @@ def test_a_copy_that_offers_nothing_asks_nothing_and_stops_nothing(persona, star
     assert log.count("the app cannot tell what it holds") == rows
 
 
+@pytest.mark.parametrize("replay", ["works", "raises"])
+def test_the_newest_memory_that_only_the_change_log_holds_is_offered(
+    persona, starts, _no_real_stop, monkeypatch, caplog, replay
+):
+    _pair(persona)
+    _copies(persona)
+    with closing(MemoryStore(persona / "memories.db")) as store:
+        store.create(Memory.create_new(content="newest", memory_type="event", domain="d"))
+    _new_process()
+    original = _content(persona)[0]
+    _edit_record(persona, "counter")  # no restore
+    (persona / "memories.db").write_bytes(GARBAGE)
+    if replay == "raises":
+        monkeypatch.setattr(db_repair, "_replay", Mock(side_effect=MemoryError))
+    _write_note(persona)
+
+    _agree(persona)
+
+    assert starts == ["bob"]
+    if replay == "raises":
+        assert not _offers(persona) and "could not be put on the hourly copies (MemoryError)" in caplog.text
+        return
+    [(folder, entry)] = _offers(persona).items()
+    assert re.match(
+        r"Some of Bob's memories, or links between them, are missing after the repair\. The hourly backup of [^.]+ and the "
+        r"changes recorded after it still hold them\. Add them back\? Memories that were deleted",
+        entry["why"],
+    )
+    recovery.add_back(persona, folder)
+    assert sorted(row[:2] for row in _content(persona)[0]) == sorted(row[:2] for row in original)
+
+
 @pytest.mark.parametrize("way", ["restore", "salvage"])
 def test_a_repair_of_the_links_sends_nothing_until_a_link_is_resumed(persona, starts, _no_real_stop, monkeypatch, way):
     """#838 B103. The relay ignores every ack: it serves an old reply leg and an undated opening at each fetch."""

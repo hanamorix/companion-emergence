@@ -28,9 +28,10 @@ left beside a gone file is kept aside (build answer B61).
 A database with no verified copy is salvaged (spec 8.11): what can be read of it, or of its hourly copy when nothing can, is
 rebuilt in temp files, the note asks the user, and the repair waits, the start lock held, until the window's yes. A "no" leaves
 the question there. Where the damaged pair has rows that look like memories or links and that no index confirms, a second
-question after that yes offers them; its no goes on without them (B87Q). After the yes, what only a sound copy of the pair that the salvage did not use holds is offered back by the
-add-back question (B94). Then the damaged files and the copies are kept aside, the salvaged ones swapped in, the pair's logs moved
-aside and the pair record written from the files in place.
+question after that yes offers them; its no goes on without them (B87Q). After the yes, what only the pair's copies with the
+logged changes on them hold, or else a sound copy that the salvage did not use, is offered back by the add-back question (B94,
+issue 1022). Then the damaged files and the copies are kept aside, the salvaged ones swapped in, the pair's logs moved aside and
+the pair record written from the files in place.
 
 Nothing is swapped before every temp file of a group has passed its checks. A failed attempt keeps the app stopped, sets the
 note's state to "failed" and is tried again at ``dev_constants.DATABASE_REPAIR_RETRY_*_S``, with no cap. Before anything of a
@@ -418,6 +419,12 @@ class _HeldOffer:
         damage. Nothing here stops the salvage: a copy that cannot be read or compared gets a row that says so, and the swap
         keeps the copy.
 
+        First, also when the salvage used a copy, both copies are tried with the logged changes on them (`_replayed`), which
+        hold the newest memories too; what is said above of a sound copy is for when that cannot be done. Not covered (accepted,
+        P4; issue 1022): two or more changes missing in a row between the copy and the log, as after an older backup was put
+        back; a damaged log; a missing or damaged copy of either database; a restore. A repair killed in the replay can leave a
+        half-made folder that a later run names in a row or in its question; nothing is added from it without a yes.
+
         What stays (accepted, P4; issue 989): a memory deleted with no line in the app's lists, and a link that had weakened
         away, can come back; a memory left out as a twin takes its links with it; with a copy of both, a newer link to a
         copy-only memory that only the damaged ``hebbian.db`` holds is not brought; an older ``memories.db`` that nothing can
@@ -446,10 +453,11 @@ class _HeldOffer:
                         unused.append(db)
                 elif not used:
                     self._cannot_tell(db.name, "it is damaged or does not hold its table")
-            if not unused:
-                return
             about = PAIR_DATABASES[0]
-            for db in databases:
+            replayed = self._replayed(databases, sound, own)
+            if not (unused or replayed):
+                return
+            for db in () if replayed else databases:
                 if db in sound:
                     link_aside(db, self._persona_dir, own, source=database_copy_path(db))
                 elif db.name == PAIR_DATABASES[0]:  # a file of its own: the temp becomes the live file
@@ -468,12 +476,14 @@ class _HeldOffer:
                 if new.unsure:
                     self._cannot_tell(about, "it could not be compared")
                 return
-            made, by_record = _copy_time(self._persona_dir, unused[0].name, database_copy_path(unused[0]))
+            first = (sound if replayed else unused)[0]
+            made, by_record = _copy_time(self._persona_dir, first.name, database_copy_path(first))
             folders = {folder} | set(self._held.folders if self._held is not None else ())
             self._name = self._name or folder
             self._held = recovery.add_back_offer(
-                self._persona_dir, self._name, frozenset(folders), made, None, unused=True, by_record=by_record
-            )
+                self._persona_dir, self._name, frozenset(folders), made, None,
+                unused=True, by_record=by_record, replayed=replayed,
+            )  # fmt: skip
             self._copy_folder = folder
             self.aside.folders.add(folder)  # for `_count_the_days`
             self._seen = False
@@ -484,6 +494,22 @@ class _HeldOffer:
                 delete_tree(self._persona_dir / folder)
             # the fault's text can name this attempt's folder, which would make every attempt's reason a new one
             self._cannot_tell(about, str(exc).replace(own, "(this attempt)"))
+
+    def _replayed(self, databases: list[Path], sound: list[Path], own: str) -> bool:
+        """Copy both hourly copies into the offer's folder and replay the change logs onto them. False, with nothing left there,
+        when that cannot be done."""
+        if sound != databases or not _logs_there(databases):
+            return False
+        try:
+            temps = [link_aside(db, self._persona_dir, own, source=database_copy_path(db), link=False) for db in databases]
+            refused = _replay(databases, temps)
+        except Exception as exc:  # noqa: BLE001 - also one out of memory never stops the salvage
+            refused = str(exc) or type(exc).__name__
+        if refused is None:
+            return True
+        logger.warning("repair: the logged changes could not be put on the hourly copies (%s)", refused)
+        delete_tree(self._persona_dir / dev_constants.DAMAGED_FILES_DIRNAME / own)
+        return False
 
     def compare(self, temps: list[Path], begun: bool) -> recovery.Found:
         """What only the damaged pair in place holds, against the replayed ``temps`` (B65), before anything is moved: at every
@@ -1306,7 +1332,9 @@ def _check_room(persona_dir: Path, databases: list[Path]) -> None:
 
     Accepted edges (P4, issue 1022): without hard links the copies kept aside are not counted. Not all the room is counted
     for a yes to the second question without hard links, or for a database repaired on its own, with or without them. If the
-    disk fills, the repair fails, nothing is lost, and it is tried again."""
+    disk fills, the repair fails, nothing is lost, and it is tried again. The two copies of the add-back offer
+    (`_HeldOffer._replayed`), kept up to 14 days, are not counted either: with no room for them there is no such offer, and a
+    swap that is tried again beside them can be refused here until there is room; nothing is lost."""
     sizes = [
         sum(  # with the side files, which are copied with their database
             found.size
@@ -1343,7 +1371,7 @@ def _read_member(
     those could be read gives way to its copy. Its
     hourly copy, verified or not, is read too wherever there is one: it is offered when nothing can be read of the database
     itself (spec 8.11; build answers B14, B53), and else named, because a yes keeps it aside and the next hourly copying would
-    have written over it. Neither is chosen by its numbers, because more rows do not mean the better file; what only an unused
+    have written over it. Neither is chosen by its numbers, because more rows do not mean the better file; what only a
     sound copy holds is offered after the yes (`_HeldOffer.from_copy`, B94).
 
     Accepted edges (P4): a copy that cannot be read for a held file or a failing disk fails the attempt, although the
@@ -1631,8 +1659,8 @@ def _swap_salvaged(
         kept = persona_dir / dev_constants.DAMAGED_FILES_DIRNAME / stamp
         detail = (
             f"the change log was set aside and is kept at {kept} until "
-            f"{until_words(f'{dev_constants.DAMAGED_FILES_DIRNAME}/{stamp}/x').removeprefix(' until ')}; the app did not use "
-            "it, so some of the newest memories or links may be only in it"
+            f"{until_words(f'{dev_constants.DAMAGED_FILES_DIRNAME}/{stamp}/x').removeprefix(' until ')}; the repair did not "
+            "put it into the databases, so some of the newest memories or links may be only in it"
         )
         _report(persona_dir, PAIR_DATABASES[0], "kept_aside", detail)
     now = iso_utc(datetime.now(UTC))
