@@ -111,10 +111,12 @@ from brain.utils.damaged_files import (
 from brain.utils.file_lock import file_lock
 from brain.utils.file_ops import (
     delete_file,
+    give_owner_access,
     make_private,
     open_read,
     read_bytes_stat,
     replace_file,
+    retry_transient,
     stat_path,
 )
 from brain.utils.log_throttle import warn_throttled, without_messages
@@ -2336,7 +2338,21 @@ def _append_payload(
         with stack:
             if not acquired:
                 return None
-            with open(path, "ab+") as fh:  # append: ok -- the shared append accessor itself (#781)
+            opened = partial(
+                retry_transient,
+                lambda: open(path, "ab+"),  # append: ok -- the shared append accessor itself (#781)
+                windows_only=True,
+            )
+            try:
+                fh = opened()
+            except PermissionError:
+                # Still dropped (#1022): another account's log, a Windows access list, a lock on macOS, a full or
+                # read-only disk, a log held past the retries, and without a file lock the slower of two appends.
+                if not give_owner_access(path):
+                    raise
+                logger.warning("%s could not be opened for appending, so its owner was given the right to write it", path)
+                fh = opened()
+            with fh:
                 prefix = b""
                 if _tail_is_torn(fh):
                     prefix = b"\n"

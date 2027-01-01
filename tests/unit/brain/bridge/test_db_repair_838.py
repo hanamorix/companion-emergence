@@ -1388,13 +1388,14 @@ def test_a_wal_that_stays_stuck_leaves_one_set(persona, starts, _no_real_stop, m
     db_repair.run_repair(persona, sleep=sleep)
 
     assert len(failures) == 3 and _note(persona) is None
-    (folder,) = (persona / dev_constants.DAMAGED_FILES_DIRNAME).iterdir()
+    folders = sorted((persona / dev_constants.DAMAGED_FILES_DIRNAME).iterdir())
+    assert len(folders) == (2 if case == "salvage" else 1), "a salvage's offer has one of its own (issue 1022)"
+    folder = folders[-1]
     files = {path.name for path in folder.iterdir()}
     assert {"hebbian.db", "memories.db", "memories.db.bak1"} <= files
     assert not [name for name in files if name.endswith(("db-1", "bak1-1"))], "nothing is copied a second time"
     assert (folder / "memories.db-wal").read_bytes() == wal
-    if case != "salvage":
-        assert _added_back(persona)["folders"] == [f"{dev_constants.DAMAGED_FILES_DIRNAME}/{folder.name}"]
+    assert _added_back(persona)["folders"] == [f"{dev_constants.DAMAGED_FILES_DIRNAME}/{folders[0].name}"]
 
 
 def test_a_wal_joins_only_the_very_file_that_was_kept(persona, starts, _no_real_stop, monkeypatch):

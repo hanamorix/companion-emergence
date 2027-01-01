@@ -252,7 +252,7 @@ class Found(NamedTuple):
 def compare_with_copy(persona_dir: Path, memories: Path, links: Path | None, source: Path | None = None) -> Found:
     """Compare the damaged pair in place with the finished copies ``memories`` and ``links`` (None: the links in place do not
     pass the repair's look and are not counted), by the add-back's own comparison. The files are only read; nothing is raised.
-    With ``source`` (a salvage's unused hourly copy, B94) the folder ``source`` is compared instead of the pair in place, and
+    With ``source`` (a salvage's hourly copies, B94) the folder ``source`` is compared instead of the pair in place, and
     ``links`` None means that there are no links to compare, so nothing is unsure for it.
 
     What it cannot find, lost when no record holds it (accepted, S15, S26; P4): a change of a memory that both files hold, a
@@ -379,7 +379,7 @@ class AddBack(NamedTuple):
     found_at: str | None
     compared: bool  # made from a comparison (after a full replay, or of an unused copy): its yes leaves out what was deleted
     folders: frozenset[str]  # every kept-aside folder of this finding, persona-relative
-    unused: bool = False  # of a salvage's unused hourly copy (B94): its words replace those of a question that stands
+    unused: bool = False  # of a salvage's hourly copies (B94, issue 1022): its words replace those of a question that stands
 
 
 def add_back_offer(
@@ -391,12 +391,14 @@ def add_back_offer(
     *,
     unused: bool = False,
     by_record: bool = True,
+    replayed: bool = False,
 ) -> AddBack:
     """The offer to add the memories of the damaged ``memories.db`` back, made before the repair moves it, so its words hold
     before and after the swap. ``folders`` are the kept-aside folders, ``name`` one of them, ``copied`` the copy's time,
     ``lost`` why the logged changes cannot be redone; None when they were, and the comparison found what only the damaged file
     holds. With ``unused`` the offer is of what only a salvage's unused hourly copy holds, made at ``copied`` (``lost`` None,
-    #838 8.11, B94). The day in the words is set where they are written (`_with_day`)."""
+    #838 8.11, B94), or, ``replayed``, of both copies with the logged changes on them (issue 1022). The day in the words is set
+    where they are written (`_with_day`)."""
     try:
         note = damage_note.read_note(persona_dir)
     except (OSError, ValueError):  # json-io: ok -- #838 spec 8.5: then this is taken for new damage
@@ -404,13 +406,22 @@ def add_back_offer(
     found_at = note.get("found_at")
     kindled = kindled_name(persona_dir)
     if unused:
-        copy = f"the hourly copy of {copied}" if by_record else f"the hourly copy, dated {copied} by the file itself"
+        dated = f" of {copied}" if by_record else f", dated {copied} by the file itself"
+        if replayed:
+            opening = (
+                f"Some of {kindled}'s memories, or links between them, are missing after the repair. The hourly backup{dated}"
+                f"{'' if by_record else ','} and the changes recorded after it still hold them."
+            )
+        else:
+            opening = (
+                f"The repair of {kindled}'s memories did not use the hourly copy{dated}. That copy, or the old file that is "
+                "replaced, holds memories or links between memories that the repaired database does not have."
+            )
         why = (
-            f"The repair of {kindled}'s memories did not use {copy}. That copy, or the old file that is replaced, holds "
-            "memories or links between memories that the repaired database does not have. Add them back? Memories that were "
-            "deleted on purpose may come back, except those the app recorded as forgotten or merged. Some may be older than "
-            "what you have now, or carry damage that the app cannot detect. If you say no, the app will ask again the next "
-            f"time it starts, until the copy is deleted on {until_words(name).removeprefix(' until ')}."
+            f"{opening} Add them back? Memories that were deleted on purpose may come back, except those the app recorded as "
+            "forgotten or merged. Some may be older than what you have now, or carry damage that the app cannot detect. "
+            "If you say no, the app will ask again the next time it starts, until the copy is deleted on "
+            f"{until_words(name).removeprefix(' until ')}."
         )
         return AddBack(name, why, found_at, lost is None, folders, unused)
     db = persona_dir / "memories.db"
@@ -643,8 +654,12 @@ def add_back(persona_dir: Path, name: str) -> str:
 
     Accepted edge (P4): a live ``hebbian.db`` that cannot be written holds the memories back, as a ``memories.db`` that cannot
     be written does; if every yes fails until the kept folder goes, they are never added. It takes a fault of 14 days that each
-    start tells the user of, and the other order trades it for a deletion without a word (B95)."""
-    entry = question_notice.read(persona_dir)["files"].get(name, {})
+    start tells the user of, and the other order trades it for a deletion without a word (B95).
+
+    Accepted edge (P4, issue 1022): what is read from all kept folders is held at once, about 40 MB more for each further folder
+    of 15,000 memories. On a computer that runs out of memory there, the system can end the app; links already written can then
+    be left without their memory, and the next start carries the yes out again, which can end it again."""
+    entry =question_notice.read(persona_dir)["files"].get(name, {})
     if look_add_back(persona_dir, name, entry) is None:
         return ""
     folders = entry.get("folders") or [name]

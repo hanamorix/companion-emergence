@@ -215,7 +215,7 @@ def set_failed(persona_dir: Path, exc: Exception) -> None:
 
     Accepted edge (P4): on a disk too full to take the note, the note keeps the state it had."""
     named = getattr(exc, "filename2", None) or getattr(exc, "filename", None)  # of a rename's two, the file it was to be
-    fields = {"state": _FAILED, "failure_error": str(system_error(exc))}
+    fields = {"state": _FAILED, "failure_error": str(system_error(exc)) or type(exc).__name__}
     _change(persona_dir, {**fields, "failure_file": None if named is None else str(named)})
 
 

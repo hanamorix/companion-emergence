@@ -833,6 +833,20 @@ def test_a_clearing_sizes_its_slices_by_the_time_held_and_lets_writers_in_betwee
     assert [e["seq"] for e in _log(db)] == [12]
 
 
+def test_an_emptied_log_gives_its_room_back_and_keeps_its_numbering(tmp_path):
+    db = tmp_path / "data.db"
+    _raw(db, "CREATE TABLE t (body TEXT)")
+    with closing(_open(db)) as store:
+        store.executemany("INSERT INTO t VALUES (?)", [("x" * 1000,)] * 300)
+        store.commit()
+        sqlite_open.clear_change_log(db, 300)
+        assert _log_path(db).stat().st_size < 50_000  # over 300 kB before, and the connection is still open
+        assert _raw(_log_path(db), "SELECT seq FROM sqlite_sequence") == [(300,)]
+        store.execute("INSERT INTO t VALUES ('next')")
+        store.commit()
+        assert [e["seq"] for e in _log(db)] == [301]
+
+
 def _insert(conn: sqlite3.Connection) -> None:
     conn.execute("INSERT INTO t VALUES (1)")
 

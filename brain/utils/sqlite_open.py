@@ -2206,6 +2206,15 @@ def clear_change_log(db_path: str | Path, up_to: int, should_stop: Callable[[], 
             if conn.execute("SELECT 1 FROM sqlite_master WHERE name = ?", (log,)).fetchone() is None:
                 return
             _clear_in_slices(conn, log, up_to, should_stop)
+            try:
+                # only an emptied log: rewriting one with rows holds its lock for long, and a store's write waits for it
+                if not should_stop() and conn.execute(f"SELECT 1 FROM {_quoted(log)} LIMIT 1").fetchone() is None:  # noqa: S608
+                    conn.execute("VACUUM")
+                    conn.execute("PRAGMA wal_checkpoint(PASSIVE)")  # in WAL mode the file itself shrinks at a checkpoint
+            except sqlite3.Error as exc:
+                if not is_not_the_files_fault(exc):
+                    raise
+                logger.warning("the change log %s was cleared but its file could not be made smaller (%s)", log_path, exc)
     except (*integrity_retry.DATABASE_FAULTS, OSError) as exc:
         from brain.health.report import report_io_fault
 

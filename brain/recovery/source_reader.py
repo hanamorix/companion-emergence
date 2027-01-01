@@ -121,19 +121,18 @@ def read_source_memories(
     try:
         if unread is not None:
             conn.text_factory = decoded_text
-        info = column_info(conn, "memories")
+        every = column_info(conn, "memories")
+        # Only the columns taken and the last access are read: the embeddings would fill the memory for nothing.
+        info = {k: v for k, v in every.items() if k in _ADDED or k == "last_accessed_at"}
+        columns = ", ".join(info) or "*"  # ``*`` without a table: the fault then says "no such table"
         if unread is None:
-            rows = conn.execute("SELECT * FROM memories").fetchall()
-        elif info and not table_as_made(conn, "memories.db", "memories"):
+            rows = conn.execute(f"SELECT {columns} FROM memories").fetchall()  # noqa: S608
+        elif every and not table_as_made(conn, "memories.db", "memories"):
             unread.append("the list of memories in the file is damaged")
             rows = []
         else:
             before = len(unread)
-            # A comparison reads only the columns it takes and the last access: the embeddings would fill the memory for
-            # nothing.
-            if comparing:
-                info = {k: v for k, v in info.items() if k in _ADDED or k == "last_accessed_at"}
-            rows = _readable_rows(conn, "memories", ", ".join(info) if comparing else "*", unread, comparing, held)
+            rows = _readable_rows(conn, "memories", columns, unread, comparing, held)
             if unread[before:] and not rows:  # ``unread`` can already hold the link reader's faults
                 raise sqlite3.DatabaseError(unread[before])  # nothing was read: not a yes that was carried out
     finally:

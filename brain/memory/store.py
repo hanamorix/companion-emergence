@@ -4212,8 +4212,8 @@ class MemoryStore:
         when a memory is remembered), and a cursor keyed on it would skip or
         revisit such a row. ``cursor`` None starts at the top; an int returns
         rows with ``rowid > cursor``. Memory ids are random (uuid4), so the
-        rowid is the insertion order; nothing in `brain/` runs VACUUM, which
-        is the only thing that renumbers it. A rowid is reused when the
+        rowid is the insertion order; no VACUUM runs on `memories.db`, and
+        only that renumbers it. A rowid is reused when the
         highest-rowid row is deleted (the table has no AUTOINCREMENT); the
         caller's cursor reset, when a tick exhausts the backlog, bounds that
         harm.

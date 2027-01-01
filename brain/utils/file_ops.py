@@ -198,18 +198,23 @@ def make_writable(path: str | Path) -> None:
 
 
 def give_owner_access(path: str | Path) -> bool:
-    """On Linux and macOS: give the owner the right to read and write the regular file at ``path`` (no link) that this
-    process's user owns, the other permission bits left as they are (#838 B110). True when the mode was changed; a change the
-    system refuses is not."""
-    if _IS_WINDOWS:
-        return False
+    """Give the owner back the use of the regular file at ``path`` (no link) (#838 B110). On Linux and macOS: the right to
+    read and write a file that this process's user owns, the other permission bits left as they are. On Windows: the
+    read-only mark comes off. True when the file was changed; a change the system refuses is not."""
     try:
         st = os.lstat(path)
-        mode = stat.S_IMODE(st.st_mode)
-        wanted = mode | stat.S_IRUSR | stat.S_IWUSR
-        if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid() or wanted == mode:
+        if not stat.S_ISREG(st.st_mode):
             return False
-        os.chmod(path, wanted)
+        mode = stat.S_IMODE(st.st_mode)
+        if _IS_WINDOWS:
+            if mode & stat.S_IWUSR:
+                return False
+            make_writable(path)
+        else:
+            wanted = mode | stat.S_IRUSR | stat.S_IWUSR
+            if st.st_uid != os.getuid() or wanted == mode:
+                return False
+            os.chmod(path, wanted)
     except OSError:
         return False
     return True

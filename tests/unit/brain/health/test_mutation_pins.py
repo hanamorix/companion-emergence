@@ -367,10 +367,13 @@ def test_mut_narrative_event_with_nan_is_replayed(tmp_path: Path, caplog) -> Non
                                 "lived_age_hours": float("nan")})
     assert any("arc log event arc_opened" in r.getMessage() and "lived_age_hours=nan" in r.getMessage()
                for r in caplog.records)
+    append_event(tmp_path, {"event": "member_added", "arc_id": "a1", "memory_id": "m1", "lived_age_hours": "x"})
+    append_event(tmp_path, {"event": "member_added", "arc_id": "a1", "memory_id": "m2", "salience_at_join": 10**400})
     append_event(tmp_path, {"event": "arc_closed", "arc_id": "a1", "ts_iso": NOW.isoformat(),
-                            "lived_age_hours": float("inf")})
+                            "lived_age_hours": float("inf"), "max_member_emotion_normalised": 10**400,
+                            "dominant_non_grief_emotion": ["joy", "x"]})
     arcs = _reconstruct_arcs_from_log(tmp_path / LOG_FILENAME)
-    assert [a.id for a in arcs] == ["a1"]
+    assert [(a.id, len(a.members)) for a in arcs] == [("a1", 2)]
 
 
 def test_mut_graveyard_entry_with_nan_weight_is_restorable(tmp_path: Path, caplog) -> None:
