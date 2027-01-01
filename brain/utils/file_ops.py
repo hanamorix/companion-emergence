@@ -277,7 +277,9 @@ def delete_tree(path: str | Path) -> None:
 def is_writable(path: str | Path) -> bool:
     """Whether this process may write ``path``; True for a path that is not there (there is nothing to be refused yet). SQLite
     opens a file it may not write as read-only and says so only at the first write, so a caller that must know looks first."""
-    return stat_path(path) is None or os.access(path, os.W_OK)
+    # SQLite deletes a side file when another connection closes, and may make it again at once: a refusal is believed only
+    # when the file is there and refused once more. Two deletions within this one line would still read as a refusal.
+    return os.access(path, os.W_OK) or stat_path(path) is None or os.access(path, os.W_OK)
 
 
 def list_dir(folder: str | Path) -> list[str]:
