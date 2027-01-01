@@ -491,6 +491,30 @@ def test_list_dir_of_a_file_raises(tmp_path: Path) -> None:
         file_ops.list_dir(path)
 
 
+# --- is_writable ---------------------------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("made_again", [False, True], ids=["gone", "made-again"])
+def test_a_file_deleted_during_the_writable_check_is_not_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, made_again: bool
+) -> None:
+    path = tmp_path / "bob.db-shm"
+    path.touch()
+    access = os.access
+
+    def delete_under_the_first_ask(asked: Path, mode: int) -> bool:
+        monkeypatch.setattr(file_ops.os, "access", access)
+        path.unlink()
+        answer = access(asked, mode)
+        if made_again:
+            path.touch()
+        return answer
+
+    monkeypatch.setattr(file_ops.os, "access", delete_under_the_first_ask)
+
+    assert file_ops.is_writable(path)
+
+
 # --- stat_path -----------------------------------------------------------------------------------------------------
 
 
